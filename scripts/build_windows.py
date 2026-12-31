@@ -18,6 +18,7 @@ import sys
 import tempfile
 
 from build_release import ROOT, app_version, build, build_portable
+from make_icon import make_icon, verify_embedded
 from packaging.requirements import Requirement
 
 PINS={"pywebview":"6.2.1","PyYAML":"6.0.5","PyInstaller":"6.22.3","pythonnet":"3.2.1"}
@@ -61,7 +62,7 @@ def make_notices(folder):
             "Microsoft WebView2 Runtime is NOT bundled. The WebView2 SDK/loader supplied by pywebview is used with the separately installed Evergreen Runtime.",
             "Microsoft SDK/runtime information: https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution",
             "Microsoft WebView2 SDK packages: https://www.nuget.org/packages/Microsoft.Web.WebView2/",
-            "Mihomo is NOT bundled; it remains a separate, verified official download in the application."]
+            "Mihomo and Xray are NOT bundled; they remain separate, verified official downloads in the application."]
     python_license=None
     for base in (Path(sys.base_prefix),Path(sys.prefix)):
         for name in ("LICENSE.txt","LICENSE","LICENSE.md"):
@@ -104,13 +105,14 @@ def build_windows(out):
     out.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="sr-native-") as work:
         work=Path(work);dist=work/"dist";notices=make_notices(work/"notices")
+        icon=make_icon(work/"SmartRoute.ico")
         manifest=work/"SmartRoute-release.json"
         manifest.write_text(json.dumps({"schema":1,"layout":"portable","version":version,"python":"3.12","arch":"x64"}),encoding="utf-8")
         webview_spec=importlib.util.find_spec("webview")
         if webview_spec is None or not webview_spec.submodule_search_locations:raise RuntimeError("pywebview package missing")
         webview_dir=Path(next(iter(webview_spec.submodule_search_locations)))
         command=[sys.executable,"-m","PyInstaller","--noconfirm","--clean","--onedir","--windowed","--noupx",
-            "--name","SmartRoute","--contents-directory","_internal","--distpath",str(dist),
+            "--name","SmartRoute","--icon",str(icon),"--contents-directory","_internal","--distpath",str(dist),
             "--workpath",str(work/"build"),"--specpath",str(work),
             "--add-data",f"{ROOT/'web'}:web",
             "--add-data",f"{manifest}:.",
@@ -133,6 +135,8 @@ def build_windows(out):
         native=dist/"SmartRoute";exe=native/"SmartRoute.exe"
         if not exe.is_file() or not (native/"_internal").is_dir():
             raise RuntimeError("PyInstaller did not produce the expected ONEDIR package")
+        verify_embedded(exe,icon)
+        print("Custom SmartRoute multi-size icon verified in EXE resources.")
         # Exercise the actual built executable, without a window or persistent data.
         test_env=os.environ.copy()
         local=work/"selftest-local";local.mkdir()

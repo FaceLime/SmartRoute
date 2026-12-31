@@ -749,7 +749,8 @@ def parse(text):
             elif isinstance(d,dict) and "type" in d:records.append(d)
             elif isinstance(d,str):records.append(d)
             else:records.append(ImportProblem("неизвестный формат записи","invalid"))
-    nodes={};reasons={};counts={"unsupported":0,"invalid":0,"insecure":0};dupes=0;unsupported_fields={};hidden_fields=0;semantic_counts={}
+    nodes={};reasons={};counts={"unsupported":0,"invalid":0,"insecure":0};dupes=0;unsupported_fields={};hidden_fields=0;semantic_counts={};mask_types={}
+    from xray_convert import convert_uri,mask_type_classes
     def reject(e):
         nonlocal hidden_fields
         # Reasons must be static strings produced in this module.
@@ -768,7 +769,27 @@ def parse(text):
     for raw in records[:500]:
         try:
             if isinstance(raw,ImportProblem):raise raw
-            n=normalize(parse_uri(raw,semantic_counts) if isinstance(raw,str) else raw)
+            if isinstance(raw,str):
+                for label in mask_type_classes(raw):mask_types[label]=mask_types.get(label,0)+1
+                try:n=normalize(parse_uri(raw,semantic_counts))
+                except ImportProblem as original:
+                    # Only the scoped advanced URI features can fall back to
+                    # Xray. Never retry malformed or explicitly insecure records.
+                    if original.kind!="unsupported":raise
+                    try:
+                        parsed=urllib.parse.urlsplit(raw)
+                        proto={"hy2":"hysteria2"}.get(parsed.scheme,parsed.scheme)
+                        params=query_dict(parsed.query)
+                        advanced=("fm" in params and fm_class(params["fm"],proto) not in ("fm_empty","fm_malformed","fm_oversize","fm_duplicate","fm_wrong_protocol")) or ("heartbeatPeriod" in params and heartbeat_class(params["heartbeatPeriod"],proto,params.get("type","tcp"))=="heartbeat_nonzero")
+                        if proto not in ("vless","hysteria2") or not advanced:raise original
+                        n=convert_uri(raw)
+                        # UI metadata only. The compiler builds an authenticated
+                        # local SOCKS shim using the validated private outbound.
+                        n["config"]={"name":n["id"],"type":n["protocol"],"udp":True}
+                    except ImportProblem as conversion:
+                        if conversion.kind=="insecure":raise
+                        raise original
+            else:n=normalize(raw)
             if n["id"] in nodes:dupes+=1
             else:nodes[n["id"]]=n
         except (ImportProblem,UserError) as e:reject(e)
@@ -779,7 +800,7 @@ def parse(text):
     protocols={}
     for n in nodes.values():
         k=n["config"]["type"];protocols[k]=protocols.get(k,0)+1
-    return list(nodes.values()),{"format":fmt,"total":len(records),"accepted":len(nodes),"rejected":sum(counts.values()),"duplicates":dupes,"reasons":reasons,"protocols":protocols,"unsupported_fields":dict(sorted(unsupported_fields.items())),"hidden_fields":hidden_fields,"semantic_counts":dict(sorted(semantic_counts.items())),**counts}
+    return list(nodes.values()),{"format":fmt,"total":len(records),"accepted":len(nodes),"rejected":sum(counts.values()),"duplicates":dupes,"reasons":reasons,"protocols":protocols,"unsupported_fields":dict(sorted(unsupported_fields.items())),"hidden_fields":hidden_fields,"semantic_counts":dict(sorted(semantic_counts.items())),"mask_types":dict(sorted(mask_types.items())),"backends":{"xray":sum(n.get("backend")=="xray" for n in nodes.values()),"mihomo":sum(n.get("backend")!="xray" for n in nodes.values())},**counts}
 
 def all_nodes(state):
     n={}
@@ -825,7 +846,7 @@ TUN_DNS={
 }
 def encrypted_node(node):
     """Conservative explicit transport allowlist for system capture."""
-    if not isinstance(node,dict):return False
+    if not isinstance(node,dict) or node.get("backend")=="xray":return False
     c=node.get("config",{});typ=c.get("type")
     if c.get("skip-cert-verify") not in (None,False):return False
     if c.get("xhttp-opts",{}).get("download-settings",{}).get("skip-cert-verify") not in (None,False):return False
@@ -868,7 +889,7 @@ def tun_snapshot(snapshot,routes,healthy):
         group["selected"]=selected
     return snap,blocked,degraded
 
-def compile_config(state,mixed,controller,secret,probe_ports=None,*,tun_dns=None,tun_device=None):
+def compile_config(state,mixed,controller,secret,probe_ports=None,*,tun_dns=None,tun_device=None,bridge_ports=None):
     if tun_dns is not None and (tun_dns not in TUN_DNS or not isinstance(tun_device,str) or not re.fullmatch(r"SmartRoute-[0-9a-f]{8}",tun_device)):
         raise UserError("Некорректный профиль TUN.")
     nodes={k:n for k,n in all_nodes(state).items() if not n.get("excluded") and (tun_dns is None or encrypted_node(n))}; rules=list(LAN); policies=[]
@@ -898,7 +919,26 @@ def compile_config(state,mixed,controller,secret,probe_ports=None,*,tun_dns=None
         group=f"SR-probe-{i}"
         policies.append({"name":group,"type":"select","proxies":["REJECT","DIRECT"]+list(nodes),"default-selected":"REJECT"})
         listeners.append({"name":group,"type":"mixed","port":port,"listen":"127.0.0.1","udp":False,"proxy":group,"users":[{"username":"smartroute","password":secret}]})
-    cfg={"listeners":listeners,"mixed-port":mixed,"bind-address":"127.0.0.1","allow-lan":False,"mode":"rule","log-level":"silent","external-controller":f"127.0.0.1:{controller}","secret":secret,"tun":{"enable":False},"dns":{"enable":False},"profile":{"store-selected":False,"store-fake-ip":False},"find-process-mode":"strict","geodata-mode":True,"proxies":[n["config"] for n in nodes.values()],"proxy-groups":policies,"rules":rules}
+    # Xray outbounds never enter Mihomo as arbitrary data. All bridge
+    # listeners are generated locally, authenticated and tied to exactly one
+    # validated outbound. Blackhole is the default fail-closed destination.
+    proxies=[];x_in=[];x_out=[{"tag":"reject","protocol":"blackhole","settings":{}}];x_rules=[];bridge_ports=bridge_ports or {}
+    from xray_convert import validate_xray_node
+    used={mixed,controller,*probe_ports}
+    for node in nodes.values():
+        if node.get("backend")!="xray":
+            proxies.append(node["config"]);continue
+        ident=node["id"];port=bridge_ports.get(ident)
+        if type(port) is not int or not 1024<=port<=65535 or port in used:raise UserError("Не назначен безопасный локальный порт Xray.")
+        used.add(port)
+        outbound=validate_xray_node(node)
+        tag="in-"+ident
+        proxies.append({"name":ident,"type":"socks5","server":"127.0.0.1","port":port,"username":"smartroute","password":secret,"udp":True})
+        x_in.append({"tag":tag,"listen":"127.0.0.1","port":port,"protocol":"socks","settings":{"auth":"password","accounts":[{"user":"smartroute","pass":secret}],"udp":True}})
+        x_out.append(outbound)
+        x_rules.append({"type":"field","inboundTag":[tag],"outboundTag":ident})
+    cfg={"listeners":listeners,"mixed-port":mixed,"bind-address":"127.0.0.1","allow-lan":False,"mode":"rule","log-level":"silent","external-controller":f"127.0.0.1:{controller}","secret":secret,"tun":{"enable":False},"dns":{"enable":False},"profile":{"store-selected":False,"store-fake-ip":False},"find-process-mode":"strict","geodata-mode":True,"proxies":proxies,"proxy-groups":policies,"rules":rules}
+    if x_in:cfg["_xray"]={"log":{"loglevel":"none"},"inbounds":x_in,"outbounds":x_out,"routing":{"domainStrategy":"AsIs","rules":x_rules}}
     if tun_dns is not None:
         doh=TUN_DNS[tun_dns]
         cfg.update(ipv6=True,tun={"enable":True,"device":tun_device,"stack":"mixed",

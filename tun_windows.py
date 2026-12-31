@@ -43,7 +43,7 @@ foreach($path in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Set
   }
  }
 }
-$v=@(Get-Process | Where-Object { $_.Id -ne __OWN_PID__ -and $_.ProcessName -match '^(happ|clash.*|mihomo.*|xray.*|v2ray.*|sing-box.*|openvpn.*|wireguard.*|tailscale.*|zerotier.*|forticlient.*|globalprotect.*|vpnui|vpnagent|outline.*|nekoray.*|hiddify.*)$' }).Count -gt 0
+$v=@(Get-Process | Where-Object { $_.Id -notin @(__OWN_PID__) -and $_.ProcessName -match '^(happ|clash.*|mihomo.*|xray.*|v2ray.*|sing-box.*|openvpn.*|wireguard.*|tailscale.*|zerotier.*|forticlient.*|globalprotect.*|vpnui|vpnagent|outline.*|nekoray.*|hiddify.*)$' }).Count -gt 0
 @{admin=$admin; proxy=$proxy; vpn=$v; forwarding=$f; boot=$boot; adapters=$a; routes=$r; dns=$d} | ConvertTo-Json -Compress -Depth 6
 """
 
@@ -66,7 +66,7 @@ def read_snapshot(owned_pid=0):
     try:
         # Absolute Windows binary path: do not run a PowerShell found in user PATH.
         exe=Path(os.environ["SystemRoot"])/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe"
-        result=subprocess.run([str(exe),"-NoProfile","-NonInteractive","-Command",PS.replace("__OWN_PID__",str(int(owned_pid or 0)))],capture_output=True,timeout=12,creationflags=0x08000000)
+        result=subprocess.run([str(exe),"-NoProfile","-NonInteractive","-Command",PS.replace("__OWN_PID__",",".join(str(int(pid or 0)) for pid in (owned_pid if isinstance(owned_pid,(list,tuple)) else [owned_pid])))],capture_output=True,timeout=12,creationflags=0x08000000)
         if result.returncode or len(result.stdout)>2_000_000:raise ValueError()
         doc=json.loads(result.stdout.decode("utf-8-sig"))
         if any(type(doc.get(k)) is not bool for k in ("admin","proxy","vpn","forwarding")) or type(doc.get("boot")) is not int or any(not isinstance(doc.get(k),list) for k in ("adapters","routes","dns")):raise ValueError()

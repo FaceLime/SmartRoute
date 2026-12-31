@@ -53,7 +53,11 @@ class SemanticFieldsTests(unittest.TestCase):
         for uri in (VL,HY):
             for value,category in cases:
                 with self.subTest(uri=uri,category=category):
-                    report=self.assert_rejected(fm(uri,value),category)
+                    if uri==HY and value=='{"quicParams":{}}':
+                        nodes,report=parse(fm(uri,value))
+                        self.assertEqual(len(nodes),1);self.assertEqual(nodes[0]["backend"],"xray")
+                        self.assertEqual(report["semantic_counts"],{"fm_quic":1})
+                    else:report=self.assert_rejected(fm(uri,value),category)
                     report_json=json.dumps(report)
                     for secret in ("privateField","sensitive-value","futureField","example.invalid","synthetic-auth","00000000-0000"):
                         self.assertNotIn(secret,report_json)
@@ -63,8 +67,11 @@ class SemanticFieldsTests(unittest.TestCase):
         original=parse(WS)[0][0]
         self.assertEqual(parse(add(WS,"heartbeatPeriod","0"))[0],[original])
         self.assertEqual(parse(add(WS,"heartbeatPeriod","0"))[1]["semantic_counts"],{"heartbeat_zero":1})
-        for v in ("1","30","4294967295"):
-            self.assert_rejected(add(WS,"heartbeatPeriod",v),"heartbeat_nonzero")
+        for v in ("1","30"):
+            nodes,r=parse(add(WS,"heartbeatPeriod",v))
+            self.assertEqual(len(nodes),1);self.assertEqual(nodes[0]["backend"],"xray")
+            self.assertEqual(r["semantic_counts"],{"heartbeat_nonzero":1})
+        self.assert_rejected(add(WS,"heartbeatPeriod","4294967295"),"heartbeat_nonzero")
         for v in ("-1","false","0.0","","00","4294967296"):
             self.assert_rejected(add(WS,"heartbeatPeriod",v),"heartbeat_invalid")
         for uri in (VL,HY,WS.replace("type=ws","type=httpupgrade")):

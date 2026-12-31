@@ -35,9 +35,11 @@ jobs:
           python3 -m venv .ci-venv
           .ci-venv/bin/python -m pip install --disable-pip-version-check --only-binary=:all: "PyYAML==6.0.5"
           .ci-venv/bin/python scripts/get_test_core.py "$RUNNER_TEMP/mihomo-test"
+          .ci-venv/bin/python scripts/get_test_xray.py "$RUNNER_TEMP/xray-test"
       - name: Run unit and actual-core integration tests
         env:
           SMARTROUTE_TEST_CORE: ${{ runner.temp }}/mihomo-test
+          SMARTROUTE_TEST_XRAY: ${{ runner.temp }}/xray-test
         run: |
           .ci-venv/bin/python -m unittest discover -s tests -v
           .ci-venv/bin/python tests/http_smoke.py
@@ -95,5 +97,5 @@ jobs:
             Write-Host "Version $tag already published; not overwriting it."
             exit 0
           }
-          gh release create "$tag" @assets --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --title "SmartRoute $version" --notes "Windows x64 portable release. Download the Portable-Windows ZIP, launch SmartRoute.exe. Python libraries bundled; app data remains beside the executable. Isolated by default. Optional experimental Windows TUN and DoH require explicit confirmation and readiness checks. See README; not a kill switch."
+          gh release create "$tag" @assets --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --title "SmartRoute $version" --notes "Windows x64 portable release. Download the Portable-Windows ZIP, launch SmartRoute.exe. Python libraries bundled; app data remains beside the executable. Xray compatibility for supported VLESS/Hysteria2 in isolated mode; experimental Windows TUN/DoH uses Mihomo and requires explicit confirmation. Custom embedded SmartRoute icon. See README."
           if ($LASTEXITCODE -ne 0) { throw "GitHub release publication failed" }

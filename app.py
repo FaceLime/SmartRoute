@@ -4,10 +4,11 @@ from pathlib import Path
 from routing import *
 from engine import *
 from updater import Updater, UpdateError, current_launcher, open_launcher, is_reparse
+from xray_convert import MASK_TYPE_CLASSES
 import tun_windows
 from portable import legacy_root, resolve_data_root, prepare_data_root, migration_message, validate_data_root
 ROOT=Path(getattr(__import__("sys"),"_MEIPASS",Path(__file__).resolve().parent))
-APP_VERSION="0.2.0"
+APP_VERSION="0.2.1"
 LIMITS={"active":(15,3600),"reserve":(60,86400),"inactive":(120,86400),"recover":(30,3600),"timeout":(2,20),"errors":(2,10),"successes":(2,10),"cooldown":(60,3600),"parallel":(1,4),"candidates":(1,8)}
 class Store:
     def __init__(self,path,dev=False):
@@ -75,6 +76,10 @@ def safe_count_report(report):
         result["hidden_fields"]=hidden
     if isinstance(report.get("semantic_counts"),dict):
         result["semantic_counts"]={k:v for k,v in report["semantic_counts"].items() if k in SEMANTIC_CLASSES and type(v) is int and 0<=v<=500}
+    if isinstance(report.get("mask_types"),dict):
+        result["mask_types"]={k:v for k,v in report["mask_types"].items() if k in MASK_TYPE_CLASSES and type(v) is int and 0<=v<=500}
+    if isinstance(report.get("backends"),dict):
+        result["backends"]={k:v for k,v in report["backends"].items() if k in ("mihomo","xray") and type(v) is int and 0<=v<=500}
     return result
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,req,fp,code,msg,headers,newurl):return None
@@ -107,8 +112,8 @@ $routes=@(Get-NetRoute | Where-Object {$_.DestinationPrefix -in @('0.0.0.0/0',':
         return json.loads(code.stdout.decode("utf-8-sig"))
     except Exception:raise UserError("Диагностика Windows не завершилась; настройки не менялись")
 class Service:
-    def __init__(self,path,dev=False,exe=None):
-        self.dev=dev;self.migration=None;self.store=Store(path,dev);self.core=Core(self.store.path/"core",exe);self.guard=threading.RLock()
+    def __init__(self,path,dev=False,exe=None,xray_exe=None):
+        self.dev=dev;self.migration=None;self.store=Store(path,dev);self.core=Core(self.store.path/"core",exe,xray_exe);self.guard=threading.RLock()
         self.active=None;self.matrix_job=False;self.task="";self.result="";self.shutdown=threading.Event();self.last_change={};self.rotate={}; self.last_update={}
         self.diag=None;self.result_status="";self.core_error=None;self.progress=None;self.cancel_check=threading.Event();self.worker=None
         self.tun={"supported":os.name=="nt" and not dev and exe is None,"active":False,"status":"idle","reasons":[],"checks":{},"blocked_groups":[],"degraded_groups":[],"dns":None,"cleanup":"not_run"}
@@ -117,6 +122,7 @@ class Service:
         if self._tun_marker.exists() or is_reparse(self._tun_marker):
             self.tun.update(status="uncertain",cleanup="uncertain",reasons=["Предыдущий сеанс TUN не подтверждён. Перезагрузите Windows и выполните проверку снова."])
         self.updater=Updater(self.store.path,APP_VERSION,shutdown=self.shutdown)
+        self.core.bridge_exit_callback=self._bridge_exited
         self.scheduler=threading.Thread(target=self.loop,daemon=True);self.scheduler.start()
     @property
     def st(self):return self.store.state
@@ -173,7 +179,15 @@ class Service:
             p=19200
             for i in range(4):
                 port=free_port(p);ports.append(port);p=port+1
-        return compile_config(snapshot,mixed,controller,secret,ports,tun_dns=tun_dns,tun_device=tun_device)
+        bridge_ports={}
+        if tun_dns is None:
+            p=22000
+            for ident,node in all_nodes(snapshot).items():
+                if node.get("backend")=="xray" and not node.get("excluded"):
+                    port=free_port(p)
+                    if port>65535:raise UserError("Нет свободных портов для Xray.")
+                    bridge_ports[ident]=port;p=port+1
+        return compile_config(snapshot,mixed,controller,secret,ports,tun_dns=tun_dns,tun_device=tun_device,bridge_ports=bridge_ports)
     def _healthy_tun(self,group,node):
         h=self.store.hist(group,node)
         return bool(h and h[0]["status"]=="ok" and 0<=time.time()-h[0]["t"]<=900)
@@ -182,7 +196,10 @@ class Service:
         if self.tun["active"] or self._tun_before is not None:raise UserError("Сначала отключите TUN.")
         self.tun.update(status="checking",reasons=[],checks={},blocked_groups=[],degraded_groups=[])
         try:
-            before=tun_windows.read_snapshot(getattr(self.core.proc,"pid",0))
+            own_pids=[getattr(self.core.proc,"pid",0)]
+            bridge=getattr(self.core,"bridge",None)
+            if isinstance(bridge,XrayBridge) and bridge.running:own_pids.append(bridge.proc.pid)
+            before=tun_windows.read_snapshot(own_pids)
             checks,reasons=tun_windows.assess(before)
         except UserError as error:
             self.tun.update(status="blocked",reasons=[str(error)])
@@ -353,6 +370,8 @@ class Service:
             if not self.active or not self.core.running:raise UserError("Запустите тестовое ядро")
             opts=allowed(self.active["groups"][g],all_nodes(self.active),g)
             if node not in opts:raise UserError("Этот маршрут не разрешён политикой группы")
+            if all_nodes(self.active).get(node,{}).get("backend")=="xray" and not self._xray_state()["running"]:
+                raise UserError("Собственное ядро Xray не работает.")
             if self.tun["active"] and manual and node not in ("DIRECT","REJECT") and not self._healthy_tun(g,node):
                 raise UserError("Сначала проверьте этот защищённый маршрут.")
             try:self.core.select(g,node)
@@ -456,10 +475,34 @@ class Service:
             raise
         finally:
             with self.guard:self.matrix_job=False
+    def _bridge_exited(self,owned):
+        # The watcher captures the exact owned Xray process; ignore normal
+        # stop/reload or an older process that was already replaced.
+        with self.guard:
+            if self.shutdown.is_set() or self.core.bridge.proc is not owned or self.core.bridge.running or not (self.core.config or {}).get("_xray"):return
+            self.core.bridge.last_error="xray_exited"
+            try:self._stop_owned()
+            except Exception:
+                self.core_error={"stage":"runtime","reason":"xray_stop_failed"}
+                self.result="Xray завершился; остановка собственного Mihomo не подтверждена. Повторите остановку."
+                self.result_status="error"
+                return
+            self.core_error={"stage":"runtime","reason":"xray_exited"}
+            self.result="Xray неожиданно завершился. Собственное ядро остановлено, чтобы не использовать освободившиеся локальные порты."
+            self.result_status="error"
+            self.store.diagnostic("xray_runtime","error",reason="xray_exited")
+            self.event("Xray неожиданно завершился; собственное ядро остановлено.")
     def loop(self):
         while not self.shutdown.wait(10):
             if not self.dev:self.updater.tick()
             if self.task or self.matrix_job:continue
+            if (self.core.config or {}).get("_xray") and not self.core.bridge.running:
+                self._bridge_exited(self.core.bridge.proc);continue
+            if self.core.bridge.running and not self.core.running:
+                try:
+                    with self.guard:self._stop_owned()
+                except Exception:pass
+                continue
             if self.tun["active"] and not self.core.running:
                 with self.guard:self._stop_owned()
                 continue
@@ -488,11 +531,19 @@ class Service:
         if not active:return False
         # Ignore refresh timestamps and health state. A reapply is necessary for
         # changed node configs, enabled/excluded nodes, policy or compiled rules.
-        def node_cfg(s):return {n:node["config"] for n,node in all_nodes(s).items() if not node.get("excluded")}
+        def node_cfg(s):return {n:(node["config"],node.get("backend"),node.get("outbound")) for n,node in all_nodes(s).items() if not node.get("excluded")}
         def policy(s,g):
             x=s["groups"][g]
             return (x["mode"],bool(x.get("allow_direct")),x.get("region",""),x.get("pin") if x["mode"]=="fixed" else "")
         return bool(draft["settings"]["geo"]!=active["settings"]["geo"] or node_cfg(draft)!=node_cfg(active) or draft["rules"]!=active["rules"] or any(policy(draft,g)!=policy(active,g) for g in META))
+    def _xray_state(self,nodes=None):
+        nodes=all_nodes(self.st) if nodes is None else nodes
+        count=sum(n.get("backend")=="xray" and not n.get("excluded") for n in nodes.values())
+        bridge=getattr(self.core,"bridge",None)
+        if not isinstance(bridge,XrayBridge):
+            return {"supported":False,"installed":False,"running":False,"version":XRAY_VERSION,"configured_count":count,"active_count":0,"error":None,"tun_supported":False}
+        running=bridge.running
+        return {"supported":os.name=="nt" or bridge.exe_override is not None,"installed":bridge.installed,"running":running,"version":XRAY_VERSION,"configured_count":count,"active_count":bridge.count if running else 0,"error":bridge.last_error or ("xray_exited" if bridge.count and not running else None),"tun_supported":False}
     def state(self):
         # Do not keep sqlite/store locks during HTTP requests to the core.
         with self.store.lock:
@@ -505,8 +556,9 @@ class Service:
         running=self.core.running
         routes=self.routes() if running else {}
         nodes=all_nodes(st);applied_nodes=all_nodes(active) if active and running else {}
+        xray=self._xray_state(nodes)
         def labels(source):
-            return {n:{"label":safe_label(x.get("label"),n),"type":x["config"]["type"],"udp":bool(x["config"].get("udp")),"excluded":bool(x.get("excluded"))} for n,x in source.items()}
+            return {n:{"label":safe_label(x.get("label"),n),"type":x["config"]["type"],"udp":bool(x["config"].get("udp")),"excluded":bool(x.get("excluded")),"backend":x.get("backend","mihomo")} for n,x in source.items()}
         rows=[]
         for g,title,url,expected,policy,domains in PRESETS:
             opts=allowed(st["groups"][g],nodes,g);current=routes.get(g,"")
@@ -522,6 +574,7 @@ class Service:
             elif not current:route_status="api_error"
             elif applied_group and applied_group["mode"]=="block":route_status="blocked"
             elif current=="REJECT":route_status="no_route"
+            elif applied_nodes.get(current,{}).get("backend")=="xray" and not xray["running"]:route_status="error"
             elif not cell:route_status="unverified"
             else:route_status={"ok":"healthy","uncertain":"uncertain","fail":"failed","error":"error"}.get(cell["status"],"unverified")
             rows.append(dict(id=g,title=title,group=st["groups"][g],options=opts,applied_group=applied_group,applied_options=applied_opts,current=current,cells=cells,url=url,expected=expected,pending=is_pending,route_status=route_status))
@@ -531,7 +584,7 @@ class Service:
                 c=self.core.api("/connections",timeout=1)
                 traffic={"up":c.get("uploadTotal",0),"down":c.get("downloadTotal",0),"connections":len(c.get("connections",[]))}
             except Exception:pass
-        return {"version":APP_VERSION,"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":self._configuration_changed(st,self._tun_original if self.tun["active"] else active),"tun":copy.deepcopy(self.tun),"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good")),"updates":self.updater.snapshot(),"build_type":"portable" if getattr(__import__("sys"),"frozen",False) else "source","data_layout":"portable","migration":self.migration}
+        return {"version":APP_VERSION,"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":self._configuration_changed(st,self._tun_original if self.tun["active"] else active),"tun":copy.deepcopy(self.tun),"xray":xray,"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") and (n.get("backend")!="xray" or xray["running"]) for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good")),"updates":self.updater.snapshot(),"build_type":"portable" if getattr(__import__("sys"),"frozen",False) else "source","data_layout":"portable","migration":self.migration}
     def diagnostics(self):
         # This export is shareable: it deliberately includes no labels, URLs,
         # addresses, credentials, configuration, process list or Windows routes.
@@ -545,7 +598,7 @@ class Service:
             if n not in ("DIRECT","REJECT") and not re.fullmatch(r"N-[0-9a-f]{20}",n):continue
             hist=self.store.hist(g,n)
             groups[g]={"route":n,"last_probe":hist[0] if hist else None}
-        return {"schema":1,"version":APP_VERSION,"created_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),"platform":{"os":platform.system(),"release":platform.release(),"arch":platform.machine()},"core":{"installed":self.core.installed,"running":running,"api_responding":bool(routes),"version":VERSION if running else None,"isolated":not self.tun["active"],"error":self.core_error},"tun":copy.deepcopy(self.tun),"subscriptions":subs,"configured_nodes":count,"groups":groups,"progress":self.progress,"diagnostic_events":self.store.diagnostic_rows()}
+        return {"schema":1,"version":APP_VERSION,"created_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),"platform":{"os":platform.system(),"release":platform.release(),"arch":platform.machine()},"core":{"installed":self.core.installed,"running":running,"api_responding":bool(routes),"version":VERSION if running else None,"isolated":not self.tun["active"],"error":self.core_error},"tun":copy.deepcopy(self.tun),"xray":self._xray_state(),"subscriptions":subs,"configured_nodes":count,"groups":groups,"progress":self.progress,"diagnostic_events":self.store.diagnostic_rows()}
     def _update_result(self,action,version=None):
         try:
             if action=="update_check":
@@ -589,12 +642,15 @@ class Service:
             self.schedule("Проверка обновлений" if a=="update_check" else "Загрузка и проверка обновления",lambda:self._update_result(a,version),a)
             return
         if a=="update_install":
+            if self.core.bridge.running and not self.core.running:raise UserError("Сначала остановите оставшийся собственный Xray.")
             if self.tun["active"] or self._tun_before is not None or self.tun["cleanup"]=="uncertain":raise UserError("Перед обновлением отключите TUN и подтвердите восстановление сети.")
             version=d.get("version")
             if not isinstance(version,str) or not re.fullmatch(r"[0-9.]{5,30}",version):raise UserError("Сначала выберите доступное обновление")
             self._install_update(version)
             return
-        if a in ("start","apply_config","rollback","download") and (self.tun["active"] or self._tun_before is not None or self.tun["cleanup"]=="uncertain"):raise UserError("Сначала отключите TUN и подтвердите восстановление сети.")
+        if a in ("start","apply_config","rollback","download","download_xray","tun_start","tun_preflight") and self.core.bridge.running and not self.core.running:
+            raise UserError("Сначала остановите оставшийся собственный Xray.")
+        if a in ("start","apply_config","rollback","download","download_xray") and (self.tun["active"] or self._tun_before is not None or self.tun["cleanup"]=="uncertain"):raise UserError("Сначала отключите TUN и подтвердите восстановление сети.")
         if a=="tun_preflight":
             self.schedule("Проверка Windows для TUN",self._tun_preflight_result,"tun_preflight");return
         if a=="tun_start":
@@ -608,6 +664,9 @@ class Service:
                 verified=self._stop_owned()
             if not verified:raise UserError("Восстановление сети не подтверждено. Проверьте Windows перед повторным запуском.")
             return
+        if a=="download_xray":
+            if self.core.bridge.running:raise UserError("Остановите собственное ядро Xray перед повторной загрузкой.")
+            self.schedule("Загрузка и SHA-256 Xray",lambda:(download_xray(self.core.bridge.root,self.shutdown,self.guard) and "Проверенное ядро Xray установлено"),"xray_download");return
         if a=="download":self.schedule("Загрузка и SHA-256 Mihomo",lambda:(download_core(self.core.root,self.shutdown,self.guard) and "Проверенное ядро установлено"),"core_download");return
         if a=="diagnose":
             def diag():self.diag=diagnose();return "Диагностика завершена (только чтение)"

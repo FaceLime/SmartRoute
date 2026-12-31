@@ -14,7 +14,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from updater import (REPO,LATEST_URL,TAG_URL,GITHUB,MANIFEST_NAME,API_URL,MAX_META,
                      GitHubTransport, UpdateError, Updater, _ManifestRedirect, parse_manifest)
 
-TAG="v0.2.1"
+TAG="v0.2.2"
 URL=GITHUB+TAG+"/"+MANIFEST_NAME
 CDN="https://release-assets.githubusercontent.com/github-production-release-asset/1?signature=synthetic"
 

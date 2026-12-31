@@ -1,7 +1,8 @@
 """Owned Mihomo process: isolated by default; optional explicit Windows TUN."""
-import base64, contextlib, ctypes, hashlib, http.client, io, json, os, platform, queue, re, secrets, socket, ssl, subprocess, tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile
+import base64, contextlib, ctypes, hashlib, http.client, io, json, os, platform, queue, re, secrets, socket, ssl, subprocess, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, zipfile
 from pathlib import Path
 from routing import UserError,TUN_DNS,encrypted_node
+from xray_convert import XRAY_VERSION,XRAY_ASSETS,validate_xray_node
 
 VERSION="v1.19.36"
 ASSETS={
@@ -71,7 +72,7 @@ def core_env():
     # Upstream supports CLASH_OVERRIDE_*, CLASH_CONFIG_STRING and post-up/down
     # script environment variables. Never inherit those into an owned core,
     # particularly an administrator process.
-    return {k:v for k,v in os.environ.items() if not k.upper().startswith(("CLASH_","MIHOMO_","SKIP_SYSTEM_IPV6_CHECK"))}
+    return {k:v for k,v in os.environ.items() if not k.upper().startswith(("CLASH_","MIHOMO_","XRAY_","XRAY.","V2RAY_","V2RAY.","SKIP_SYSTEM_IPV6_CHECK","SSLKEYLOGFILE","HYSTERIA_"))}
 def free_port(preferred):
     for port in range(preferred,preferred+100):
         if port==8766:continue
@@ -99,11 +100,160 @@ def win_job(proc):
     if not k.SetInformationJobObject(job,9,ctypes.byref(ext),ctypes.sizeof(ext)) or not k.AssignProcessToJobObject(job,w.HANDLE(int(proc._handle))):
         k.CloseHandle(job);return None
     return job
-class Core:
+def _xray_asset():
+    arch=os.environ.get("PROCESSOR_ARCHITEW6432",platform.machine()).lower()
+    key={"amd64":"AMD64","x86_64":"AMD64","arm64":"ARM64","aarch64":"ARM64","x86":"x86","i386":"x86"}.get(arch)
+    if not key:raise UserError("Архитектура Xray Windows не поддержана")
+    return XRAY_ASSETS[key]
+
+def prepare_xray_exe(root):
+    root=Path(root);name,digest=_xray_asset();archive=root/name
+    if not archive.is_file():raise UserError("Скачайте проверенное ядро Xray перед применением этих узлов.")
+    if archive.stat().st_size>60_000_000:raise UserError("Архив Xray слишком большой.")
+    blob=archive.read_bytes()
+    if hashlib.sha256(blob).hexdigest()!=digest:raise UserError("Архив Xray не прошёл SHA-256.")
+    with zipfile.ZipFile(io.BytesIO(blob)) as z:
+        entries=[i for i in z.infolist() if i.filename=="xray.exe" and 0<i.file_size<150_000_000]
+        if len(entries)!=1:raise UserError("Неожиданный состав официального архива Xray.")
+        data=z.read(entries[0])
+    exe=root/"xray.exe"
+    if not exe.exists() or hashlib.sha256(exe.read_bytes()).digest()!=hashlib.sha256(data).digest():atom(exe,data)
+    return exe
+
+def download_xray(root,cancel=None,write_lock=None):
+    if os.name!="nt":raise UserError("Скачивание Xray Windows доступно только на Windows.")
+    root=Path(root);name,digest=_xray_asset()
+    url=f"https://github.com/XTLS/Xray-core/releases/download/{XRAY_VERSION}/{name}"
+    try:
+        with urllib.request.urlopen(url,timeout=60) as response:blob=response.read(60_000_001)
+        if len(blob)>60_000_000 or hashlib.sha256(blob).hexdigest()!=digest:raise UserError("SHA-256 архива Xray не совпадает. Ядро не установлено.")
+        with (write_lock if write_lock is not None else contextlib.nullcontext()):
+            if cancel is not None and cancel.is_set():raise UserError("Приложение завершает работу")
+            atom(root/name,blob)
+            return prepare_xray_exe(root)
+    except UserError:raise
+    except Exception:raise UserError("Не удалось загрузить официальный архив Xray.") from None
+
+def validate_bridge_config(config):
+    """Defense in depth: no arbitrary process configuration accepted."""
+    try:
+        if set(config)!={"log","inbounds","outbounds","routing"} or config["log"]!={"loglevel":"none"}:raise ValueError()
+        inbounds=config["inbounds"];outbounds=config["outbounds"]
+        if not isinstance(inbounds,list) or not 1<=len(inbounds)<=500 or len(outbounds)!=len(inbounds)+1 or outbounds[0]!={"tag":"reject","protocol":"blackhole","settings":{}}:raise ValueError()
+        ports=set();ids=set();rules=[]
+        for inbound,outbound in zip(inbounds,outbounds[1:]):
+            ident=outbound["tag"];port=inbound["port"]
+            if not isinstance(ident,str) or not re.fullmatch(r"N-[0-9a-f]{20}",ident) or ident in ids or type(port) is not int or not 1024<=port<=65535 or port in ports:raise ValueError()
+            account=inbound["settings"]["accounts"][0]
+            password=account["pass"]
+            if not isinstance(password,str) or not re.fullmatch(r"[A-Za-z0-9_-]{20,128}",password):raise ValueError()
+            tag="in-"+ident
+            expected={"tag":tag,"listen":"127.0.0.1","port":port,"protocol":"socks","settings":{"auth":"password","accounts":[{"user":"smartroute","pass":password}],"udp":True}}
+            if inbound!=expected:raise ValueError()
+            proto={"vless":"vless","hysteria":"hysteria2"}.get(outbound.get("protocol"))
+            validate_xray_node({"backend":"xray","protocol":proto,"id":ident,"outbound":outbound})
+            rules.append({"type":"field","inboundTag":[tag],"outboundTag":ident});ports.add(port);ids.add(ident)
+        if config["routing"]!={"domainStrategy":"AsIs","rules":rules}:raise ValueError()
+    except Exception:raise UserError("Небезопасная конфигурация локального моста Xray.") from None
+
+class XrayBridge:
+    """One owned process; configuration via stdin only, never on disk."""
     def __init__(self,root,exe_override=None):
+        self.root=Path(root);self.exe_override=exe_override
+        self.proc=None;self.job=None;self.last_error=None;self.count=0
+    @property
+    def running(self):return self.proc is not None and self.proc.poll() is None
+    @property
+    def installed(self):return bool(self.exe_override or (os.name=="nt" and (self.root/_xray_asset()[0]).is_file()))
+    def executable(self):return Path(self.exe_override) if self.exe_override else prepare_xray_exe(self.root)
+    def validate(self,config):
+        self.last_error=None
+        try:
+            validate_bridge_config(config)
+            raw=json.dumps(config,ensure_ascii=False,allow_nan=False).encode()
+            if len(raw)>8_000_000:raise UserError("Слишком большая конфигурация Xray.")
+            r=subprocess.run([str(self.executable()),"run","-test","-config","stdin:"],input=raw,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30,env=core_env(),creationflags=0x08000000 if os.name=="nt" else 0)
+            if r.returncode:raise UserError("Xray отклонил конфигурацию. Отключите несовместимые узлы.")
+        except UserError:
+            self.last_error="xray_validation_failed" if self.installed else "xray_missing"
+            raise
+        except Exception:
+            self.last_error="xray_validation_failed"
+            raise UserError("Не удалось проверить конфигурацию Xray.") from None
+    @staticmethod
+    def _recv_exact(sock,n):
+        data=b""
+        while len(data)<n:
+            chunk=sock.recv(n-len(data))
+            if not chunk:raise OSError()
+            data+=chunk
+        return data
+    @classmethod
+    def _verify_socks(cls,listener):
+        port=listener["port"];account=listener["settings"]["accounts"][0]
+        user=account["user"].encode();password=account["pass"].encode()
+        # Verify that unauthenticated local access is refused and the private
+        # authentication works. Never send CONNECT or any external request.
+        with socket.create_connection(("127.0.0.1",port),timeout=.5) as conn:
+            conn.sendall(b"\x05\x01\x00")
+            if cls._recv_exact(conn,2)!=b"\x05\xff":raise OSError()
+        with socket.create_connection(("127.0.0.1",port),timeout=.5) as conn:
+            conn.sendall(b"\x05\x01\x02")
+            if cls._recv_exact(conn,2)!=b"\x05\x02":raise OSError()
+            conn.sendall(bytes((1,len(user)))+user+bytes((len(password),))+password)
+            if cls._recv_exact(conn,2)!=b"\x01\x00":raise OSError()
+    def start(self,config):
+        if self.running:raise UserError("Xray уже работает.")
+        self.validate(config)
+        raw=json.dumps(config,ensure_ascii=False,allow_nan=False).encode()
+        try:
+            self.proc=subprocess.Popen([str(self.executable()),"run","-config","stdin:"],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=core_env(),creationflags=0x08000000 if os.name=="nt" else 0)
+            # stdin is held open until ownership is secured. No configuration
+            # or listener can be initialized before the Job Object is attached.
+            self.job=win_job(self.proc)
+            if os.name=="nt" and not self.job:raise UserError("Не удалось создать защищённый Job Object Xray.")
+            self.proc.stdin.write(raw);self.proc.stdin.close()
+            # Verify each loopback port and private SOCKS authentication.
+            deadline=time.monotonic()+15
+            while self.running and time.monotonic()<deadline:
+                try:
+                    for listener in config["inbounds"]:self._verify_socks(listener)
+                    self.count=len(config["inbounds"]);self.last_error=None
+                    return
+                except OSError:time.sleep(.15)
+            raise UserError("Xray не подтвердил локальные защищённые слушатели.")
+        except Exception:
+            self.last_error="xray_start_failed"
+            self.stop()
+            raise UserError("Не удалось запустить собственное ядро Xray.") from None
+    def stop(self):
+        if self.proc is not None and self.proc.stdin and not self.proc.stdin.closed:
+            with contextlib.suppress(OSError):self.proc.stdin.close()
+        if self.running:
+            try:
+                self.proc.terminate();self.proc.wait(4)
+            except (OSError,subprocess.TimeoutExpired):
+                try:self.proc.kill();self.proc.wait(4)
+                except (OSError,subprocess.TimeoutExpired):pass
+        # Closing our own Windows Job Object is an additional owned-only
+        # termination mechanism. Keep Popen ownership if termination cannot
+        # be confirmed, permitting an explicit retry and preventing restart.
+        if self.job:
+            ctypes.windll.kernel32.CloseHandle(self.job);self.job=None
+            if self.running:
+                try:self.proc.wait(4)
+                except (OSError,subprocess.TimeoutExpired):pass
+        if self.running:
+            self.last_error="xray_stop_failed"
+            raise UserError("Не удалось подтвердить остановку собственного Xray. Повторите остановку.")
+        self.proc=None;self.count=0
+
+class Core:
+    def __init__(self,root,exe_override=None,xray_exe_override=None):
         self.root=Path(root);self.root.mkdir(parents=True,exist_ok=True);self.runtime=self.root/"runtime";self.runtime.mkdir(exist_ok=True)
         for filename in ("live.json","candidate.json"):(self.runtime/filename).unlink(missing_ok=True)
         self.exe_override=exe_override; self.proc=None;self.job=None;self.config=None;self.mixed=None;self.controller=None;self.secret=None;self.probe_slots=queue.Queue();self.last_error=None;self.tun_attempted=False;self.tun_cleanup_ack=None
+        self.bridge=XrayBridge(self.root/"xray",xray_exe_override);self.bridge_exit_callback=None
         self.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
     @property
     def running(self):return self.proc is not None and self.proc.poll() is None
@@ -124,7 +274,15 @@ class Core:
         p=self.runtime/"candidate.json"
         self.last_error=None
         try:
-            exe=self.executable();atom(p,json.dumps(config,ensure_ascii=False).encode())
+            if config.get("_xray"):
+                bridge=config["_xray"]
+                validate_bridge_config(bridge)
+                for inbound in bridge["inbounds"]:
+                    ident=inbound["tag"][3:];password=inbound["settings"]["accounts"][0]["pass"]
+                    expected={"name":ident,"type":"socks5","server":"127.0.0.1","port":inbound["port"],"username":"smartroute","password":password,"udp":True}
+                    if [p for p in config.get("proxies",[]) if p.get("name")==ident]!=[expected]:raise UserError("Конфигурация локального моста Xray не соответствует Mihomo.")
+                self.bridge.validate(bridge)
+            exe=self.executable();atom(p,json.dumps({k:v for k,v in config.items() if k!="_xray"},ensure_ascii=False).encode())
             result=subprocess.run([str(exe),"-t","-d",str(self.runtime),"-f",str(p)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=30,env=core_env(),creationflags=0x08000000 if os.name=="nt" else 0)
             if result.returncode:
                 # Official core's raw error can include server addresses/passwords. Keep only
@@ -150,6 +308,7 @@ class Core:
     def start(self,config):
         self._start(config,False)
     def start_tun(self,config):
+        if config.get("_xray"):raise UserError("Xray-узлы пока не поддерживают системный TUN.")
         if os.name!="nt" or self.exe_override is not None:raise UserError("TUN требует официального ядра Windows.")
         tun=config.get("tun",{});dns=config.get("dns",{})
         if not (tun.get("enable") is True and tun.get("auto-route") is True and tun.get("strict-route") is True
@@ -165,6 +324,7 @@ class Core:
         self._start(config,True)
     def _start(self,config,system):
         if self.running:raise UserError("Ядро уже работает")
+        if self.bridge.running:raise UserError("Сначала остановите оставшийся собственный Xray.")
         if config.get("allow-lan") is not False or config.get("bind-address")!="127.0.0.1" or not config["external-controller"].startswith("127.0.0.1:"):
             raise UserError("Изоляция локальных портов не подтверждена")
         if not system and (config.get("tun",{}).get("enable") is not False or config.get("dns",{}).get("enable") is not False):
@@ -176,9 +336,11 @@ class Core:
         # Register Job Object before any OS routes/firewall can be installed:
         # bootstrap controller/listeners/internal DNS with TUN disabled, then
         # explicitly activate via authenticated PATCH /configs.
-        boot={**config,"tun":{**config["tun"],"enable":False}} if system else config
+        boot={k:v for k,v in config.items() if k!="_xray"}
+        if system:boot["tun"]={**config["tun"],"enable":False}
         exe=self.executable();p=self.runtime/"live.json";atom(p,json.dumps(boot,ensure_ascii=False).encode())
         try:
+            if config.get("_xray"):self.bridge.start(config["_xray"])
             self.proc=subprocess.Popen([str(exe),"-d",str(self.runtime),"-f",str(p)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=core_env(),creationflags=0x08000000 if os.name=="nt" else 0)
             self.job=win_job(self.proc)
             if os.name=="nt" and not self.job:
@@ -201,10 +363,19 @@ class Core:
                             if actual.get("enable") is not True or actual.get("device")!=config["tun"]["device"]:
                                 self._error("startup","tun_not_confirmed")
                                 raise UserError("Mihomo не подтвердил запуск TUN.")
+                        if config.get("_xray"):
+                            if not self.bridge.running:raise UserError("Xray неожиданно завершился.")
+                            owned=self.bridge.proc
+                            def watch():
+                                try:owned.wait()
+                                except Exception:return
+                                callback=self.bridge_exit_callback
+                                if callback:callback(owned)
+                            threading.Thread(target=watch,name="SmartRoute Xray process monitor",daemon=True).start()
                         self.last_error=None
                         return
                 except Exception:
-                    if self.tun_attempted:raise
+                    if self.tun_attempted or (config.get("_xray") and not self.bridge.running):raise
                     time.sleep(.2)
             exit_code=self.proc.poll() if self.proc else None
             self._error("startup","core_exited" if exit_code is not None else "local_listener_unavailable",exit_code)
@@ -232,6 +403,7 @@ class Core:
             ctypes.windll.kernel32.CloseHandle(self.job);self.job=None
         self.tun_attempted=False
         self.proc=None;self.config=None
+        self.bridge.stop()
         for f in ("live.json","candidate.json"):(self.runtime/f).unlink(missing_ok=True)
         return self.tun_cleanup_ack
     def select(self,g,node):
@@ -245,6 +417,8 @@ class Core:
         # Dedicated per-worker listener/selector; never changes a production group.
         def outcome(status,reason,delay=None,http_code=None):
             return {"status":status,"reason":reason,"delay":delay,"http_code":http_code}
+        if self.config and self.config.get("_xray") and any(o.get("tag")==node for o in self.config["_xray"]["outbounds"][1:]) and not self.bridge.running:
+            return outcome("error","xray_not_running")
         slot_queue=self.probe_slots
         try:slot,port=slot_queue.get(timeout=timeout)
         except queue.Empty:return outcome("error","probe_slot_unavailable")
