@@ -55,7 +55,7 @@ class InventoryRuntimeQA(unittest.TestCase):
                 self.assertNotIn(rule,c.config["rules"])
                 self.assertEqual(s.active["app_routes"],{})
                 report=json.dumps(s.diagnostics())
-                for private in (P,Q,A["id"],B["id"],A["name"],B["name"]):self.assertNotIn(private,report)
+                for private in (P,Q,A["id"],B["id"],A["name"],B["name"]):self.assertNotIn(json.dumps(private)[1:-1],report)
             finally:s.close()
 
 
