@@ -32,7 +32,7 @@ jobs:
       - name: Prepare test environment
         run: |
           python3 -m venv .ci-venv
-          .ci-venv/bin/python -m pip install --disable-pip-version-check "PyYAML==6.0.3"
+          .ci-venv/bin/python -m pip install --disable-pip-version-check --only-binary=:all: "PyYAML==6.0.5"
           .ci-venv/bin/python scripts/get_test_core.py "$RUNNER_TEMP/mihomo-test"
       - name: Run unit and actual-core integration tests
         env:

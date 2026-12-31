@@ -5,7 +5,7 @@ from routing import *
 from engine import *
 from updater import Updater, UpdateError, current_launcher, open_launcher
 ROOT=Path(__file__).resolve().parent
-APP_VERSION="0.1.2"
+APP_VERSION="0.1.3"
 LIMITS={"active":(15,3600),"reserve":(60,86400),"inactive":(120,86400),"recover":(30,3600),"timeout":(2,20),"errors":(2,10),"successes":(2,10),"cooldown":(60,3600),"parallel":(1,4),"candidates":(1,8)}
 class Store:
     def __init__(self,path,dev=False):

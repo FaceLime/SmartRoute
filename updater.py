@@ -69,7 +69,7 @@ def clean_notes(value):
     return "".join(c for c in value[:16000] if c in "\n\r\t" or ord(c) >= 32)
 
 
-def parse_release(doc, current="0.1.2"):
+def parse_release(doc, current="0.1.3"):
     """Validate official REST release metadata; caller must use official TLS endpoint."""
     semver(current)
     if not isinstance(doc, dict):
@@ -344,6 +344,8 @@ def safe_extract(archive_path, destination, version):
                     fail("unsafe_zip", "Размер распакованного файла не совпадает с ZIP.")
         app = destination / "SmartRoute"
         text = (app / "app.py").read_text(encoding="utf-8")
+        if semver(version)>=(0,1,3) and not (app / "setup_deps.py").is_file():
+            fail("invalid_package", "В ZIP отсутствует setup_deps.py для установки зависимостей.")
         declared = re.findall(r"^APP_VERSION\s*=\s*[\"']([0-9.]+)[\"']\s*$", text, flags=re.MULTILINE)
         if declared != [version]:
             fail("version_mismatch", "Версия приложения внутри ZIP не совпадает с тегом GitHub.")
@@ -419,7 +421,7 @@ def open_launcher(path):
 
 
 class Updater:
-    def __init__(self, root, current="0.1.2", transport=None, clock=time.time, shutdown=None):
+    def __init__(self, root, current="0.1.3", transport=None, clock=time.time, shutdown=None):
         semver(current)
         self.root = Path(root)
         self.current = current

@@ -30,6 +30,7 @@ def build(out):
         assert z.testzip() is None
         required={"SmartRoute/Start.cmd","SmartRoute/app.py","SmartRoute/desktop.py","SmartRoute/web/index.html"}
         if tuple(map(int,version.split("."))) >= (0,1,2):required.update({"SmartRoute/updater.py","SmartRoute/Rollback.cmd"})
+        if tuple(map(int,version.split("."))) >= (0,1,3):required.add("SmartRoute/setup_deps.py")
         assert required.issubset(z.namelist())
     digest=hashlib.sha256(path.read_bytes()).hexdigest()
     (out/(path.name+".sha256")).write_text(digest+"  "+path.name+"\n",encoding="ascii")

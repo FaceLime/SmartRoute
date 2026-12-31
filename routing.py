@@ -664,7 +664,7 @@ def parse(text):
                 import yaml
                 if any(isinstance(t,(yaml.tokens.AliasToken,yaml.tokens.AnchorToken)) for t in yaml.scan(text)):raise UserError("YAML с anchors/aliases не поддерживается")
                 doc=yaml.safe_load(text);fmt="Clash/YAML"
-            except ImportError:raise UserError("Для YAML установите PyYAML (Setup.cmd)")
+            except ImportError:raise UserError("YAML требует необязательный модуль PyYAML. Запустите Setup.cmd вручную для установки совместимого колеса; если для вашей версии Python его нет, импортируйте JSON, URI или Base64 вместо YAML.")
             except Exception:raise UserError("Не удалось распознать формат")
         docs=doc if isinstance(doc,list) else [doc]
         for d in docs:

@@ -1,4 +1,4 @@
-import copy, json, os, subprocess, sys, tempfile, threading, time, unittest, urllib.request, urllib.error
+import copy, importlib.util, json, os, subprocess, sys, tempfile, threading, time, unittest, urllib.request, urllib.error
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -26,6 +26,7 @@ class ParserTests(unittest.TestCase):
     def test_uri(self):
         n,r=parse("vless://"+FAKE["uuid"]+"@example.invalid:443?security=tls&type=ws&path=%2Ftest&host=example.invalid#Finland")
         self.assertEqual(len(n),1);self.assertEqual(n[0]["config"]["ws-opts"]["path"],"/test")
+    @unittest.skipUnless(importlib.util.find_spec("yaml"),"optional PyYAML is not installed")
     def test_yaml(self):
         import yaml
         n,r=parse(yaml.safe_dump({"proxies":[FAKE]}));self.assertEqual(len(n),1)

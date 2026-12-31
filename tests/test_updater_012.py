@@ -20,13 +20,13 @@ from app import Service, Server, Handler, APP_VERSION
 from updater import (REQUIRED, API_URL, GITHUB, UpdateError, Updater, parse_release,
                      source_plan, safe_extract, current_launcher)
 
-NEXT="0.1.3"
+NEXT="0.1.4"
 
 
 def package(version=NEXT, inject=None):
     stream=io.BytesIO()
     with zipfile.ZipFile(stream,"w",compression=zipfile.ZIP_DEFLATED) as z:
-        for file in sorted(REQUIRED):
+        for file in sorted(REQUIRED | {"setup_deps.py"}):
             data=('APP_VERSION="'+version+'"\n') if file=="app.py" else "test public release"
             z.writestr("SmartRoute/"+file,data)
         if inject:inject(z)
@@ -86,7 +86,7 @@ class UpdaterTests(unittest.TestCase):
             history=Updater(data,NEXT,source).snapshot()["history"]
             self.assertEqual(history[0]["event"],"activated")
             # Pointer verifies the actual installed source files before forwarding.
-            (launcher.parent/"app.py").write_text("APP_VERSION=\"0.1.3\"\n# tampered")
+            (launcher.parent/"app.py").write_text("APP_VERSION=\"0.1.4\"\n# tampered")
             with self.assertRaises(UpdateError):current_launcher(data,APP_VERSION)
     def test_digest_mismatch_and_changed_release_refuse(self):
         with tempfile.TemporaryDirectory() as d:
