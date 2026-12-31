@@ -20,7 +20,7 @@ from app import Service, Server, Handler, APP_VERSION
 from updater import (REQUIRED, API_URL, GITHUB, UpdateError, Updater, parse_release,
                      source_plan, safe_extract, current_launcher)
 
-NEXT="0.2.6"
+NEXT=APP_VERSION.rsplit(".",1)[0]+"."+str(int(APP_VERSION.rsplit(".",1)[1])+1)
 
 
 def package(version=NEXT, inject=None):

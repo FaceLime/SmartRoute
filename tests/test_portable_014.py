@@ -20,7 +20,7 @@ from routing import initial
 from updater import Updater, UpdateError, GITHUB, safe_extract, current_launcher
 from build_release import build, build_portable
 
-NEXT="0.2.5"
+NEXT=APP_VERSION.rsplit(".",1)[0]+"."+str(int(APP_VERSION.rsplit(".",1)[1])+1)
 
 
 def mock_native(folder,version):
