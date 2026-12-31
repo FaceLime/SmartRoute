@@ -11,9 +11,9 @@ PRESETS = [
 ("community","Steam · сообщество","https://steamcommunity.com/","200-399","direct_first",["steamcommunity.com"]),
 ("downloads","Steam · загрузки","https://cdn.cloudflare.steamstatic.com/","200-399/404","direct_first",["steamcontent.com","steamstatic.com","steamserver.net","steamusercontent.com"]),
 ("steam_auth","Steam · авторизация","https://login.steampowered.com/","200-399/404","direct_first",["login.steampowered.com","steam-api.com","api.steampowered.com"]),
-("steam_chat","Steam · чат","https://steam-chat.com/","200-399","direct_first",["steam-chat.com"]),
+("steam_chat","Steam · чат","https://steamcommunity.com/chat/","200-399","direct_first",["steam-chat.com"]),
 ("steam","Steam · прочее","https://store.steampowered.com/","200-399","direct_first",["steampowered.com","valvesoftware.com"]),
-("discord_media","Discord · медиа","https://cdn.discordapp.com/","200-399/404","vpn",["cdn.discordapp.com","media.discordapp.net","discordcdn.com"]),
+("discord_media","Discord · медиа","https://cdn.discordapp.com/embed/avatars/0.png","200","vpn",["cdn.discordapp.com","media.discordapp.net","discordcdn.com"]),
 ("discord_voice","Discord · голос/видео","https://discord.com/api/v10/gateway","200-299","stable",["discord.media"]),
 ("discord","Discord · текст и обновления","https://discord.com/api/v10/gateway","200-299","vpn",["discord.com","discord.gg","discordapp.com","discordapp.net","discordstatus.com"]),
 ("youtube","YouTube","https://www.youtube.com/generate_204","200-299","latency",["youtube.com","youtu.be","googlevideo.com","ytimg.com","youtube-nocookie.com"]),
@@ -26,6 +26,10 @@ PRESETS = [
 ("other_ai","Другие AI","https://openrouter.ai/","200-399","stable",["openrouter.ai","deepseek.com","kimi.com","groq.com"]),
 ("default","Остальные ресурсы","https://www.gstatic.com/generate_204","204","vpn",[])]
 META={row[0]:row for row in PRESETS}
+# Old results from the CDN root/Steam chat root do not measure the corrected
+# public media object/web-chat endpoint. Preserve old SQLite rows, but never
+# use them as current health evidence. Unchanged probes retain revision zero.
+PROBE_REVISIONS={"steam_chat":1,"discord_media":1}
 SENSITIVE={"opencode","openai","chatgpt","anthropic","gemini","github","other_ai"}
 MODES={"direct","vpn","direct_first","vpn_first","latency","stable","fixed","region","auto","block"}
 LAN=["IP-CIDR,127.0.0.0/8,DIRECT,no-resolve","IP-CIDR,10.0.0.0/8,DIRECT,no-resolve","IP-CIDR,172.16.0.0/12,DIRECT,no-resolve","IP-CIDR,192.168.0.0/16,DIRECT,no-resolve","IP-CIDR,169.254.0.0/16,DIRECT,no-resolve","IP-CIDR6,::1/128,DIRECT,no-resolve","IP-CIDR6,fc00::/7,DIRECT,no-resolve","IP-CIDR6,fe80::/10,DIRECT,no-resolve","DOMAIN,localhost,DIRECT",*[f"DOMAIN-SUFFIX,{s},DIRECT" for s in ("local","lan","home","home.arpa")]]

@@ -61,7 +61,7 @@ class OneClickIndependentQA(unittest.TestCase):
             try:self.assertEqual(reopened._tun_preferences,{'dns':'quad9','hybrid':False});self.assertFalse(reopened.core.running);self.assertFalse(reopened.tun['active']);self.assertFalse(reopened.tun['connect_warning']);self.assertEqual(reopened.tun['connect_attempt'],0)
             finally:reopened.close()
     def test_cold_installed_prerequisites_and_hard_block_before_launch(self):
-        for cause in ('ready','missing_mihomo','missing_xray','proxy','admin','forwarding','pending_running','uncertain','snapshot_error'):
+        for cause in ('ready','missing_mihomo','missing_xray','missing_xray_hybrid','proxy','admin','forwarding','pending_running','uncertain','snapshot_error'):
             with tempfile.TemporaryDirectory() as d:
                 s,c=make(d);b=legacy.baseline();_,safe,plain,_=legacy.prepared()
                 try:
@@ -69,7 +69,7 @@ class OneClickIndependentQA(unittest.TestCase):
                         c.running=False;c.bridge.running=False;s.active=None
                         for g in r.META:s.st['groups'][g]['selected']='DIRECT' if g=='ru' else safe['id']
                     if cause=='missing_mihomo':c.installed=False
-                    if cause=='missing_xray':
+                    if cause in ('missing_xray','missing_xray_hybrid'):
                         node=r.parse('vless://00000000-0000-4000-8000-000000000033@example.invalid:443?security=tls&type=ws&heartbeatPeriod=7')[0][0];s.st['subs'][0]['nodes'].append(node);c.bridge.installed=False
                     if cause in ('proxy','admin','forwarding'):b[cause]=not b[cause]
                     if cause=='pending_running':s.st['settings']['geo']=not s.st['settings']['geo']
@@ -82,9 +82,9 @@ class OneClickIndependentQA(unittest.TestCase):
                     def start_after_check(cfg):order.append('isolated_start');return start_isolated(cfg)
                     c.start.side_effect=start_after_check
                     with patch.object(tw,'read_snapshot',side_effect=read_snapshot) as read,patch.object(tw,'wait_observation',side_effect=observation(s,c,b)),patch.object(app,'download_core') as dl,patch.object(app,'download_xray') as dx:
-                        connect(s);read.assert_called();dl.assert_not_called();dx.assert_not_called()
-                        if cause=='ready':
-                            self.assertEqual(s.tun['connect_phase'],'active',s.result);self.assertTrue(s.tun['active']);c.start.assert_called_once();c.start_tun.assert_called_once();self.assertLess(order.index('read_only_snapshot'),order.index('isolated_start'));self.assertEqual(s._tun_preferences['dns'],'quad9')
+                        connect(s,hybrid=cause=='missing_xray_hybrid');read.assert_called();dl.assert_not_called();dx.assert_not_called()
+                        if cause in ('ready','missing_xray'):
+                            self.assertEqual(s.tun['connect_phase'],'active',s.result);self.assertTrue(s.tun['active']);c.start.assert_not_called();c.stop.assert_not_called();c.start_tun.assert_called_once();self.assertEqual(read.call_count,2);self.assertEqual(s._tun_preferences['dns'],'quad9')
                         else:
                             self.assertEqual(s.tun['connect_phase'],'blocked',(cause,s.result,s.tun));c.start.assert_not_called();c.start_tun.assert_not_called();c.probe_detail.assert_not_called();self.assertFalse(s.tun['connect_warning']);self.assertEqual(s._tun_preferences['dns'],'cloudflare')
                 finally:
@@ -202,7 +202,7 @@ class OneClickIndependentQA(unittest.TestCase):
             c.probe_detail.return_value={"status":"ok","delay":3,"reason":"expected_http_status","http_code":200}
             try:
                 with patch.object(tw,"read_snapshot",return_value=before),patch.object(tw,"wait_observation",side_effect=observation(s,c,before)):
-                    connect(s);self.assertEqual(s.tun["connect_phase"],"warning",s.result);c.probe_detail.assert_not_called();c.start.assert_called_once();c.start_tun.assert_not_called()
+                    connect(s);self.assertEqual(s.tun["connect_phase"],"warning",s.result);c.probe_detail.assert_not_called();c.start.assert_not_called();c.stop.assert_not_called();c.start_tun.assert_not_called();self.assertTrue(s.tun["connect_cold_review"])
                     continuation(s,s.tun["connect_attempt"],routes=True);self.assertTrue(s.tun["active"],s.result);c.start_tun.assert_called_once()
                     self.assertFalse(s.matrix_job);wait(lambda:not s._connect_probe_thread.is_alive())
                     self.assertEqual(s.routes()["default"],safe["id"]);self.assertEqual(s.routes()["ru"],"DIRECT")

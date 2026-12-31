@@ -10,7 +10,7 @@ import hybrid_tun
 import installed_apps as inventory
 from portable import legacy_root, resolve_data_root, prepare_data_root, migration_message, validate_data_root, check_data_access, legacy_available, load_legacy_settings, PortableError
 ROOT=Path(getattr(__import__("sys"),"_MEIPASS",Path(__file__).resolve().parent))
-APP_VERSION="0.2.12"
+APP_VERSION="0.2.13"
 LIMITS={"active":(15,3600),"reserve":(60,86400),"inactive":(120,86400),"recover":(30,3600),"timeout":(2,20),"errors":(2,10),"successes":(2,10),"cooldown":(60,3600),"parallel":(1,4),"candidates":(1,8)}
 class Store:
     def __init__(self,path,dev=False):
@@ -24,6 +24,7 @@ class Store:
         columns={row[1] for row in self.db.execute("PRAGMA table_info(probes)")}
         if "reason" not in columns:self.db.execute("ALTER TABLE probes ADD COLUMN reason TEXT")
         if "http_code" not in columns:self.db.execute("ALTER TABLE probes ADD COLUMN http_code INTEGER")
+        if "probe_revision" not in columns:self.db.execute("ALTER TABLE probes ADD COLUMN probe_revision INTEGER NOT NULL DEFAULT 0")
         self.db.execute("CREATE TABLE IF NOT EXISTS diagnostics(t REAL,action TEXT,outcome TEXT,payload TEXT)")
         self.db.commit()
     def save(self):self.vault.save(self.state)
@@ -32,11 +33,11 @@ class Store:
             self.db.execute("INSERT INTO events VALUES(?,?)",(time.time(),msg));self.db.execute("DELETE FROM events WHERE rowid NOT IN (SELECT rowid FROM events ORDER BY t DESC LIMIT 1000)");self.db.commit()
     def record(self,g,n,status,delay,reason=None,http_code=None):
         with self.lock:
-            self.db.execute("INSERT INTO probes(t,g,n,status,delay,reason,http_code) VALUES(?,?,?,?,?,?,?)",(time.time(),g,n,status,delay,reason,http_code))
+            self.db.execute("INSERT INTO probes(t,g,n,status,delay,reason,http_code,probe_revision) VALUES(?,?,?,?,?,?,?,?)",(time.time(),g,n,status,delay,reason,http_code,PROBE_REVISIONS.get(g,0)))
             self.db.execute("DELETE FROM probes WHERE t < ?",(time.time()-7*86400,));self.db.commit()
     def hist(self,g,n):
         with self.lock:
-            return [dict(t=t,status=s,delay=d,reason=r,http_code=c) for t,s,d,r,c in self.db.execute("SELECT t,status,delay,reason,http_code FROM probes WHERE g=? AND n=? ORDER BY t DESC LIMIT 12",(g,n))]
+            return [dict(t=t,status=s,delay=d,reason=r,http_code=c) for t,s,d,r,c in self.db.execute("SELECT t,status,delay,reason,http_code FROM probes WHERE g=? AND n=? AND probe_revision=? ORDER BY t DESC LIMIT 12",(g,n,PROBE_REVISIONS.get(g,0)))]
     def diagnostic(self,action,outcome,**payload):
         # Only program-generated categories/IDs enter this table. Never arbitrary
         # exception messages, user labels, addresses, subscription URLs or config.
@@ -118,9 +119,9 @@ class Service:
         self.dev=dev;self.migration=None;self.legacy_path=None if dev else legacy_root();self.entry_path=Path(getattr(__import__("sys"),"executable",__file__) if getattr(__import__("sys"),"frozen",False) else __file__).resolve();self.store=Store(path,dev);self.core=Core(self.store.path/"core",exe,xray_exe);self.guard=threading.RLock()
         self.active=None;self.matrix_job=False;self.task="";self.result="";self.shutdown=threading.Event();self.last_change={};self.rotate={}; self.last_update={}
         self.diag=None;self.result_status="";self.core_error=None;self.apply_status="none";self.apply_reason="";self.progress=None;self.cancel_check=threading.Event();self.worker=None;self.stop_requested=threading.Event();self.stop_gate=threading.Lock();self.stop_worker=None
-        self.tun={"supported":os.name=="nt" and not dev and exe is None,"active":False,"status":"idle","reasons":[],"checks":{},"blocked_groups":[],"degraded_groups":[],"dns":None,"cleanup":"not_run","soft_conflicts":[],"hard_conflicts":[],"can_override":False,"hybrid_requested":False,"hybrid_active":False,"hybrid_ready":False,"binding_reason":"not_checked","binding_family":"not_checked","ipv6_capture":None,"ignored_adapters":[],"xray_schema_count":0,"xray_eligible_count":0,"xray_excluded_count":0,"xray_address_status":"not_checked","xray_address_dns":None,"xray_resolved_count":None,"xray_address_failures":{},"xray_address_blocked_groups":[],"start_phase":"not_started","start_error":None,"route_override_available":False,"conflict_override_available":False,"unverified_groups":[],"rejected_groups":[],"policy_guarded_groups":[],"route_override_active":False,"connect_phase":"idle","connect_attempt":0,"connect_warning":False,"connect_dns":None,"connect_hybrid":None,"connect_allow_local_adapter_changes":False,"local_adapter_changes_allowed":False,"local_adapter_warning":False,"local_adapter_warning_count":0,"connect_routes":{"total":0,"done":0,"ok":0,"failed":0,"skipped":0}}
+        self.tun={"supported":os.name=="nt" and not dev and exe is None,"active":False,"status":"idle","reasons":[],"checks":{},"blocked_groups":[],"degraded_groups":[],"dns":None,"cleanup":"not_run","soft_conflicts":[],"hard_conflicts":[],"can_override":False,"hybrid_requested":False,"hybrid_active":False,"hybrid_ready":False,"binding_reason":"not_checked","binding_family":"not_checked","ipv6_capture":None,"ignored_adapters":[],"xray_schema_count":0,"xray_eligible_count":0,"xray_excluded_count":0,"xray_address_status":"not_checked","xray_address_dns":None,"xray_resolved_count":None,"xray_address_failures":{},"xray_address_blocked_groups":[],"start_phase":"not_started","start_error":None,"route_override_available":False,"conflict_override_available":False,"unverified_groups":[],"rejected_groups":[],"policy_guarded_groups":[],"route_override_active":False,"connect_phase":"idle","connect_attempt":0,"connect_warning":False,"connect_cold_review":False,"connect_dns":None,"connect_hybrid":None,"connect_allow_local_adapter_changes":False,"local_adapter_changes_allowed":False,"local_adapter_warning":False,"local_adapter_warning_count":0,"connect_routes":{"total":0,"done":0,"ok":0,"failed":0,"skipped":0}}
         self.elevation={"available":False,"admin":False,"status":"idle","reason":""};self.elevation_request=None
-        self._tun_review=None;self._tun_review_dns=None;self._tun_route_review=None;self._tun_base_scope=None;self._tun_final_scope=None;self._connect_pins=None;self._connect_probe_thread=None;self._connect_probe_cancel=threading.Event();self._connect_timing={}
+        self._tun_review=None;self._tun_review_dns=None;self._tun_route_review=None;self._tun_base_scope=None;self._tun_final_scope=None;self._connect_pins=None;self._connect_cold=None;self._connect_probe_thread=None;self._connect_probe_cancel=threading.Event();self._connect_timing={}
         self._tun_preferences=self._load_tun_preferences()
         self._tun_before=None;self._tun_device=None;self._tun_original=None;self._tun_binding=None;self._tun_last_observation=0;self._tun_monitor=None;self._hot_session=None;self._hot_review=None
         self._tun_marker=self.store.path/"tun-recovery.json"
@@ -293,21 +294,22 @@ class Service:
         bridge=getattr(self.core,"bridge",None)
         if isinstance(bridge,XrayBridge) and bridge.running:own.append(bridge.proc.pid)
         return own
-    def _route_scope(self,routes,strict,relaxed,blocked,degraded):
+    def _route_scope(self,routes,strict,relaxed,blocked,degraded,source=None):
         # Private, one-use snapshot identity. No credentials or endpoint IDs
         # leave the process in the review, UI, or diagnostic export.
-        digest=hashlib.sha256(json.dumps(self.active,sort_keys=True,ensure_ascii=False,allow_nan=False).encode()).hexdigest()
+        digest=hashlib.sha256(json.dumps(self.active if source is None else source,sort_keys=True,ensure_ascii=False,allow_nan=False).encode()).hexdigest()
         rows=tuple(sorted((g,routes[g],strict["groups"][g]["selected"],relaxed["groups"][g]["selected"],
                             relaxed["groups"][g]["mode"],bool(relaxed["groups"][g].get("allow_direct"))) for g in META))
         return (digest,rows,tuple(sorted(blocked)),tuple(sorted(degraded)))
-    def _connect_selections(self,routes,hybrid_ids=None):
+    def _connect_selections(self,routes,hybrid_ids=None,source=None):
         """Only fill REJECT when existing policy authorizes a protected node.
         Explicit routes, fixed pins, direct and block policies remain untouched.
         """
-        nodes=all_nodes(self.active);selected=dict(routes)
+        source=self.active if source is None else source
+        nodes=all_nodes(source);selected=dict(routes)
         last=(self.st.get("last_good") or {}).get("groups",{})
         for g in META:
-            group=self.active["groups"][g];saved=group.get("selected");pin=group.get("pin")
+            group=source["groups"][g];saved=group.get("selected");pin=group.get("pin")
             if group["mode"] in ("block","direct"):continue
             if routes[g]=="DIRECT" and saved!="DIRECT" and pin!="DIRECT":
                 selected[g]="REJECT" # isolated default is not explicit DIRECT consent
@@ -320,23 +322,44 @@ class Service:
             preferred=[saved,last.get(g,{}).get("selected")]
             selected[g]=next((n for n in preferred if n in options),None) or next((n for n in sorted(options) if self._healthy_tun(g,n)),None) or sorted(options)[0]
         return selected
-    def _route_candidates(self,routes,hybrid_ids=None,fast=False):
-        selected_routes=self._connect_selections(routes,hybrid_ids) if fast else routes
+    def _route_candidates(self,routes,hybrid_ids=None,fast=False,source=None):
+        snap=self.active if source is None else source
+        selected_routes=self._connect_selections(routes,hybrid_ids,source) if fast else routes
         health={}
         def healthy(g,n):
             key=(g,n)
-            if key not in health:health[key]=(not fast or selected_routes[g]==routes[g]) and self._healthy_tun(g,n)
+            if key not in health:health[key]=(not fast or source is not None or selected_routes[g]==routes[g]) and self._healthy_tun(g,n)
             return health[key]
-        strict,blocked,degraded=tun_snapshot(self.active,selected_routes,healthy,hybrid_ids)
-        relaxed,_,_=tun_snapshot(self.active,selected_routes,healthy,hybrid_ids,allow_unverified=True)
+        strict,blocked,degraded=tun_snapshot(snap,selected_routes,healthy,hybrid_ids)
+        relaxed,_,_=tun_snapshot(snap,selected_routes,healthy,hybrid_ids,allow_unverified=True)
         affected=set(blocked)|set(degraded)
         kept={g for g in affected if relaxed["groups"][g]["selected"] not in ("DIRECT","REJECT")}
         guarded=sorted(g for g in kept if healthy(g,relaxed["groups"][g]["selected"]))
         unverified=sorted(kept-set(guarded))
         rejected=sorted(g for g in affected if relaxed["groups"][g]["selected"]=="REJECT")
-        scope=self._route_scope(routes,strict,relaxed,blocked,degraded)+(tuple(unverified),tuple(rejected),tuple(guarded))
+        scope=self._route_scope(routes,strict,relaxed,blocked,degraded,source)+(tuple(unverified),tuple(rejected),tuple(guarded))
         return strict,relaxed,blocked,degraded,scope,unverified,rejected,guarded
-    def _tun_preflight(self,hybrid=False,allow_conflicts=False,review=None,allow_unverified=False,route_review=None,fast=False):
+    def _cold_saved_snapshot(self):
+        with self.store.lock:
+            snap={k:copy.deepcopy(self.st[k]) for k in ("subs","groups","rules","settings")}
+            snap["app_routes"]=copy.deepcopy(self.st.get("app_routes",{}))
+        # Validate saved exact process policies before any process starts.
+        snap["app_routes"]=effective_app_routes(snap["app_routes"])
+        return snap
+    def _cold_connect_plan(self):
+        snap=self._cold_saved_snapshot();nodes=all_nodes(snap);routes={}
+        for g,group in snap["groups"].items():
+            opts=allowed(group,nodes,g)
+            if group["mode"]=="block":routes[g]="REJECT";continue
+            if group["mode"]=="direct":routes[g]="DIRECT";continue
+            # Match explicit persisted selector intent, not the isolated
+            # core's implicit default DIRECT for direct-first groups.
+            selected=group.get("pin") or group.get("selected")
+            routes[g]=selected if selected in opts else "REJECT"
+        return {"attempt":self.tun["connect_attempt"],"source":snap,"routes":routes}
+    def _cold_still_current(self,cold):
+        return bool(cold and cold["attempt"]==self.tun["connect_attempt"] and not self.core.running and not self.core.bridge.running and self.active is None and self.core.installed and self._cold_saved_snapshot()==cold["source"])
+    def _tun_preflight(self,hybrid=False,allow_conflicts=False,review=None,allow_unverified=False,route_review=None,fast=False,cold=None):
         if not self.tun["supported"]:raise UserError("TUN доступен только на Windows с официальным ядром.")
         if self.tun["active"] or self._tun_before is not None:raise UserError("Сначала отключите TUN.")
         self.tun.update(status="checking",reasons=[],checks={},blocked_groups=[],degraded_groups=[],soft_conflicts=[],hard_conflicts=[],can_override=False,hybrid_requested=hybrid,binding_reason="not_checked",binding_family="not_checked",ipv6_capture=None,ignored_adapters=[],xray_address_status="not_checked",xray_address_dns=None,xray_resolved_count=None,xray_address_failures={},xray_address_blocked_groups=[],route_override_available=False,conflict_override_available=False,unverified_groups=[],rejected_groups=[],policy_guarded_groups=[],route_override_active=False)
@@ -375,7 +398,7 @@ class Service:
             except Exception:
                 reasons.append("Предыдущий сеанс TUN не подтверждён. Перезагрузите Windows и выполните проверку снова.")
         candidate=None;blocked=[];degraded=[];hybrid_ids=set()
-        xnodes={k:n for k,n in all_nodes(self.active or self.st).items() if n.get("backend")=="xray" and not n.get("excluded")}
+        xnodes={k:n for k,n in all_nodes(cold["source"] if cold is not None else self.active or self.st).items() if n.get("backend")=="xray" and not n.get("excluded")}
         schema_ids={ident for ident,node in xnodes.items() if hybrid_tun.eligible(node)} if hybrid else set()
         self.tun["xray_schema_count"]=len(schema_ids)
         if hybrid:
@@ -391,16 +414,18 @@ class Service:
             if binding is not None and not hybrid_ids:reasons.append("Нет Xray-узлов с подтверждённой схемой гибридного TUN.")
         self.tun.update(hybrid_ready=False,xray_eligible_count=len(hybrid_ids),xray_excluded_count=len(xnodes)-len(hybrid_ids),hard_conflicts=hard)
         route_problem=False;scope=None;unverified=[];rejected=[];guarded=[]
-        if not self.core.running or not self.active:
+        if cold is not None and not self._cold_still_current(cold):
+            reasons.append("Сохранённая конфигурация или состояние ядра изменились. Повторите подключение TUN.")
+        elif cold is None and (not self.core.running or not self.active):
             reasons.append("Сначала запустите изолированное ядро и проверьте маршруты.")
-        elif self._configuration_changed(self.st,self.active):
+        elif cold is None and self._configuration_changed(self.st,self.active):
             reasons.append("Сначала примените сохранённые изменения в изолированном ядре.")
         else:
-            routes=self.routes()
+            routes=cold["routes"] if cold is not None else self.routes()
             if set(routes)!=set(META):
                 reasons.append("Ядро не подтвердило все действующие маршруты.")
             else:
-                strict,relaxed,blocked,degraded,scope,unverified,rejected,guarded=self._route_candidates(routes,hybrid_ids if hybrid else None,fast=fast)
+                strict,relaxed,blocked,degraded,scope,unverified,rejected,guarded=self._route_candidates(routes,hybrid_ids if hybrid else None,fast=fast,**({"source":cold["source"]} if cold is not None else {}))
                 candidate=strict
                 selected=not hybrid or any(g["selected"] in hybrid_ids for g in strict["groups"].values())
                 relaxed_selected=not hybrid or any(g["selected"] in hybrid_ids for g in relaxed["groups"].values())
@@ -428,10 +453,14 @@ class Service:
         self.tun.update(status=status,reasons=reasons,checks=checks,blocked_groups=sorted(blocked),degraded_groups=sorted(degraded),
                         can_override=can_override,conflict_override_available=can_override,route_override_available=route_available,
                         unverified_groups=unverified,rejected_groups=rejected,policy_guarded_groups=guarded)
+        soft_counts={}
+        for row in soft:
+            kind="process" if row.get("kind")=="process" else "local_dns" if row.get("kind")=="adapter" and row.get("reason")=="local_dns" else "other_adapter" if row.get("kind")=="adapter" else "unknown"
+            soft_counts[kind]=soft_counts.get(kind,0)+1
         self.store.diagnostic("tun_preflight","ok" if status=="ready" else "warning" if status=="warning" else "blocked",
-                              checks=checks,blocked_groups=sorted(blocked),degraded_groups=sorted(degraded),soft_count=len(soft),hard_count=len(hard),route_override=approved)
+                              checks=checks,blocked_groups=sorted(blocked),degraded_groups=sorted(degraded),soft_count=len(soft),hard_count=len(hard),soft_conflict_kind_counts=soft_counts,route_override=approved)
         return before,candidate
-    def _resolve_hybrid_candidate(self,before,base_candidate,dns,allow_unverified=False,route_review=None,fast=False):
+    def _resolve_hybrid_candidate(self,before,base_candidate,dns,allow_unverified=False,route_review=None,fast=False,cold=None):
         """Actual selected DNS pinning; schema admission is not address readiness."""
         binding=tun_windows.physical_binding(before)
         if binding is None:raise UserError("Физический интерфейс Xray не подтверждён.")
@@ -452,7 +481,7 @@ class Service:
                 self._connect_timing["dns_reuse_count"]+=1
             else:
                 dns_started=time.monotonic()
-                resolved,failures=hybrid_tun.resolve_nodes_report(all_nodes(self.active),binding,dns,Cancel())
+                resolved,failures=hybrid_tun.resolve_nodes_report(all_nodes(cold["source"] if cold is not None else self.active),binding,dns,Cancel())
                 if fast:
                     self._connect_timing["dns_resolve_count"]+=1
                     self._connect_timing["dns_ms"]=self._connect_timing.get("dns_ms",0)+round((time.monotonic()-dns_started)*1000)
@@ -465,13 +494,13 @@ class Service:
             self.store.diagnostic("hybrid_address_resolution","error",dns=dns,reason="internal_error")
             raise UserError("Не удалось проверить защищённые адреса Xray.") from None
         failures={k:int(v) for k,v in failures.items() if k in hybrid_tun.ADDRESS_FAILURES and type(v) is int and v>0}
-        routes=self.routes()
+        routes=cold["routes"] if cold is not None else self.routes()
         if set(routes)!=set(META):
             self.tun.update(status="blocked",hybrid_ready=False,route_override_available=False,can_override=False,conflict_override_available=False,
                             xray_address_status=("ready" if len(resolved)==self.tun["xray_eligible_count"] else "partial") if resolved else "failed",xray_resolved_count=len(resolved),xray_address_failures=failures,reasons=["Ядро не подтвердило все действующие маршруты."])
             self.tun["checks"].update(addresses_ready=False,routes_ready=False)
             raise UserError("Не удалось подтвердить действующие маршруты.")
-        strict,relaxed,blocked,degraded,scope,unverified,rejected,guarded=self._route_candidates(routes,set(resolved),fast=fast)
+        strict,relaxed,blocked,degraded,scope,unverified,rejected,guarded=self._route_candidates(routes,set(resolved),fast=fast,**({"source":cold["source"]} if cold is not None else {}))
         self._tun_final_scope=scope
         approved=bool(allow_unverified and route_review and route_review.get("final")==scope)
         candidate=relaxed if approved else strict
@@ -482,7 +511,7 @@ class Service:
         admitted=self.tun["xray_eligible_count"];unresolved=max(0,admitted-len(resolved))
         if unresolved>sum(failures.values()):failures["internal_error"]=failures.get("internal_error",0)+unresolved-sum(failures.values())
         address_status="failed" if not resolved else "partial" if unresolved else "ready"
-        previous_nodes=all_nodes(self.active)
+        previous_nodes=all_nodes(cold["source"] if cold is not None else self.active)
         address_blocked=sorted(g for g,node in routes.items() if previous_nodes.get(node,{}).get("backend")=="xray" and hybrid_tun.eligible_for_binding(previous_nodes[node],binding) and node not in resolved)
         pins_ready=bool(potential_selected and not Cancel().is_set())
         routes_ready=bool(not blocked and strict_selected and not (fast and unverified) and not Cancel().is_set())
@@ -507,12 +536,12 @@ class Service:
         else:self.tun.update(status="ready",reasons=[])
         self.store.diagnostic("hybrid_address_resolution","ok" if usable else "warning" if self.tun["status"]=="warning" else "blocked",dns=dns,admitted=admitted,resolved=len(resolved),failures=failures,address_blocked_groups=address_blocked,blocked_groups=sorted(blocked),degraded_groups=sorted(degraded))
         return candidate,{k:resolved[k] for k in available},binding,usable
-    def _tun_preflight_result(self,hybrid=False,dns="cloudflare",prepared=None,fast=False):
+    def _tun_preflight_result(self,hybrid=False,dns="cloudflare",prepared=None,fast=False,cold=None):
         self._tun_review=None;self._tun_review_dns=None;self._tun_route_review=None
         self.tun.update(start_phase="not_started",start_error=None)
-        before,candidate=prepared if prepared is not None else self._tun_preflight(hybrid,fast=fast)
+        before,candidate=prepared if prepared is not None else self._tun_preflight(hybrid,fast=fast,**({"cold":cold} if cold is not None else {}))
         if hybrid and self.tun["status"] in ("ready","warning"):
-            self._resolve_hybrid_candidate(before,candidate,dns,fast=fast)
+            self._resolve_hybrid_candidate(before,candidate,dns,fast=fast,**({"cold":cold} if cold is not None else {}))
         if self.tun["status"] in ("ready","warning"):
             self._tun_review=(hybrid,tun_windows.soft_identity(self.tun["soft_conflicts"]))
             self._tun_review_dns=dns if hybrid else None
@@ -584,9 +613,9 @@ class Service:
             self._tun_preferences=value
         return True
     def _invalidate_connect_warning(self):
-        self._connect_pins=None
+        self._connect_pins=None;self._connect_cold=None
         pending=self.tun["connect_warning"]
-        self.tun["connect_warning"]=False
+        self.tun["connect_warning"]=False;self.tun["connect_cold_review"]=False
         if self.tun["connect_phase"]=="warning":self.tun["connect_phase"]="idle"
         if pending and not self.tun["active"]:
             self.tun.update(status="idle",can_override=False,conflict_override_available=False,route_override_available=False,
@@ -602,9 +631,9 @@ class Service:
     def _connect_cancelled(self):
         return self.shutdown.is_set() or self.stop_requested.is_set() or self.cancel_check.is_set()
     def _refresh_connect_routes(self,actual,hybrid):
-        """Background service reachability; never selects routes or delays TUN.
-        No exclusive matrix reservation. Stop/safety observation and hot
-        selectors remain independently actionable.
+        """Background checks and bounded protected route repair.
+        No exclusive matrix reservation; a failed individual service never
+        stops a confirmed system TUN or silently falls back to DIRECT.
         """
         nodes=all_nodes(self.active)
         jobs=[(g,n) for g,n in actual.items() if n in nodes and not nodes[n].get("excluded")
@@ -615,14 +644,15 @@ class Service:
         self.tun["connect_routes"]={"total":len(jobs),"done":0,"ok":0,"failed":0,"skipped":0}
         self._connect_probe_cancel.clear()
         conf=self.active["settings"];parallel=max(1,min(4,int(conf["parallel"])));timeout=max(2,min(8,int(conf["timeout"])));deadline=time.monotonic()+35
+        failed=[]
         def current():
             return self._hot_session==session and self.tun["active"] and self.tun["connect_attempt"]==attempt and self.core.running and not self._connect_cancelled() and not self._connect_probe_cancel.is_set()
-        def probe(job):
+        def probe(job,repair=False):
             g,node=job
             with self.guard:
                 if not current() or time.monotonic()>=deadline:
                     if self.tun["connect_attempt"]==attempt:self.tun["connect_routes"]["skipped"]+=1
-                    return
+                    return False
             _,_,url,expect,_,_=META[g]
             try:
                 detail=self.core.probe_detail(node,url,expect,timeout)
@@ -632,12 +662,62 @@ class Service:
             with self.guard:
                 if not current():
                     if self.tun["connect_attempt"]==attempt:self.tun["connect_routes"]["skipped"]+=1
-                    return
+                    return False
+                ok=detail["status"]=="ok"
                 self.store.record(g,node,detail["status"],detail["delay"],detail["reason"],detail["http_code"])
-                self.store.diagnostic("tun_connect_probe",detail["status"],group=g,node=node,reason=detail["reason"],http_code=detail["http_code"])
-                progress=self.tun["connect_routes"];progress["done"]+=1;progress["ok" if detail["status"]=="ok" else "failed"]+=1
+                self.store.diagnostic("tun_connect_repair_probe" if repair else "tun_connect_probe",detail["status"],group=g,node=node,reason=detail["reason"],http_code=detail["http_code"])
+                progress=self.tun["connect_routes"];progress["done"]+=1;progress["ok" if ok else "failed"]+=1
+                if not repair and detail["status"] in ("fail","uncertain"):failed.append((g,node))
+                return ok
+        def alternatives(g,old):
+            # Fixed/manual pins, explicit DIRECT/block, and any edited draft
+            # retain the user's choice. Only an unpinned adaptive policy can
+            # select another protected node after a fresh successful check.
+            # A one-click background repair never changes the control-plane
+            # ChatGPT/OpenAI routes or the catch-all route. That preserves the
+            # live control connection; the user can still explicitly choose
+            # a different route through normal manual controls.
+            if g in {"chatgpt","openai","default"} or not self._tun_original:return []
+            original=self._tun_original["groups"][g];applied=self.active["groups"][g];draft=self.st["groups"][g]
+            policy_keys=("mode","region","pin","allow_direct","paused")
+            if original.get("paused") or applied.get("paused") or original.get("pin") or applied.get("pin") or original["mode"] not in ("vpn","vpn_first","direct_first","latency","stable","region","auto"):return []
+            if any(original.get(k)!=draft.get(k) for k in policy_keys):return []
+            allowed_nodes=allowed(applied,all_nodes(self.active),g);pool=self._hot_pool(g)
+            choices=[n for n in allowed_nodes if n not in ("DIRECT","REJECT",old) and n in pool]
+            return sorted(choices,key=lambda n:(-score(self.store.hist(g,n),applied["mode"]),n))[:max(0,min(2,int(conf["candidates"])))]
+        def repair(job):
+            g,old=job
+            with self.guard:
+                if not current() or time.monotonic()>=deadline:return
+                if self.routes().get(g)!=old:return
+                choices=alternatives(g,old)
+            for candidate in choices:
+                with self.guard:
+                    if not current() or time.monotonic()>=deadline or self.routes().get(g)!=old:return
+                    self.tun["connect_routes"]["total"]+=1
+                if not probe((g,candidate),True):continue
+                with self.guard:
+                    if not current() or self.routes().get(g)!=old or candidate not in alternatives(g,old) or not self._healthy_tun(g,candidate):return
+                    try:self.core.select(g,candidate)
+                    except Exception:
+                        # Both old and candidate are protected eligible nodes;
+                        # classify exact controller readback, never silently
+                        # assume a successful switch or use unreviewed DIRECT.
+                        if self.routes().get(g)!=candidate:
+                            self.store.diagnostic("tun_connect_repair","error",group=g,reason="selection_failed");return
+                    self.active["groups"][g]["selected"]=candidate
+                    self.last_change[g]=time.time()
+                    if self._hot_review and self._hot_review["group"]==g:self._hot_review=None
+                    self.store.diagnostic("tun_connect_repair","ok",group=g,node=candidate)
+                    self.event(META[g][1]+": найден доступный защищённый маршрут без перезапуска TUN.")
+                    return
+            with self.guard:
+                if current() and choices:self.store.diagnostic("tun_connect_repair","unavailable",group=g,reason="no_confirmed_alternative")
         def run():
             with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:list(pool.map(probe,jobs))
+            # At most five groups/two additional probes each. Results update
+            # their selected routes locally for this session, not the vault.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:list(pool.map(repair,failed[:5]))
             with self.guard:
                 if not self.shutdown.is_set() and self.tun["connect_attempt"]==attempt:
                     self.store.diagnostic("tun_connect_background","completed",**self.tun["connect_routes"])
@@ -646,8 +726,8 @@ class Service:
         except Exception:
             self.tun["connect_routes"]["skipped"]=len(jobs)
     def _connect_blocked(self,message=None):
-        self._connect_pins=None
-        self.tun.update(connect_phase="blocked",connect_warning=False)
+        self._connect_pins=None;self._connect_cold=None
+        self.tun.update(connect_phase="blocked",connect_warning=False,connect_cold_review=False)
         if message:
             self.tun.update(status="blocked",reasons=[message],can_override=False,conflict_override_available=False,route_override_available=False)
         self.result_status="warning"
@@ -657,39 +737,36 @@ class Service:
         try:
             if self._connect_cancelled():raise UserError("Подключение отменено.")
             if not self.tun["supported"]:return self._connect_blocked("TUN доступен только на Windows с официальным ядром.")
-            # Even before creating isolated processes, read Windows and check
-            # hard conflicts/admin/proxy/uncertain restoration.
+            # Cold preparation never launches or pretends to own an isolated
+            # process. A saved selector plan goes directly to validated TUN.
             self.tun["connect_phase"]="preflight"
-            before,candidate=self._tun_preflight(hybrid,fast=True)
-            checks=self.tun["checks"]
-            if self.tun["hard_conflicts"] or not all(checks.get(k) is True for k in ("admin","network","proxy_clear")) or self.tun["cleanup"]=="uncertain":
-                return self._connect_blocked()
-            if self._connect_cancelled():raise UserError("Подключение отменено.")
+            cold=None
             if not self.core.running:
                 if self.core.bridge.running:return self._connect_blocked("Сначала остановите оставшееся собственное ядро Xray.")
+                cold=self._cold_connect_plan();self._connect_cold=cold
+                self._connect_timing["cold_direct"]=True
+            before,candidate=self._tun_preflight(hybrid,fast=True,**({"cold":cold} if cold is not None else {}))
+            checks=self.tun["checks"]
+            if self.tun["hard_conflicts"] or not all(checks.get(k) is True for k in ("admin","network","proxy_clear")) or self.tun["cleanup"]=="uncertain":return self._connect_blocked()
+            if self._connect_cancelled():raise UserError("Подключение отменено.")
+            if cold is not None:
                 if not self.core.installed:return self._connect_blocked("Сначала скачайте проверенное ядро Mihomo в разделе Настройки → Ядра и запуск.")
-                needs_xray=any(n.get("backend")=="xray" and not n.get("excluded") for n in all_nodes(self.st).values())
-                if (needs_xray or hybrid) and not self.core.bridge.installed:return self._connect_blocked("Сначала скачайте проверенное ядро Xray в разделе Настройки → Ядра и запуск.")
+                if hybrid and not self.core.bridge.installed:return self._connect_blocked("Сначала скачайте проверенное ядро Xray в разделе Настройки → Ядра и запуск.")
                 if hybrid and not self.tun["xray_eligible_count"]:return self._connect_blocked("Нет совместимых Xray-узлов; выберите другой режим или проверьте подписку.")
-                self.tun["connect_phase"]="starting_isolated"
-                started=time.monotonic();self.apply()
-                self._connect_timing["isolated_ms"]=round((time.monotonic()-started)*1000)
-                if self._connect_cancelled():raise UserError("Подключение отменено.")
-                self.tun["connect_phase"]="preflight"
-                before,candidate=self._tun_preflight(hybrid,fast=True)
             elif not self.active or self._configuration_changed(self.st,self.active):
                 return self._connect_blocked("Сначала примените сохранённые изменения в изолированном ядре.")
             if self.tun["status"] not in ("ready","warning"):return self._connect_blocked()
             self.tun["connect_phase"]="preflight"
-            result=self._tun_preflight_result(hybrid,dns,prepared=(before,candidate),fast=True)
+            result=self._tun_preflight_result(hybrid,dns,prepared=(before,candidate),fast=True,**({"cold":cold} if cold is not None else {}))
             if self._connect_cancelled():raise UserError("Подключение отменено.")
             if self.tun["status"]=="warning":
-                self.tun.update(connect_phase="warning",connect_warning=True)
+                self.tun.update(connect_phase="warning",connect_warning=True,connect_cold_review=cold is not None)
                 self.result_status="warning"
                 return "Проверка завершена. Подтвердите показанные предупреждения перед включением TUN."
             if self.tun["status"]!="ready":return self._connect_blocked()
             self.tun["connect_phase"]="starting_tun"
-            result=self._start_tun(dns,hybrid,False,False,fast=True,**({"allow_local_adapter_changes":True} if allow_local_adapter_changes else {}))
+            result=self._start_tun(dns,hybrid,False,False,fast=True,**({"cold":cold,"prepared":(before,candidate)} if cold is not None else {}),**({"allow_local_adapter_changes":True} if allow_local_adapter_changes else {}))
+            self._connect_cold=None
             if self._connect_cancelled():raise UserError("Подключение отменено.")
             self.tun.update(connect_phase="active",connect_warning=False)
             return result
@@ -706,11 +783,12 @@ class Service:
             if type(attempt) is not int or attempt!=self.tun["connect_attempt"] or not self.tun["connect_warning"] or d["dns"]!=self.tun["connect_dns"] or d.get("hybrid",False)!=self.tun["connect_hybrid"] or d.get("allow_local_adapter_changes",False)!=self.tun["connect_allow_local_adapter_changes"]:
                 raise UserError("Предупреждение относится к другой проверке. Повторите подключение TUN.")
             self.cancel_check.clear()
-            self.tun.update(connect_warning=False,connect_phase="starting_tun")
+            self.tun.update(connect_warning=False,connect_cold_review=False,connect_phase="starting_tun")
     def _start_reviewed_tun(self,d):
         continuing="connect_attempt" in d
         try:
-            result=self._start_tun(d["dns"],d.get("hybrid",False),d.get("allow_conflicts",False),d.get("allow_unverified_routes",False),**({"fast":True} if continuing else {}),**({"allow_local_adapter_changes":True} if d.get("allow_local_adapter_changes") is True else {}))
+            cold=self._connect_cold if continuing else None
+            result=self._start_tun(d["dns"],d.get("hybrid",False),d.get("allow_conflicts",False),d.get("allow_unverified_routes",False),**({"fast":True} if continuing else {}),**({"cold":cold} if cold is not None else {}),**({"allow_local_adapter_changes":True} if d.get("allow_local_adapter_changes") is True else {}))
             if continuing:
                 if self._connect_cancelled():raise UserError("Подключение отменено.")
                 self.tun["connect_phase"]="active"
@@ -718,6 +796,8 @@ class Service:
         except Exception:
             if continuing:self.tun["connect_phase"]="cancelled" if self._connect_cancelled() else "failed"
             raise
+        finally:
+            if continuing:self._connect_cold=None
     def _tun_error_details(self,phase,reason,observation=None,route_mismatch_count=None,post_probe_failed=None):
         data={"phase":phase,"reason":reason}
         # Only known core categories are safe to share; never exception text,
@@ -736,9 +816,9 @@ class Service:
         if type(route_mismatch_count) is int:data["route_mismatch_count"]=route_mismatch_count
         if type(post_probe_failed) is int:data["post_probe_failed"]=post_probe_failed
         return data
-    def _start_tun(self,dns,hybrid=False,allow_conflicts=False,allow_unverified=False,fast=False,allow_local_adapter_changes=False):
+    def _start_tun(self,dns,hybrid=False,allow_conflicts=False,allow_unverified=False,fast=False,allow_local_adapter_changes=False,cold=None,prepared=None):
         self.tun.update(start_phase="preflight",start_error=None)
-        try:return self._start_tun_impl(dns,hybrid,allow_conflicts,allow_unverified,**({"fast":True} if fast else {}),**({"allow_local_adapter_changes":True} if allow_local_adapter_changes is True else {}))
+        try:return self._start_tun_impl(dns,hybrid,allow_conflicts,allow_unverified,**({"fast":True} if fast else {}),**({"allow_local_adapter_changes":True} if allow_local_adapter_changes is True else {}),**({"cold":cold,"prepared":prepared} if cold is not None else {}))
         except Exception:
             if self.tun["start_error"] is None:
                 phase=self.tun["start_phase"]
@@ -751,18 +831,19 @@ class Service:
                     if not self.tun["reasons"]:self.tun["reasons"]=["Запуск TUN не подтверждён: "+reason+"."]
                 self.store.diagnostic("tun_start","error",cleanup=self.tun["cleanup"],**details)
             raise
-    def _start_tun_impl(self,dns,hybrid=False,allow_conflicts=False,allow_unverified=False,fast=False,allow_local_adapter_changes=False):
+    def _start_tun_impl(self,dns,hybrid=False,allow_conflicts=False,allow_unverified=False,fast=False,allow_local_adapter_changes=False,cold=None,prepared=None):
         if self.shutdown.is_set() or self.stop_requested.is_set():raise UserError("Запуск отменён: запрошена остановка.")
         review=self._tun_review if not hybrid or self._tun_review_dns==dns else None;self._tun_review=None;self._tun_review_dns=None
         route_review=self._tun_route_review;self._tun_route_review=None
         if route_review and (route_review["hybrid"]!=hybrid or route_review["dns"]!=dns):route_review=None
-        before,candidate=self._tun_preflight(hybrid,allow_conflicts,review,allow_unverified,route_review,fast=fast)
+        if cold is not None and not self._cold_still_current(cold):raise UserError("Сохранённая конфигурация или состояние ядра изменились. Повторите подключение TUN.")
+        before,candidate=prepared if cold is not None and prepared is not None else self._tun_preflight(hybrid,allow_conflicts,review,allow_unverified,route_review,fast=fast,**({"cold":cold} if cold is not None else {}))
         if self.tun["status"]!="ready":raise UserError("TUN не запущен. Устраните блокирующие условия проверки.")
         device="SmartRoute-"+secrets.token_hex(4);plan=None;binding=None;base_candidate=candidate
         address_state=None
         if hybrid:
             self.tun["start_phase"]="address_resolution"
-            candidate,pins,binding,usable=self._resolve_hybrid_candidate(before,base_candidate,dns,allow_unverified,route_review,fast=fast)
+            candidate,pins,binding,usable=self._resolve_hybrid_candidate(before,base_candidate,dns,allow_unverified,route_review,fast=fast,**({"cold":cold} if cold is not None else {}))
             self._connect_pins=None
             if not usable:raise UserError("TUN не запущен; выбранные адреса или маршруты Xray не подтверждены.")
             address_state={k:copy.deepcopy(self.tun[k]) for k in ("xray_address_status","xray_address_dns","xray_resolved_count","xray_address_failures","xray_address_blocked_groups","blocked_groups","degraded_groups","hybrid_ready","unverified_groups","rejected_groups","policy_guarded_groups","route_override_available")}
@@ -776,7 +857,7 @@ class Service:
         if fast:self._connect_timing["validation_ms"]=round((time.monotonic()-started)*1000)
         self.tun["start_phase"]="recheck"
         # Re-read after validation to reduce time-of-check/time-of-use gap.
-        fresh,candidate2=self._tun_preflight(hybrid,allow_conflicts,review,allow_unverified,route_review,fast=fast)
+        fresh,candidate2=self._tun_preflight(hybrid,allow_conflicts,review,allow_unverified,route_review,fast=fast,**({"cold":cold} if cold is not None else {}))
         if self.tun["status"]!="ready" or candidate2!=base_candidate or not tun_windows.same_network(fresh,before) or hybrid and tun_windows.physical_binding(fresh)!=binding:
             self.tun.update(status="blocked",reasons=["Состояние сети или маршрутов изменилось. Повторите проверку TUN."])
             raise UserError("Состояние изменилось; TUN не запущен.")
@@ -785,7 +866,8 @@ class Service:
             self.tun["checks"].update(addresses_ready=address_checks["addresses_ready"],routes_ready=address_checks["routes_ready"])
         with self.guard:
             if self.shutdown.is_set() or self.stop_requested.is_set():raise UserError("Запуск отменён: запрошена остановка.")
-            original=copy.deepcopy(self.active);previous=copy.deepcopy(self.core.config)
+            if cold is not None and not self._cold_still_current(cold):raise UserError("Сохранённая конфигурация или состояние ядра изменились. Повторите подключение TUN.")
+            original=copy.deepcopy(cold["source"] if cold is not None else self.active);previous=None if cold is not None else copy.deepcopy(self.core.config)
             if is_reparse(self._tun_marker):raise UserError("Небезопасный путь состояния TUN.")
             # Crash marker never stores raw snapshot and can never enable TUN.
             atom(self._tun_marker,json.dumps({"boot":fresh["boot"]}).encode())
@@ -793,9 +875,10 @@ class Service:
             self.tun.update(status="starting",dns=dns,cleanup="not_run",hybrid_active=bool(plan),ipv6_capture=None,route_override_active=bool(allow_unverified),local_adapter_changes_allowed=allow_local_adapter_changes is True,local_adapter_warning=False,local_adapter_warning_count=0)
             observation=None;route_mismatch_count=None;post_probe_failed=None
             try:
-                self.tun["start_phase"]="stop_isolated"
-                started=time.monotonic();self.core.stop()
-                if fast:self._connect_timing["isolated_stop_ms"]=round((time.monotonic()-started)*1000)
+                if cold is None:
+                    self.tun["start_phase"]="stop_isolated"
+                    started=time.monotonic();self.core.stop()
+                    if fast:self._connect_timing["isolated_stop_ms"]=round((time.monotonic()-started)*1000)
                 if self.stop_requested.is_set() or self.shutdown.is_set():raise UserError("Запуск отменён.")
                 self.tun["start_phase"]="core_start"
                 started=time.monotonic();self.core.start_tun(cfg)
@@ -847,6 +930,7 @@ class Service:
                         raise UserError("Физический интерфейс изменился во время проверки Xray.")
                 if self.stop_requested.is_set() or self.shutdown.is_set():raise UserError("Запуск отменён.")
                 self.active=candidate
+                if cold is not None:self.apply_status="none";self.apply_reason=""
                 self._hot_session=secrets.token_urlsafe(24);self._hot_review=None
                 self.tun.update(active=True,status="active",reasons=[],start_phase="active",start_error=None)
                 self._tun_last_observation=time.monotonic()
@@ -860,7 +944,7 @@ class Service:
                             self._observe_tun_once()
                     self._tun_monitor=threading.Thread(target=watch_ipv4,name="SmartRoute IPv4-only TUN monitor",daemon=True)
                     self._tun_monitor.start()
-                self.store.diagnostic("tun_start","ok",dns=dns,hybrid=bool(plan),blocked_groups=self.tun["degraded_groups"],route_override=bool(allow_unverified),unverified_groups=self.tun["unverified_groups"],rejected_groups=self.tun["rejected_groups"],policy_guarded_groups=self.tun["policy_guarded_groups"])
+                self.store.diagnostic("tun_start","ok",dns=dns,hybrid=bool(plan),blocked_groups=self.tun["degraded_groups"],route_override=bool(allow_unverified),unverified_groups=self.tun["unverified_groups"],rejected_groups=self.tun["rejected_groups"],policy_guarded_groups=self.tun["policy_guarded_groups"],local_adapter_changes_allowed=bool(allow_local_adapter_changes),local_adapter_warning_count=self.tun.get("local_adapter_warning_count",0))
                 self.event("TUN запущен для системного трафика. Прямые правила и LAN остаются прямыми.")
                 if fast:
                     self.tun["connect_phase"]="active"
