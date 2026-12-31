@@ -108,6 +108,11 @@ def build_windows(out):
         icon=make_icon(work/"SmartRoute.ico")
         manifest=work/"SmartRoute-release.json"
         manifest.write_text(json.dumps({"schema":1,"layout":"portable","version":version,"python":"3.12","arch":"x64"}),encoding="utf-8")
+        # Separate sidecar preserves the exact v1 release manifest accepted by
+        # already-installed portable updaters. Both are covered by the ZIP SHA.
+        live_manifest=work/"SmartRoute-live-ui.json"
+        live_manifest.write_text(json.dumps({"schema":1,"layout":"session-owner","ui_version":version,
+            "session_protocol":1,"owner_api":1,"ui_only_compatible":True}),encoding="utf-8")
         webview_spec=importlib.util.find_spec("webview")
         if webview_spec is None or not webview_spec.submodule_search_locations:raise RuntimeError("pywebview package missing")
         webview_dir=Path(next(iter(webview_spec.submodule_search_locations)))
@@ -116,6 +121,7 @@ def build_windows(out):
             "--workpath",str(work/"build"),"--specpath",str(work),
             "--add-data",f"{ROOT/'web'}:web",
             "--add-data",f"{manifest}:.",
+            "--add-data",f"{live_manifest}:.",
             "--add-data",f"{notices}:third_party_notices",
             "--collect-data","webview",
             # Managed interop DLLs and all WebView2Loader architecture directories
@@ -148,6 +154,14 @@ def build_windows(out):
         if (native/"data").exists() or (local/"SmartRoute").exists():
             raise RuntimeError("Frozen self-test unexpectedly created persistent application data")
         print("Frozen SmartRoute --self-test passed.")
+        # Test the actual windowed executable's inherited private IPC handles,
+        # exact process identity and GUI lease replacement on Windows. The
+        # harness uses only isolated test state, never system TUN or DNS.
+        subprocess.run([sys.executable,str(ROOT/"scripts"/"windows_session_smoke.py"),"--native",str(exe)],
+                       cwd=ROOT,check=True,timeout=120)
+        if (native/"data").exists() or (local/"SmartRoute").exists():
+            raise RuntimeError("Frozen session smoke unexpectedly created persistent application data")
+        print("Frozen session-owner protocol smoke passed.")
         # The canonical package retains source compatibility for 0.1.2/0.1.3
         # updaters; the new portable updater only needs the clean archive.
         old=build(out,native)

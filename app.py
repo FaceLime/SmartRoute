@@ -3,7 +3,7 @@ import argparse, atexit, hashlib, concurrent.futures, copy, datetime, http.serve
 from pathlib import Path
 from routing import *
 from engine import *
-from updater import Updater, UpdateError, current_launcher, open_launcher, is_reparse
+from updater import Updater, UpdateError, current_launcher, open_launcher, is_reparse, LIVE_SESSION_PROTOCOL, LIVE_OWNER_API
 from xray_convert import MASK_TYPE_CLASSES
 import tun_windows
 import hybrid_tun
@@ -126,6 +126,7 @@ class Service:
         if self._tun_marker.exists() or is_reparse(self._tun_marker):
             self.tun.update(status="uncertain",cleanup="uncertain",reasons=["Предыдущий сеанс TUN не подтверждён. Перезагрузите Windows и выполните проверку снова."])
         self.updater=Updater(self.store.path,APP_VERSION,shutdown=self.shutdown)
+        self.live_update_request=None;self.live_update_pending=False;self.live_ui_status="idle";self.ui_version=APP_VERSION
         self.core.bridge_exit_callback=self._bridge_exited
         self.core.startup_cancelled=lambda:self.shutdown.is_set() or self.stop_requested.is_set()
         self.scheduler=threading.Thread(target=self.loop,daemon=True);self.scheduler.start()
@@ -984,7 +985,7 @@ class Service:
             return False
     def loop(self):
         while not self.shutdown.wait(10):
-            if not self.dev:self.updater.tick()
+            if not self.dev and not self.live_update_pending:self.updater.tick()
             if self.stop_requested.is_set():continue
             if self.task and not self.tun["active"]:continue
             if (self.core.config or {}).get("_xray") and not self.core.bridge.running:
@@ -1094,6 +1095,20 @@ class Service:
                 "legacy_migration":(self.migration or {}).get("status","not_checked"),
                 "legacy_available":found,"can_import_legacy":bool(found and self._legacy_destination_empty()),
                 "can_open":os.name=="nt" and not self.dev}
+    def _live_ui_state(self,updates=None):
+        updates=self.updater.snapshot() if updates is None else updates
+        live=updates.get("live") or {}
+        supported=callable(self.live_update_request)
+        status=self.live_ui_status if self.live_update_pending or self.live_ui_status=="failed" and live.get("status") not in ("active","deferred") else live.get("status","idle")
+        if status not in ("idle","staging","candidate_pending","active","deferred","failed"):
+            status="active" if self.ui_version!=APP_VERSION else "idle"
+        if not supported:status="idle"
+        restart_required=bool(self.ui_version!=APP_VERSION or supported and live.get("status")=="deferred")
+        restart_version=self.ui_version if self.ui_version!=APP_VERSION else (updates.get("staged") or {}).get("version") if restart_required else None
+        return {"supported":supported,"role":"active" if supported else "legacy","status":status,
+                "compatible":live.get("compatible") if supported else None,"candidate_version":live.get("candidate_version") if supported else None,
+                "reason":live.get("reason") if supported else None,"backend_restart_required":restart_required,"restart_version":restart_version,
+                "pending":bool(self.live_update_pending)}
     def state(self):
         # Keep UI polling responsive during guarded start/stop/verification.
         # Snapshots are captured under the short store lock, never the long
@@ -1136,7 +1151,10 @@ class Service:
                 c=self.core.api("/connections",timeout=1)
                 traffic={"up":c.get("uploadTotal",0),"down":c.get("downloadTotal",0),"connections":len(c.get("connections",[]))}
             except Exception:pass
-        return {"version":APP_VERSION,"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"elevation":copy.deepcopy(self.elevation),"stopping":self.stop_requested.is_set(),"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":pending,"pending_status":pending_status,"pending_reason":pending_reason,"tun":copy.deepcopy(self.tun),"tun_preferences":copy.deepcopy(self._tun_preferences),"xray":xray,"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") and (n.get("backend")!="xray" or xray["running"]) for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good")),"updates":self.updater.snapshot(),"build_type":"portable" if getattr(__import__("sys"),"frozen",False) else "source","data_layout":"portable","migration":self.migration,"data_location":self._data_location()}
+        updates=self.updater.snapshot()
+        return {"version":APP_VERSION,"backend_version":APP_VERSION,"owner_version":APP_VERSION,"ui_version":self.ui_version,
+                "session_protocol":LIVE_SESSION_PROTOCOL,"owner_api":LIVE_OWNER_API,"ui_role":"active" if callable(self.live_update_request) else "legacy",
+                "ui_candidate":False,"live_ui":self._live_ui_state(updates),"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"elevation":copy.deepcopy(self.elevation),"stopping":self.stop_requested.is_set(),"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":pending,"pending_status":pending_status,"pending_reason":pending_reason,"tun":copy.deepcopy(self.tun),"tun_preferences":copy.deepcopy(self._tun_preferences),"xray":xray,"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") and (n.get("backend")!="xray" or xray["running"]) for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good")),"updates":updates,"build_type":"portable" if getattr(__import__("sys"),"frozen",False) else "source","data_layout":"portable","migration":self.migration,"data_location":self._data_location()}
     def diagnostics(self):
         # This export is shareable: it deliberately includes no labels, URLs,
         # addresses, credentials, configuration, process list or Windows routes.
@@ -1150,7 +1168,8 @@ class Service:
             if n not in ("DIRECT","REJECT") and not re.fullmatch(r"N-[0-9a-f]{20}",n):continue
             hist=self.store.hist(g,n)
             groups[g]={"route":n,"last_probe":hist[0] if hist else None}
-        return {"schema":1,"version":APP_VERSION,"created_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),"platform":{"os":platform.system(),"release":platform.release(),"arch":platform.machine()},"core":{"installed":self.core.installed,"running":running,"api_responding":bool(routes),"version":VERSION if running else None,"isolated":not self.tun["active"],"error":self.core_error},"tun":{**{k:copy.deepcopy(v) for k,v in self.tun.items() if k not in ("soft_conflicts","hard_conflicts","ignored_adapters")},"ignored_adapter_count":len(self.tun["ignored_adapters"]),"soft_conflict_count":len(self.tun["soft_conflicts"]),"hard_conflict_count":len(self.tun["hard_conflicts"]),"hard_conflict_kinds":sorted({x["kind"] for x in self.tun["hard_conflicts"]})},"xray":self._xray_state(),"subscriptions":subs,"configured_nodes":count,"groups":groups,"progress":self.progress,"diagnostic_events":self.store.diagnostic_rows()}
+        return {"schema":1,"version":APP_VERSION,"backend_version":APP_VERSION,"ui_version":self.ui_version,
+                "live_ui":self._live_ui_state(),"created_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),"platform":{"os":platform.system(),"release":platform.release(),"arch":platform.machine()},"core":{"installed":self.core.installed,"running":running,"api_responding":bool(routes),"version":VERSION if running else None,"isolated":not self.tun["active"],"error":self.core_error},"tun":{**{k:copy.deepcopy(v) for k,v in self.tun.items() if k not in ("soft_conflicts","hard_conflicts","ignored_adapters")},"ignored_adapter_count":len(self.tun["ignored_adapters"]),"soft_conflict_count":len(self.tun["soft_conflicts"]),"hard_conflict_count":len(self.tun["hard_conflicts"]),"hard_conflict_kinds":sorted({x["kind"] for x in self.tun["hard_conflicts"]})},"xray":self._xray_state(),"subscriptions":subs,"configured_nodes":count,"groups":groups,"progress":self.progress,"diagnostic_events":self.store.diagnostic_rows()}
     def _update_result(self,action,version=None):
         try:
             if action=="update_check":
@@ -1169,10 +1188,12 @@ class Service:
         # The HTTP handler will ACK after this succeeds, then signal shutdown.
         with self.guard:
             if self.shutdown.is_set():raise UserError("Приложение завершает работу")
-            if self.stop_requested.is_set() or self.task or self.matrix_job:raise UserError("Дождитесь завершения текущей операции")
+            if self.tun["active"] or self._tun_before is not None or self.tun["cleanup"]=="uncertain":raise UserError("Перед полным обновлением отключите TUN и подтвердите восстановление сети.")
+            if self.stop_requested.is_set() or self.task or self.matrix_job or self.live_update_pending:raise UserError("Дождитесь завершения текущей операции")
             self.task="Подготовка новой версии";self.result="";self.result_status=""
         try:
-            self.updater.install(version)
+            if self.ui_version!=APP_VERSION and version==self.ui_version:self.updater.prepare_backend_restart(version)
+            else:self.updater.install(version)
             self.store.diagnostic("update_install","ok")
             self.result="Новая версия установлена. SmartRoute завершит работу и откроет её после освобождения блокировки."
             self.result_status="ok"
@@ -1182,8 +1203,52 @@ class Service:
             raise
         finally:
             with self.guard:self.task=""
+    def _install_live_update(self,version):
+        # The native session owner alone implements authenticated candidate
+        # readiness, process ownership and lease transfer. Backend/core/jobs
+        # remain untouched throughout this reservation.
+        with self.stop_gate:
+            with self.guard:
+                if self.shutdown.is_set():raise UserError("Приложение завершает работу")
+                if not callable(self.live_update_request):raise UserError("Живое обновление интерфейса в этом режиме недоступно.")
+                if self.stop_requested.is_set() or self.task or self.matrix_job or self.live_update_pending:raise UserError("Дождитесь завершения текущей операции")
+                if self.tun["cleanup"]=="uncertain":raise UserError("Сначала подтвердите состояние сети Windows.")
+                self.live_update_pending=True;self.live_ui_status="staging";self.task="Обновление интерфейса";self.result="";self.result_status=""
+        try:
+            message=self.live_update_request(version)
+            if self.updater.live_status=="deferred":
+                self.live_ui_status="deferred"
+                self.result=str(message or "Версия подготовлена, но требуется полный перезапуск после отключения TUN.")
+                self.result_status="warning"
+                self.store.diagnostic("live_ui_update","deferred",version=version,reason=self.updater.live_reason)
+            elif self.updater.ui_current==version and self.ui_version==version and self.updater.live_status=="active":
+                self.live_ui_status="active"
+                self.result=str(message or "Интерфейс обновлён; ядра продолжают работать. Новый backend будет активирован при обычном перезапуске.")
+                self.result_status="ok"
+                self.store.diagnostic("live_ui_update","ok",version=version)
+            else:
+                self.live_ui_status="failed"
+                self.result="Новый интерфейс не подтверждён; прежняя сессия сохранена."
+                self.result_status="error"
+                self.store.diagnostic("live_ui_update","error",reason="candidate_not_confirmed")
+                raise UserError(self.result)
+        except UpdateError as e:
+            self.live_ui_status="failed";self.result=str(e);self.result_status="error"
+            self.store.diagnostic("live_ui_update","error",reason=e.code)
+            raise
+        except UserError:
+            self.live_ui_status="failed";self.result_status="error"
+            self.result=self.result or "Не удалось подтвердить новый интерфейс. Прежняя сессия сохранена."
+            raise UserError(self.result) from None
+        except Exception:
+            self.live_ui_status="failed";self.result="Не удалось безопасно обновить интерфейс. Прежняя сессия не должна быть остановлена."
+            self.result_status="error";self.store.diagnostic("live_ui_update","error",reason="candidate_failed")
+            raise UserError(self.result) from None
+        finally:
+            with self.guard:self.live_update_pending=False;self.task=""
     def action(self,a,d):
         if a!="exit" and self.shutdown.is_set():raise UserError("Приложение завершает работу")
+        if self.live_update_pending:raise UserError("Дождитесь окончания безопасной замены интерфейса.")
         if a in ("stop","tun_stop"):return self._request_stop()
         if a not in ("exit","cancel_check") and self.stop_requested.is_set():raise UserError("Дождитесь окончания остановки ядра.")
         if a=="open_data_folder":
@@ -1217,9 +1282,16 @@ class Service:
             return
         if a=="update_install":
             if self.core.bridge.running and not self.core.running:raise UserError("Сначала остановите оставшийся собственный Xray.")
-            if self.tun["active"] or self._tun_before is not None or self.tun["cleanup"]=="uncertain":raise UserError("Перед обновлением отключите TUN и подтвердите восстановление сети.")
             version=d.get("version")
             if not isinstance(version,str) or not re.fullmatch(r"[0-9.]{5,30}",version):raise UserError("Сначала выберите доступное обновление")
+            if "restart" in d and type(d["restart"]) is not bool:raise UserError("Некорректный режим обновления.")
+            if callable(self.live_update_request):
+                if d.get("confirm") is not True or set(d)-{"action","version","confirm","restart"}:raise UserError("Явно подтвердите режим обновления.")
+                if not d.get("restart",False):
+                    self._install_live_update(version);return
+            elif d.get("restart") is False:
+                raise UserError("Живое обновление интерфейса в этом режиме недоступно.")
+            if self.tun["active"] or self._tun_before is not None or self.tun["cleanup"]=="uncertain":raise UserError("Перед полным обновлением отключите TUN и подтвердите восстановление сети.")
             self._install_update(version)
             return
         if a in ("start","apply_config","rollback","download","download_xray","tun_start","tun_preflight","tun_connect") and self.core.bridge.running and not self.core.running:
@@ -1290,7 +1362,10 @@ class Service:
             if self.task or self.matrix_job:raise UserError("Дождитесь завершения проверки")
             self.set_route(d["group"],d.get("node"),True);return
         if a=="exit":
-            self.shutdown.set();return
+            with self.guard:
+                if self.live_update_pending:raise UserError("Дождитесь окончания безопасной замены интерфейса.")
+                self.shutdown.set()
+            return
         if self.stop_requested.is_set() or self.task or self.matrix_job:raise UserError("Дождитесь завершения текущей операции")
         with self.store.lock:
             if self.shutdown.is_set():raise UserError("Приложение завершает работу")
@@ -1364,6 +1439,7 @@ class Service:
                         finish();return
                 if self.shutdown.wait(.05):return
         with self.stop_gate:
+            if self.live_update_pending:raise UserError("Дождитесь окончания безопасной замены интерфейса.")
             if self.stop_requested.is_set():return
             self.stop_requested.set();self.cancel_check.set()
             phase=self.tun["connect_phase"]
@@ -1433,7 +1509,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not 0<size<=4_300_000 or self.headers.get("Content-Type")!="application/json":raise UserError("Некорректный запрос")
             d=json.loads(self.rfile.read(size))
             if d.get("action") in ("exit","update_install"):
-                if d.get("action")=="update_install":self.server.service.action("update_install",d)
+                if self.server.service.live_update_pending:raise UserError("Дождитесь окончания безопасной замены интерфейса.")
+                if d.get("action")=="update_install":
+                    self.server.service.action("update_install",d)
+                    if callable(self.server.service.live_update_request) and not d.get("restart",False):
+                        self.send(200,{"ok":True});self.wfile.flush();return
                 elif self.server.service._tun_before is not None:
                     service=self.server.service
                     service.cancel_check.set()

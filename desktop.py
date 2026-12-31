@@ -1,8 +1,8 @@
 """Native Windows entry point for SmartRoute.
 
-Both the embedded WebView2 window and the localhost HTTP service belong to this
-process. There is no separate backend process to leave running when the window
-closes; the service's existing Core.stop/Windows Job Object handles Mihomo.
+Frozen builds retain one portable owner of Service, Jobs and the instance lock.
+A private inherited-pipe UI child can be replaced without stopping that owner.
+Source/developer builds retain the existing in-process window.
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import importlib.metadata
 import importlib.util
 import json
 import os
+import urllib.parse
 from pathlib import Path
 import secrets
 import sys
@@ -22,6 +23,8 @@ from app import Handler, Server, Service, free_port, APP_VERSION, ROOT
 from portable import PortableError, legacy_root, resolve_data_root, prepare_data_root, migration_message, validate_data_root, check_data_access, create_webview_session, cleanup_webview_session
 from updater import current_launcher, open_launcher, UpdateError
 from elevation import ParentHandoff,await_parent,ElevationError,admin as current_admin
+from session_ipc import IPCError, PeerClient, inherited_streams, owner_alive, serve_self_test, startup_deadline, ROLE, TEST_ROLE
+from session_owner import SessionOwner
 
 RUNTIME_URL = "https://developer.microsoft.com/microsoft-edge/webview2/#download-section"
 RUNTIME_CLIENT = r"Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
@@ -95,19 +98,21 @@ def instance_lock(root: Path, wait_seconds: float = 0):
 class LocalRuntime:
     """Run the existing, authenticated loopback backend on a background thread."""
 
-    def __init__(self, root: Path, port: int = 18900, dev: bool = False, core=None,portable=False,legacy=None):
+    def __init__(self, root: Path, port: int = 18900, dev: bool = False, core=None,portable=False,legacy=None,http=True):
         self.root = root
         self.port = port
         self.dev = dev
         self.core = core
         self.portable=portable
         self.legacy=legacy
+        self.http=bool(http)
         self.lock = None
         self.service = None
         self.server = None
         self.thread = None
         self.last_close_result = None
         self.elevation_handoff = None
+        self.session_owner = None
         self.cache_session = None
         self.cache_identity = None
 
@@ -144,12 +149,13 @@ class LocalRuntime:
                 self.service.migration=report
                 notice=migration_message(report)
                 if notice:self.service.result=notice;self.service.result_status="ok";self.service.event(notice)
-            self.server = Server(("127.0.0.1", free_port(self.port)), Handler)
-            self.server.service = self.service
-            self.server.token = secrets.token_urlsafe(32)
-            self.server.timeout = 0.25
-            self.thread = threading.Thread(target=self._run, name="SmartRoute HTTP", daemon=True)
-            self.thread.start()
+            if self.http:
+                self.server = Server(("127.0.0.1", free_port(self.port)), Handler)
+                self.server.service = self.service
+                self.server.token = secrets.token_urlsafe(32)
+                self.server.timeout = 0.25
+                self.thread = threading.Thread(target=self._run, name="SmartRoute HTTP", daemon=True)
+                self.thread.start()
             return self
         except BaseException:
             self.close()
@@ -202,6 +208,12 @@ class LocalRuntime:
                     self.last_close_result = self.service.close()
             finally:
                 try:
+                    # UI action threads may still be finishing synchronous
+                    # updater I/O. Stop network first, then retain the original
+                    # data byte-lock until they complete or frozen process dies.
+                    if self.session_owner is not None and not self.session_owner.join_workers():
+                        if os.name=="nt" and getattr(sys,"frozen",False):os._exit(1)
+                        raise StartupError("Не удалось завершить закрытый канал SmartRoute.")
                     if self.cache_session is not None:
                         # Browser subprocess ACLs/locks must never postpone
                         # instance-lock release. Preserve the cache on failure.
@@ -301,7 +313,8 @@ def run_window(runtime: LocalRuntime, webview):
         # Native X / Alt+F4 / taskbar Close need their own warning.
         if shutdown_event.is_set():
             arm_exit_watchdog();return True
-        if not confirm_native_exit(window,runtime.service):return False
+        if getattr(runtime.service,"update_in_progress",False):return False
+        if not getattr(runtime.service,"candidate",False) and not confirm_native_exit(window,runtime.service):return False
         native_closing.set();arm_exit_watchdog();shutdown_event.set()
         return True
 
@@ -352,6 +365,190 @@ def show_error(message: str):
         print(message, file=sys.stderr)
 
 
+
+class ChildService:
+    """UI-local facade: no Store, Core, updater, controller secret or data lock."""
+    def __init__(self, client):
+        self.client=client
+        self.shutdown=threading.Event()
+        self.tun={}
+        self._tun_before=None
+        self.candidate=client.candidate
+        self.retired=False
+        self.exit_sent=False
+        self.update_in_progress=False
+
+    def request(self,op,data=None):
+        return self.client.request(op,data)
+
+    def state(self):
+        value=self.request("state")
+        if not isinstance(value,dict):raise IPCError("Не получено состояние SmartRoute.")
+        self.tun={"active":bool((value.get("tun") or {}).get("active"))}
+        self.candidate=value.get("ui_candidate") is True
+        return value
+
+    def control(self):
+        value=self.request("control")
+        if not isinstance(value,dict):raise IPCError("Не получено состояние сеанса.")
+        self.candidate=value.get("candidate") is True
+        if value.get("retire") is True:
+            self.retired=True
+            self.shutdown.set()
+
+
+class ChildHandler(Handler):
+    """Only local static assets and a narrow owner RPC bridge.
+
+    Unlike legacy source Handler, an unauthenticated HTML GET cannot reveal
+    the per-window API capability. The token is supplied as a private in-memory
+    WebView URL fragment and is removed by the frontend.
+    """
+    def do_GET(self):
+        path=urllib.parse.urlsplit(self.path).path
+        if not self.good(path.startswith("/api/")):return
+        try:
+            if path=="/":
+                self.send(200,(ROOT/"web/index.html").read_text(encoding="utf-8").replace("__TOKEN__",""),"text/html; charset=utf-8")
+            elif path in ("/app.js","/style.css"):
+                self.send(200,(ROOT/"web"/path[1:]).read_bytes(),"text/javascript; charset=utf-8" if path.endswith(".js") else "text/css; charset=utf-8")
+            elif path=="/api/state":self.send(200,self.server.service.state())
+            elif path=="/api/diagnostics":self.send(200,self.server.service.request("diagnostics"))
+            elif path=="/api/licenses":
+                file=ROOT/"third_party_notices"/"THIRD_PARTY_NOTICES.txt"
+                if not file.is_file() or file.stat().st_size>4_000_000:raise IPCError("Файл лицензий не найден.")
+                self.send(200,{"text":file.read_text(encoding="utf-8")})
+            else:self.send(404,{"error":"Не найдено"})
+        except IPCError as exc:self.send(400,{"error":str(exc)[:600]})
+        except Exception:self.send(500,{"error":"Не удалось получить данные"})
+
+    def do_POST(self):
+        if not self.good(True):return
+        service=self.server.service
+        try:
+            if self.path not in ("/api/action","/api/ui-ready"):
+                self.send(404,{"error":"Не найдено"});return
+            size=int(self.headers.get("Content-Length","0"))
+            if not 0<size<=4_300_000 or self.headers.get("Content-Type")!="application/json":
+                raise IPCError("Некорректный запрос")
+            data=json.loads(self.rfile.read(size))
+            if not isinstance(data,dict):raise IPCError("Некорректный запрос")
+            if self.path=="/api/ui-ready":
+                if set(data)!={"ready"} or data["ready"] is not True:raise IPCError("Некорректный запрос")
+                self.send(200,service.request("ready",data));return
+            action=data.get("action")
+            if not isinstance(action,str):raise IPCError("Некорректный запрос")
+            # Native X is conservatively blocked while an explicit live update
+            # request is pending. Task kill is still detected by the owner.
+            if action=="update_install":service.update_in_progress=True
+            try:
+                result=service.request("action",data)
+                self.send(200,result)
+                self.wfile.flush()
+                if action=="exit":
+                    service.exit_sent=True
+                    service.shutdown.set()
+            finally:
+                if action=="update_install":service.update_in_progress=False
+        except IPCError as exc:self.send(400,{"error":str(exc)[:600]})
+        except Exception:self.send(400,{"error":"Некорректная операция; секреты не записаны"})
+
+
+class ChildRuntime:
+    def __init__(self, root, client):
+        self.root=root;self.client=client
+        self.service=ChildService(client)
+        self.server=None;self.thread=None
+        self.cache_session=None;self.cache_identity=None
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server.server_port}/#sr={self.server.token}"
+
+    def _serve(self):
+        try:
+            while not self.service.shutdown.is_set():self.server.handle_request()
+        finally:self.service.shutdown.set()
+
+    def _control(self):
+        while not self.service.shutdown.wait(.25):
+            try:self.service.control()
+            except Exception:
+                self.service.retired=True
+                self.service.shutdown.set()
+                return
+
+    def _parent_watch(self):
+        while not self.service.shutdown.wait(.25):
+            if not owner_alive(self.client.owner_handle):
+                self.service.retired=True
+                self.service.shutdown.set()
+                return
+
+    def __enter__(self):
+        try:
+            self.server=Server(("127.0.0.1",0),ChildHandler)
+            self.server.service=self.service
+            self.server.token=secrets.token_urlsafe(32)
+            self.server.timeout=.25
+            self.thread=threading.Thread(target=self._serve,name="SmartRoute UI HTTP",daemon=True)
+            self.thread.start()
+            threading.Thread(target=self._control,name="SmartRoute UI lease",daemon=True).start()
+            threading.Thread(target=self._parent_watch,name="SmartRoute owner monitor",daemon=True).start()
+            return self
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        self.service.shutdown.set()
+        if self.thread and self.thread.is_alive():self.thread.join(timeout=1)
+        if self.server:self.server.server_close()
+        if not self.service.retired and not self.service.exit_sent and owner_alive(self.client.owner_handle):
+            # Owner independently determines whether this exact lease is active;
+            # a retired/candidate close can never stop another UI's owner.
+            def notify_close():
+                try:self.service.request("close")
+                except Exception:pass
+            closer=threading.Thread(target=notify_close,name="SmartRoute UI close",daemon=True)
+            closer.start();closer.join(timeout=2)
+        if self.cache_session is not None:
+            try:cleanup_webview_session(self.root,self.cache_session,self.cache_identity)
+            except Exception:pass
+            self.cache_session=None;self.cache_identity=None
+        self.client.close()
+
+    def __exit__(self,*exc):self.close()
+
+
+def run_ui_child():
+    # Private role must authenticate inherited handles before touching data or
+    # starting a browser/HTTP server. No data lock or Service is ever created.
+    if os.name!="nt" or not getattr(sys,"frozen",False):return 40
+    client=None
+    deadline=startup_deadline()
+    try:
+        client=PeerClient(*inherited_streams())
+        client.bootstrap(APP_VERSION,sys.executable)
+        deadline.set()
+        if not webview2_available():return 41
+        import webview
+        root=resolve_data_root(sys.executable,True,legacy_root())
+        with ChildRuntime(root,client) as runtime:
+            run_window(runtime,webview)
+        client=None
+        return 0
+    except Exception:
+        # Parent detects exact process death/pipe EOF; no candidate error dialog
+        # may keep the verified update waiting forever.
+        return 42
+    finally:
+        deadline.set()
+        if client:
+            try:client.close()
+            except Exception:pass
+
+
 def frozen_self_test():
     """Headless, offline bundle check: no server, GUI, data or core creation."""
     if os.name!="nt" or not getattr(sys,"frozen",False):return 10
@@ -359,6 +556,8 @@ def frozen_self_test():
         if sys.version_info[:2]!=(3,12):return 11
         manifest=json.loads((ROOT/"SmartRoute-release.json").read_text(encoding="utf-8"))
         if manifest!={"schema":1,"layout":"portable","version":APP_VERSION,"python":"3.12","arch":"x64"}:return 12
+        live=json.loads((ROOT/"SmartRoute-live-ui.json").read_text(encoding="utf-8"))
+        if live!={"schema":1,"layout":"session-owner","ui_version":APP_VERSION,"session_protocol":1,"owner_api":1,"ui_only_compatible":True}:return 17
         if not (ROOT/"third_party_notices"/"THIRD_PARTY_NOTICES.txt").is_file():return 13
         for name in ("index.html","app.js","style.css"):
             text=(ROOT/"web"/name).read_text(encoding="utf-8")
@@ -394,6 +593,9 @@ def frozen_self_test():
 
 
 def main() -> int:
+    if sys.argv[1:]==[TEST_ROLE]:return serve_self_test(APP_VERSION)
+    if sys.argv[1:]==[ROLE]:return run_ui_child()
+    if ROLE in sys.argv[1:] or TEST_ROLE in sys.argv[1:]:return 40
     if "--self-test" in sys.argv[1:]:return frozen_self_test()
     if os.name != "nt":
         show_error("SmartRoute Desktop предназначен для Windows.")
@@ -430,9 +632,25 @@ def main() -> int:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SmartRoute.Desktop")
         except Exception:
             pass
-        with LocalRuntime(root,portable=True,legacy=legacy) as runtime:
+        with LocalRuntime(root,portable=True,legacy=legacy,http=not frozen) as runtime:
             closed_service=runtime.service
-            run_window(runtime, webview)
+            if frozen:
+                owner=SessionOwner(closed_service, APP_VERSION)
+                runtime.session_owner=owner
+                # Keep a bounded exit watchdog with the actual Job owner,
+                # not just the replaceable WebView child.
+                def owner_watchdog():
+                    closed_service.shutdown.wait()
+                    timeout=120 if getattr(closed_service,"_tun_before",None) is not None or closed_service.tun.get("active") else 35
+                    time.sleep(timeout)
+                    os._exit(1)
+                threading.Thread(target=owner_watchdog,name="SmartRoute owner exit watchdog",daemon=True).start()
+                try:
+                    owner.start(Path(sys.executable).resolve(strict=True))
+                    owner.run()
+                finally:owner.close()
+            else:
+                run_window(runtime, webview)
             launch_path=closed_service.updater.launch_path
         # Normal native close has now performed graceful owned-core cleanup.
         # If cleanup could not be verified, do not claim a restored network
@@ -456,7 +674,7 @@ def main() -> int:
             except Exception:
                 raise StartupError("Новая версия подготовлена, но её запуск не удался. Открой SmartRoute снова или запусти прежний SmartRoute.exe с параметром --rollback (Rollback.cmd в исходной сборке).") from None
         return 0
-    except (StartupError,PortableError,ElevationError) as exc:
+    except (StartupError,PortableError,ElevationError,IPCError) as exc:
         show_error(str(exc))
     except Exception:
         # No tracebacks containing subscription endpoints, credentials or paths.

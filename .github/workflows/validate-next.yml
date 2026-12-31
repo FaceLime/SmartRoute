@@ -43,3 +43,26 @@ jobs:
           .ci-venv/bin/python tests/http_smoke.py
           node --check web/app.js
           PYTHON="$PWD/.ci-venv/bin/python" NODE_PATH="$RUNNER_TEMP/sr-playwright/node_modules" node tests/test_ui_011.cjs
+  windows-session:
+    runs-on: windows-2025
+    steps:
+      - name: Fetch exact public source commit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git init .
+          git remote add origin "https://github.com/${env:GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${env:GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw "Unexpected source revision" }
+      - name: Verify native portable session ownership and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          py -3.12 -m venv .build-venv
+          $python = ".build-venv\Scripts\python.exe"
+          & $python -m pip --isolated install --disable-pip-version-check --index-url https://pypi.org/simple "--only-binary=PyYAML,PyInstaller,h2,hpack,hyperframe" "pywebview==6.2.1" "PyYAML==6.0.5" "PyInstaller==6.22.3" "pythonnet==3.2.1" "h2==4.4.1" "hpack==4.2.0" "hyperframe==6.2.1"
+          & $python scripts/windows_session_smoke.py
+          & $python scripts/build_windows.py --out dist

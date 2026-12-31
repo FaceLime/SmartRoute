@@ -37,6 +37,9 @@ GITHUB = "https://github.com/" + REPO + "/releases/download/"
 LATEST_URL = "https://github.com/" + REPO + "/releases/latest"
 TAG_URL = "https://github.com/" + REPO + "/releases/tag/"
 MANIFEST_NAME = "SmartRoute-update.json"
+LIVE_MANIFEST = "SmartRoute-live-ui.json"
+LIVE_SESSION_PROTOCOL = 1
+LIVE_OWNER_API = 1
 CDN_HOSTS = frozenset(("release-assets.githubusercontent.com", "objects.githubusercontent.com", "github-releases.githubusercontent.com"))
 MIRRORS = ("gh-proxy.com", "gh-proxy.org")
 SOURCES = ("github", "auto", "proxy")
@@ -533,20 +536,53 @@ def safe_extract(archive_path, destination, version, portable=False):
         if created: shutil.rmtree(destination,ignore_errors=True)
         fail("invalid_package", "ZIP не прошёл проверку или не удалось безопасно распаковать файлы.")
 
-def _verify_installed_tree(archive, folder, version,portable=False):
+def parse_live_manifest(raw,version):
+    """Separate SHA-bound manifest, preserving the old portable manifest."""
+    if raw is None:return None,"manifest_missing"
+    try:
+        if not isinstance(raw,bytes) or not 1<=len(raw)<=4096:raise ValueError()
+        def pairs(items):
+            result={}
+            for k,v in items:
+                if k in result:raise ValueError()
+                result[k]=v
+            return result
+        doc=json.loads(raw.decode("utf-8"),object_pairs_hook=pairs)
+        if not isinstance(doc,dict) or set(doc)!={"schema","layout","ui_version","session_protocol","owner_api","ui_only_compatible"}:raise ValueError()
+        if type(doc["schema"]) is not int or doc["schema"]!=1 or doc["layout"]!="session-owner" or doc["ui_version"]!=version or type(doc["session_protocol"]) is not int or type(doc["owner_api"]) is not int or type(doc["ui_only_compatible"]) is not bool:raise ValueError()
+        semver(doc["ui_version"])
+    except (ValueError,TypeError,UnicodeError,UpdateError):return None,"manifest_invalid"
+    if doc["session_protocol"]!=LIVE_SESSION_PROTOCOL or doc["owner_api"]!=LIVE_OWNER_API:return doc,"protocol_mismatch"
+    if doc["ui_only_compatible"] is not True:return doc,"not_ui_compatible"
+    return doc,None
+
+def live_manifest_from_archive(archive,version,portable=True):
+    if not portable:return None,"source_unsupported"
+    try:
+        with zipfile.ZipFile(archive,"r") as z:
+            entries=_archive_members(z,True)
+            info=next((info for info,parts,directory in entries if not directory and parts==["SmartRoute","_internal",LIVE_MANIFEST]),None)
+            if info is None:return None,"manifest_missing"
+            if info.file_size>4096:return None,"manifest_invalid"
+            return parse_live_manifest(z.read(info),version)
+    except (OSError,ValueError,zipfile.BadZipFile,RuntimeError,UpdateError):return None,"manifest_invalid"
+
+def _verify_installed_tree(archive, folder, version,portable=False,strict=False):
     """Verify all release files against the already SHA-verified ZIP before launch."""
-    expected=set()
+    expected=set();expected_dirs=set()
     with zipfile.ZipFile(archive,"r") as z:
         for info,parts,directory in _archive_members(z,portable):
             rel=PurePosixPath(*parts[1:]);target=folder.joinpath(*rel.parts)
+            for i in range(1,len(rel.parts)):expected_dirs.add(PurePosixPath(*rel.parts[:i]).as_posix())
             if directory:
+                if rel.parts:expected_dirs.add(rel.as_posix())
                 if is_reparse(target) or not target.is_dir():fail("unsafe_local_path","Папка текущей версии повреждена.")
                 continue
             expected.add(rel.as_posix())
             for i in range(1,len(rel.parts)):
                 if is_reparse(folder.joinpath(*rel.parts[:i])):fail("unsafe_local_path","Папка текущей версии содержит ссылку.")
-            if is_reparse(target) or not target.is_file() or target.stat().st_size!=info.file_size:
-                fail("installed_changed","Файлы установленной версии изменились.")
+            if is_reparse(target) or not target.is_file() or target.stat().st_size!=info.file_size or strict and target.stat().st_nlink!=1:
+                fail("installed_changed","Файлы установленной версии изменились или имеют дополнительную ссылку.")
             a=hashlib.sha256();b=hashlib.sha256()
             with z.open(info) as r,target.open("rb") as f:
                 for chunk in iter(lambda:r.read(65536),b""):a.update(chunk)
@@ -554,14 +590,16 @@ def _verify_installed_tree(archive, folder, version,portable=False):
             if a.digest()!=b.digest():fail("installed_changed","Файлы установленной версии изменились.")
     # Reject unexpected Python source/code alongside the archive. Local virtual
     # environment and caches are made by Start.cmd; they are not release assets.
-    for walk_root,dirs,files in os.walk(folder,followlinks=False):
+    def scan_error(_):fail("installed_changed","Не удалось проверить все файлы установленной версии.")
+    for walk_root,dirs,files in os.walk(folder,followlinks=False,onerror=scan_error if strict else None):
         parent=Path(walk_root)
-        dirs[:]=[d for d in dirs if d not in (".venv","__pycache__")]
+        if not strict:dirs[:]=[d for d in dirs if d not in (".venv","__pycache__")]
         for d in dirs:
             if is_reparse(parent/d):fail("unsafe_local_path","Папка текущей версии содержит ссылку.")
+            if strict and (parent/d).relative_to(folder).as_posix() not in expected_dirs:fail("installed_changed","Папка установленной версии содержит неожиданный каталог.")
         for name in files:
             p=parent/name
-            if is_reparse(p):fail("unsafe_local_path","Папка текущей версии содержит ссылку.")
+            if is_reparse(p) or strict and p.stat().st_nlink!=1:fail("unsafe_local_path","Папка текущей версии содержит ссылку.")
             if p.relative_to(folder).as_posix() not in expected:
                 fail("installed_changed","Папка установленной версии содержит неожиданный файл.")
     return folder/("SmartRoute.exe" if portable else "Start.cmd")
@@ -601,6 +639,9 @@ class Updater:
         semver(current)
         self.root = Path(root)
         self.current = current
+        self.ui_current=current
+        self.live_status="idle";self.live_compatible=None;self.live_version=None;self.live_reason=None
+        self._live_stage=None;self._live_stage_record=None;self._live_commit=None
         self.portable=bool(portable)
         self.transport = transport if transport is not None else GitHubTransport(clock)
         self.clock = clock
@@ -653,7 +694,9 @@ class Updater:
             if self.available and semver(self.available["version"])<=semver(self.current): self.available=None
             if not same_asset(self.available,self.staged):self.staged=None
             if self.staged:
-                try:verify_asset(self._cache_path(self.staged),self.staged)
+                try:
+                    verify_asset(self._cache_path(self.staged),self.staged)
+                    self._set_live_compatibility(self.staged,self._cache_path(self.staged))
                 except (UpdateError,OSError):self.staged=None
             rows=raw.get("history",[])
             if isinstance(rows,list):
@@ -661,7 +704,7 @@ class Updater:
                     if not isinstance(row,dict): continue
                     try:
                         semver(row["version"])
-                        if row["event"] not in ("downloaded","installed","activated") or type(row["time"]) not in (float,int) or not math.isfinite(row["time"]):continue
+                        if row["event"] not in ("downloaded","installed","activated","ui_activated") or type(row["time"]) not in (float,int) or not math.isfinite(row["time"]):continue
                         self.history.append({"event":row["event"],"version":row["version"],"time":row["time"],"source":row.get("source") if row.get("source") in ("github",*MIRRORS) else None})
                     except (KeyError,UpdateError):continue
             notes=raw.get("notes",{})
@@ -697,14 +740,17 @@ class Updater:
             return copy.deepcopy({"current":self.current,"available":self.available,"staged":self.staged,
                 "settings":self.settings,"last_checked":self.last_checked,"status":self.status,
                 "error":self.error,"busy":self.busy,"operation":self.operation,"progress":progress,
-                "history":list(reversed(self.history[-30:])),"current_notes":self.notes_by_version.get(self.current,"")})
+                "history":list(reversed(self.history[-30:])),"current_notes":self.notes_by_version.get(self.ui_current,""),
+                "backend_current":self.current,"ui_current":self.ui_current,
+                "live":{"status":self.live_status,"compatible":self.live_compatible,"candidate_version":self.live_version,"reason":self.live_reason,
+                        "backend_restart_required":self.ui_current!=self.current or self.live_status=="deferred"}})
 
     def save_settings(self, auto, source, mirror):
         if type(auto) is not bool or source not in SOURCES or mirror not in MIRRORS:
             fail("invalid_settings","Некорректные настройки источника обновлений.")
         with self.lock:
             if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
-            if self.busy:fail("busy","Дождитесь завершения обновления.")
+            if self.busy or self._live_stage is not None or self._live_commit is not None:fail("busy","Дождитесь завершения обновления.")
             previous=self.settings
             self.settings={"auto":auto,"source":source,"mirror":mirror}
             try:self._save()
@@ -714,20 +760,23 @@ class Updater:
     def _operation(self,action):
         with self.lock:
             if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
-            if self.busy:fail("busy","Операция обновления уже выполняется.")
+            if self.busy or (self._live_stage is not None or self._live_commit is not None) and action!="live_committing":fail("busy","Операция обновления уже выполняется.")
             self.busy=True;self.operation=action;self.status=action;self.error=None;self.progress=None
         try:
             yield
         except UpdateError as e:
             with self.lock:
                 self.status="error";self.error={"code":e.code,"message":str(e)}
+                if action in ("live_staging","live_committing"):self.live_status="failed";self.live_reason=e.code
                 if action=="installing" and e.code in ("not_staged","download_size","digest_mismatch","invalid_package","unsafe_zip","version_mismatch"):
                     self.staged=None
                     try:self._save()
                     except UpdateError:pass
             raise
         except Exception:
-            with self.lock:self.status="error";self.error={"code":"update_failed","message":"Не удалось выполнить операцию обновления."}
+            with self.lock:
+                self.status="error";self.error={"code":"update_failed","message":"Не удалось выполнить операцию обновления."}
+                if action in ("live_staging","live_committing"):self.live_status="failed";self.live_reason="update_failed"
             fail("update_failed","Не удалось выполнить операцию обновления.")
         finally:
             with self.lock:self.busy=False;self.operation="";self.progress=None;self._download_path=None
@@ -735,7 +784,7 @@ class Updater:
     def _official(self):
         with self.lock:self.last_checked=self.clock()
         try:
-            release = parse_release(self.transport.metadata(),self.current,portable=self.portable)
+            release = parse_release(self.transport.metadata(),self.ui_current,portable=self.portable)
         except Exception:
             with self.lock:self._save()
             raise
@@ -743,8 +792,15 @@ class Updater:
             if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
             self.last_success=self.last_checked
             self.notes_by_version[release["version"]]=release["notes"]
-            self.available=release if semver(release["version"])>semver(self.current) else None
-            if not same_asset(self.available,self.staged):self.staged=None
+            self.available=release if semver(release["version"])>semver(self.ui_current) else None
+            if not same_asset(self.available,self.staged):
+                self.staged=None
+                if self.live_status not in ("candidate_pending","live_committing"):
+                    # Compatibility belongs only to the verified downloaded
+                    # candidate, not a later official release seen in metadata.
+                    if self.available is not None or self.live_status!="active":
+                        self.live_compatible=None;self.live_version=None;self.live_reason=None
+                    if self.live_status!="active":self.live_status="idle"
             self._save()
         return release
 
@@ -800,6 +856,7 @@ class Updater:
                         if is_reparse(cache):fail("unsafe_local_path","Кэш обновления перенаправлен.")
                         os.replace(path,cache)
                         self.staged=release
+                        self._set_live_compatibility(release,cache)
                         self.history.append({"event":"downloaded","version":release["version"],"time":self.clock(),"source":label})
                         self.status="staged"
                         self._save()
@@ -809,6 +866,178 @@ class Updater:
                 if last:raise last
                 fail("download_unavailable","Не удалось скачать обновление.")
         return self.snapshot()
+
+    def _set_live_compatibility(self,release,archive):
+        _,reason=live_manifest_from_archive(archive,release["version"],release["portable"])
+        self.live_compatible=reason is None;self.live_version=release["version"];self.live_reason=reason
+        if self.live_status not in ("candidate_pending","live_committing"):self.live_status="idle"
+
+    def _read_live_pointer(self,validate=False):
+        pointer=self.dir/"current.json"
+        if any(is_reparse(p) for p in (self.root,self.dir,pointer)):fail("unsafe_pointer","Указатель текущей версии перенаправлен.")
+        if not pointer.exists():return None
+        if not pointer.is_file() or pointer.stat().st_size>100000:fail("unsafe_pointer","Указатель текущей версии повреждён.")
+        raw=pointer.read_bytes()
+        if validate:self._validate_live_pointer_bytes(raw)
+        return raw
+
+    def _validate_live_pointer_bytes(self,raw):
+        if raw is None:return
+        try:
+            doc=json.loads(raw.decode("utf-8"))
+            if not isinstance(doc,dict) or type(doc.get("schema")) is not int or doc["schema"]!=1:raise ValueError()
+            release=_cached_release(doc["release"]);directory=doc["directory"]
+            if not release or not isinstance(directory,str) or not re.fullmatch(r"v"+re.escape(release["version"])+r"-"+release["sha256"][:12]+r"-[0-9a-f]{8}",directory):raise ValueError()
+            versions=self.root/"versions";folder=versions/directory
+            if any(is_reparse(p) for p in (self.root,self.dir,versions,folder)) or not folder.is_dir():raise ValueError()
+            archive=self._cache_path(release);verify_asset(archive,release)
+            _verify_installed_tree(archive,folder,release["version"],release["portable"],strict=release["portable"])
+        except UpdateError:raise
+        except Exception:fail("unsafe_pointer","Не удалось проверить предыдущую установленную версию.")
+
+    def stage_live(self,version):
+        """Verify and stage a new immutable candidate; never write current.json."""
+        with self._operation("live_staging"):
+            self.live_status="staging";self.live_reason=None
+            with self.lock:staged=copy.deepcopy(self.staged)
+            if not staged:fail("not_staged","Сначала скачайте и проверьте ZIP обновления.")
+            release=self._require_new(version or staged["version"])
+            if not same_asset(staged,release):fail("release_changed","Файл релиза изменился. Скачайте его повторно.")
+            safe_dir(self.root);safe_dir(self.dir);versions=safe_dir(self.root/"versions")
+            cache=self._cache_path(release)
+            previous_pointer=self._read_live_pointer(validate=True)
+            with tempfile.TemporaryDirectory(prefix=".live-",dir=versions) as temporary:
+                archive=Path(temporary)/"verified.zip"
+                verify_asset(cache,release);shutil.copyfile(cache,archive);verify_asset(archive,release)
+                manifest,reason=live_manifest_from_archive(archive,release["version"],release["portable"])
+                self.live_compatible=reason is None;self.live_version=release["version"];self.live_reason=reason
+                if reason:
+                    # Incompatible update remains a verified cached download.
+                    self.live_status="deferred";self.status="staged"
+                    return {"compatible":False,"version":release["version"],"reason":reason,"launcher":None,"manifest":manifest,"directory":None,"release":release}
+                app=safe_extract(archive,Path(temporary)/"unpacked",release["version"],True)
+                final=versions/f"v{release['version']}-{release['sha256'][:12]}-{uuid.uuid4().hex[:8]}"
+                with self.lock:
+                    if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
+                    if self._read_live_pointer()!=previous_pointer:fail("pointer_changed","Указатель версии изменился. Повторите обновление.")
+                    if final.exists() or is_reparse(final):fail("unsafe_local_path","Папка новой версии уже существует.")
+                    os.rename(app,final)
+                # Re-verify the exact final immutable tree against official bytes
+                # immediately before handing its executable to the owner.
+                verify_asset(cache,release)
+                launcher=_verify_installed_tree(cache,final,release["version"],True,strict=True)
+                stage={"compatible":True,"version":release["version"],"reason":None,"launcher":launcher,"manifest":manifest,"directory":final.name,"release":release}
+                with self.lock:
+                    if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
+                    self._live_stage=stage
+                    self._live_stage_record={"stage":copy.deepcopy(stage),"previous_pointer":previous_pointer}
+                    self.live_status="candidate_pending";self.status="staged"
+                return stage
+
+    def _verified_live_stage(self,stage):
+        if stage is not self._live_stage or self._live_stage_record is None or stage!=self._live_stage_record["stage"]:
+            fail("candidate_invalid","Кандидат интерфейса не подтверждён.")
+        return copy.deepcopy(self._live_stage_record)
+
+    def verify_live_for_launch(self,stage):
+        """Recheck the exact staged tree immediately before native Popen.
+
+        Fresh version directories are immutable by application convention;
+        the portable folder is not an OS security boundary against a hostile
+        local process with the same user's file permissions.
+        """
+        with self.lock:record=self._verified_live_stage(stage)
+        release=record["stage"]["release"];versions=self.root/"versions";folder=versions/record["stage"]["directory"];cache=self._cache_path(release)
+        if any(is_reparse(p) for p in (self.root,self.dir,versions,folder,cache)) or folder.parent!=versions or not folder.is_dir():fail("unsafe_local_path","Папка кандидата перенаправлена.")
+        if self._read_live_pointer()!=record["previous_pointer"]:fail("pointer_changed","Указатель версии изменился.")
+        verify_asset(cache,release)
+        launcher=_verify_installed_tree(cache,folder,release["version"],True,strict=True)
+        manifest,reason=live_manifest_from_archive(cache,release["version"],True)
+        if reason or manifest!=record["stage"]["manifest"] or launcher!=record["stage"]["launcher"]:fail("candidate_invalid","Кандидат интерфейса изменился.")
+        with self.lock:
+            self._verified_live_stage(stage)
+            if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
+        return launcher
+
+    def commit_live(self,stage,ready_check=None):
+        """Owner-only commit after authenticated ready; no backend restart."""
+        if not callable(ready_check):fail("candidate_not_ready","Новый интерфейс не подтвердил готовность.")
+        with self._operation("live_committing"):
+            with self.lock:record=self._verified_live_stage(stage)
+            release=self._require_new(stage["version"])
+            if not same_asset(release,stage["release"]):fail("release_changed","Официальный файл релиза изменился.")
+            launcher=self.verify_live_for_launch(stage)
+            pointer_data=json.dumps({"schema":1,"release":release,"directory":stage["directory"]},ensure_ascii=False).encode("utf-8")
+            with self.lock:
+                self._verified_live_stage(stage)
+                if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
+                if self._read_live_pointer()!=record["previous_pointer"]:fail("pointer_changed","Указатель версии изменился. Повторите обновление.")
+                previous={"available":copy.deepcopy(self.available),"staged":copy.deepcopy(self.staged),"history":copy.deepcopy(self.history),"ui_current":self.ui_current,"status":self.status}
+                history_source=next((r.get("source") for r in reversed(self.history) if r["event"]=="downloaded" and r["version"]==release["version"]),None)
+                self.history.append({"event":"installed","version":release["version"],"time":self.clock(),"source":history_source})
+                self.history.append({"event":"ui_activated","version":release["version"],"time":self.clock(),"source":None})
+                self.available=None;self.staged=None
+                try:
+                    self._save()
+                    # Owner verifies the exact candidate process/lease is still
+                    # authenticated and alive immediately before atomic pointer.
+                    if self.shutdown.is_set() or ready_check() is not True:fail("candidate_not_ready","Новый интерфейс не подтвердил готовность.")
+                    if self._read_live_pointer()!=record["previous_pointer"]:fail("pointer_changed","Указатель версии изменился.")
+                    atom(self.dir/"current.json",pointer_data)
+                except Exception:
+                    self.available=previous["available"];self.staged=previous["staged"];self.history=previous["history"]
+                    try:self._save()
+                    except Exception:pass
+                    raise
+                self.ui_current=release["version"];self.live_status="active";self.live_compatible=True;self.live_version=release["version"];self.live_reason=None
+                self.status="live_installed"
+                self._live_commit={"stage":stage,"record":record,"pointer":pointer_data,"previous":previous}
+                self._live_stage=None;self._live_stage_record=None
+                # launch_path belongs ONLY to explicit full-restart installation.
+                return launcher
+
+    def abort_live(self,stage):
+        with self.lock:
+            if stage is self._live_stage:
+                self._live_stage=None;self._live_stage_record=None;self.live_status="failed";self.live_reason=self.live_reason or "candidate_failed";self.status="staged" if self.staged else "error"
+            elif self._live_stage is not None:fail("candidate_invalid","Кандидат интерфейса не подтверждён.")
+
+    def rollback_live(self,stage):
+        """If candidate dies before promotion, restore only the previous pointer."""
+        with self.lock:
+            commit=self._live_commit
+            if commit is None or commit["stage"] is not stage:fail("candidate_invalid","Кандидат интерфейса не подтверждён.")
+            if self._read_live_pointer()!=commit["pointer"]:fail("pointer_changed","Указатель версии изменился; откат интерфейса не подтверждён.")
+            old=commit["record"]["previous_pointer"]
+            self._validate_live_pointer_bytes(old)
+            if old is None:(self.dir/"current.json").unlink()
+            else:atom(self.dir/"current.json",old)
+            previous=commit["previous"]
+            self.available=previous["available"];self.staged=previous["staged"];self.history=previous["history"];self.ui_current=previous["ui_current"]
+            self.live_status="failed";self.live_reason="candidate_failed";self.status="staged" if self.staged else "idle"
+            self._live_commit=None
+            try:self._save()
+            except Exception:pass
+
+    def finalize_live(self,stage):
+        with self.lock:
+            if self._live_commit is None or self._live_commit["stage"] is not stage:fail("candidate_invalid","Кандидат интерфейса не подтверждён.")
+            self._live_commit=None
+
+    def prepare_backend_restart(self,version):
+        """Explicit full restart into an already committed live UI version."""
+        with self._operation("installing"):
+            if version!=self.ui_current or self.ui_current==self.current:fail("version_mismatch","Подготовленная версия не совпадает с текущим интерфейсом.")
+            raw=self._read_live_pointer(validate=True)
+            if raw is None:fail("unsafe_pointer","Подготовленная новая версия отсутствует.")
+            doc=json.loads(raw.decode("utf-8"));release=_cached_release(doc["release"])
+            if not release or release["version"]!=version or not release["portable"]:fail("version_mismatch","Подготовленная версия не совпадает с интерфейсом.")
+            launcher=self.root/"versions"/doc["directory"]/"SmartRoute.exe"
+            with self.lock:
+                if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
+                if self._read_live_pointer()!=raw:fail("pointer_changed","Указатель версии изменился.")
+                self.launch_path=launcher;self.status="installed"
+            return launcher
 
     def install(self, version=None):
         """Install into a fresh version directory. Never execute it here."""
@@ -847,7 +1076,7 @@ class Updater:
 
     def tick(self):
         with self.lock:
-            if self.shutdown.is_set() or self.busy or not self.settings["auto"] or self.clock()-self.started<60:return
+            if self.shutdown.is_set() or self.busy or self._live_stage is not None or self._live_commit is not None or not self.settings["auto"] or self.clock()-self.started<60:return
             interval=86400 if self.last_checked is not None and self.last_success==self.last_checked else 21600
             if self.last_checked is not None and self.last_checked>=self.started and self.clock()-self.last_checked<interval:return
             if self.worker and self.worker.is_alive():return

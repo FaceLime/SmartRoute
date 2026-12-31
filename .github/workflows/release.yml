@@ -73,6 +73,7 @@ jobs:
           & $python scripts/windows_core_smoke.py
           & $python scripts/windows_elevation_smoke.py
           & $python scripts/windows_storage_smoke.py
+          & $python scripts/windows_session_smoke.py
           & $python scripts/build_windows.py --out dist
           & $python scripts/make_update_manifest.py --out dist
       - name: Publish immutable release
