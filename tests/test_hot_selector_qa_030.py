@@ -140,7 +140,14 @@ class HotSelectorQA(unittest.TestCase):
                         if XRAY:self.assertIs(s.core.bridge.proc,bridge_proc);self.assertTrue(s.core.bridge.running)
                         self.assertEqual(s.core.config,running_config);self.assertEqual(proc.pid,pid)
                         if XRAY:self.assertEqual(bridge_proc.pid,bridge_pid)
-                finally:s.close()
+                finally:
+                    # Service.close joins workers and stops cores. The
+                    # production process normally exits afterward; explicitly
+                    # release SQLite before deleting this test-only temporary
+                    # data directory on Windows.
+                    try:s.close()
+                    finally:
+                        with s.store.lock:s.store.db.close()
         finally:p.close();q.close()
 
 
