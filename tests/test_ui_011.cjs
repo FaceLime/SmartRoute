@@ -41,12 +41,21 @@ async function main(){
   await page.route('**/api/state',rt=>rt.fulfill({status:200,json:mock}));
   await page.route('**/api/action',rt=>{calls.push(rt.request().postDataJSON());return rt.fulfill({status:200,json:{ok:true}})});
   const workflow=page.locator('.workflow'),xrayStep=workflow.locator('.step').nth(2),modal=page.locator('#confirm-dialog');
+  const isActionRequest=r=>r.url().endsWith('/api/action')&&r.method()==='POST';
+  // Closing a dialog is synchronous, but its async click handler may dispatch
+  // the request on a later tick. Arm the response waiter before confirmation.
+  const actionResponse=()=>page.waitForResponse(r=>isActionRequest(r.request()),{timeout:10000});
+  async function cancelAndAssertNoAction(expected){
+   const unexpected=page.waitForRequest(isActionRequest,{timeout:1000}).then(()=>true,e=>{if(e.name==='TimeoutError')return false;throw e});
+   await page.locator('#confirm-cancel').click();await modal.waitFor({state:'hidden'});
+   assert.equal(await unexpected,false,'cancelling confirmation must not issue an action request');assert.deepEqual(calls,expected);
+  }
   await xrayStep.getByText('Не требуется для текущих узлов',{exact:true}).waitFor();assert(await xrayStep.evaluate(el=>el.classList.contains('done')));assert.equal(await xrayStep.locator('[data-action=download_xray]').count(),0);
   mock.xray.configured_count=47;
   await xrayStep.getByText('Не установлено · требуется для 47 узлов',{exact:true}).waitFor();assert(!await xrayStep.evaluate(el=>el.classList.contains('done')));
   const xrayDownload=xrayStep.locator('[data-action=download_xray]');assert(await xrayDownload.isEnabled());assert.equal(await workflow.locator('[data-action=start]').count(),0);
-  await xrayDownload.click();await modal.waitFor({state:'visible'});await page.locator('#confirm-cancel').click();await modal.waitFor({state:'hidden'});assert.deepEqual(calls,[]);
-  await xrayDownload.click();await modal.waitFor({state:'visible'});await page.locator('#confirm-ok').click();await modal.waitFor({state:'hidden'});assert.deepEqual(calls,[{action:'download_xray'}]);
+  await xrayDownload.click();await modal.waitFor({state:'visible'});await cancelAndAssertNoAction([]);
+  await xrayDownload.click();await modal.waitFor({state:'visible'});await Promise.all([actionResponse(),page.locator('#confirm-ok').click()]);await modal.waitFor({state:'hidden'});assert.deepEqual(calls,[{action:'download_xray'}]);
   mock.xray.installed=true;await xrayStep.getByText('Установлено, будет запущено вместе с Mihomo',{exact:true}).waitFor();assert(await xrayStep.evaluate(el=>el.classList.contains('done')));assert.equal(await xrayDownload.count(),0);assert(await workflow.locator('[data-action=start]').isEnabled());
   mock.xray.running=true;mock.xray.active_count=47;mock.running=true;await xrayStep.getByText('Работает · 47 узлов',{exact:true}).waitFor();assert(await xrayStep.evaluate(el=>el.classList.contains('done')));
   mock.xray.running=false;mock.xray.active_count=0;mock.xray.configured_count=0;mock.running=false;await xrayStep.getByText('Установлено, сейчас не требуется',{exact:true}).waitFor();assert(await xrayStep.evaluate(el=>el.classList.contains('done')));assert.deepEqual(calls,[{action:'download_xray'}]);
@@ -78,8 +87,8 @@ async function main(){
   await page.getByText('Часть адресов подтверждена',{exact:true}).waitFor();await page.getByText('Подтверждённые IP-адреса: 46 из 47.',{exact:true}).waitFor();assert(await addressRow.locator('.chip.good').isVisible());assert(await tunStart.isEnabled());
   mock.tun={...mock.tun,xray_address_status:'ready',xray_resolved_count:47,xray_address_failures:{}};await page.getByText('Адреса подтверждены',{exact:true}).waitFor();assert(await tunStart.isEnabled());
   await dnsChoice.selectOption('quad9');await page.getByText('Выбор режима или DNS не проверен: повторите проверку готовности.',{exact:true}).waitFor();assert(await tunStart.isDisabled());assert.equal(await addressRow.locator('.chip.good').count(),0);assert.deepEqual(calls,[{action:'download_xray'}]);
-  await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/action')&&r.request().method()==='POST'),preflight.click()]);assert.deepEqual(calls,[{action:'download_xray'},{action:'tun_preflight',hybrid:true,dns:'quad9'}]);
-  mock.tun={...mock.tun,xray_address_dns:'quad9'};await page.getByText('Адреса подтверждены',{exact:true}).waitFor();assert(await tunStart.isEnabled());await tunStart.click();await modal.waitFor({state:'visible'});await page.locator('#confirm-cancel').click();await modal.waitFor({state:'hidden'});assert.deepEqual(calls,[{action:'download_xray'},{action:'tun_preflight',hybrid:true,dns:'quad9'}]);assert.deepEqual(errors,[]);assert.deepEqual(dialogs,[]);
+  await Promise.all([actionResponse(),preflight.click()]);assert.deepEqual(calls,[{action:'download_xray'},{action:'tun_preflight',hybrid:true,dns:'quad9'}]);
+  mock.tun={...mock.tun,xray_address_dns:'quad9'};await page.getByText('Адреса подтверждены',{exact:true}).waitFor();assert(await tunStart.isEnabled());await tunStart.click();await modal.waitFor({state:'visible'});await cancelAndAssertNoAction([{action:'download_xray'},{action:'tun_preflight',hybrid:true,dns:'quad9'}]);assert.deepEqual(errors,[]);assert.deepEqual(dialogs,[]);
   // A verified rollback is not a successful TUN start. Show only static
   // localized diagnostics and distinguish actual isolated-core restoration.
   mock.tun={...mock.tun,status:'stopped',cleanup:'verified',start_phase:'failed',start_error:{phase:'adapter_observation',reason:'ipv4_dns_missing',observation:{binding_reason:'ready_ipv4_only'},isolated_restored:true}};
