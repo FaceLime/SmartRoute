@@ -21,7 +21,7 @@ def make_manifest(out, version=None):
         if expected!=[digest,name]:raise RuntimeError("Release digest mismatch: "+name)
         assets.append({"name":name,"state":"uploaded","size":path.stat().st_size,"digest":"sha256:"+digest,
                        "browser_download_url":f"https://github.com/{REPO}/releases/download/{tag}/{name}"})
-    body="SmartRoute "+version+" — Windows x64 portable. Поддержка дополнительных узлов VLESS/Hysteria2 через Xray в изолированном режиме; системный TUN/DNS использует Mihomo. Фирменная иконка EXE. См. CHANGELOG.md."
+    body="SmartRoute "+version+" — Windows x64 portable. Объединённое улучшение TUN/DNS, экспериментальный гибридный Xray, диагностика конфликтов, закрытие приложения и отчёты. См. CHANGELOG.md."
     published=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     doc={"schema":1,"repo":REPO,"tag_name":tag,"draft":False,"prerelease":False,
          "published_at":published,"body":body,"assets":assets}

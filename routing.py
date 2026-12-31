@@ -844,9 +844,13 @@ TUN_DNS={
     "cloudflare":["https://1.1.1.1/dns-query","https://1.0.0.1/dns-query"],
     "quad9":["https://9.9.9.9/dns-query","https://149.112.112.112/dns-query"],
 }
-def encrypted_node(node):
+def encrypted_node(node,hybrid_ids=None):
     """Conservative explicit transport allowlist for system capture."""
-    if not isinstance(node,dict) or node.get("backend")=="xray":return False
+    if not isinstance(node,dict):return False
+    if node.get("backend")=="xray":
+        if hybrid_ids is None or node.get("id") not in hybrid_ids:return False
+        from hybrid_tun import eligible
+        return eligible(node)
     c=node.get("config",{});typ=c.get("type")
     if c.get("skip-cert-verify") not in (None,False):return False
     if c.get("xhttp-opts",{}).get("download-settings",{}).get("skip-cert-verify") not in (None,False):return False
@@ -858,7 +862,7 @@ def encrypted_node(node):
         return c.get("cipher") in {"aes-128-gcm","aes-192-gcm","aes-256-gcm","chacha20-ietf-poly1305","xchacha20-ietf-poly1305","2022-blake3-aes-128-gcm","2022-blake3-aes-256-gcm","2022-blake3-chacha20-poly1305"} and not c.get("plugin-opts",{}).get("skip-cert-verify")
     return False
 
-def tun_snapshot(snapshot,routes,healthy):
+def tun_snapshot(snapshot,routes,healthy,hybrid_ids=None):
     """Exclude unsecured candidates, including probe or automatic selection.
     Critical/default groups must use recently verified encryption or explicit
     DIRECT/block. Other unavailable groups remain REJECT until a later check.
@@ -866,7 +870,7 @@ def tun_snapshot(snapshot,routes,healthy):
     snap=deepcopy(snapshot)
     for sub in snap["subs"]:
         for node in sub["nodes"]:
-            if not encrypted_node(node):node["excluded"]=True
+            if not encrypted_node(node,hybrid_ids):node["excluded"]=True
     nodes=all_nodes(snap)
     blocked=[];degraded=[]
     for g,group in snap["groups"].items():
@@ -876,7 +880,7 @@ def tun_snapshot(snapshot,routes,healthy):
         # non-sensitive default DIRECT presets are user-visible split policies.
         if group["mode"]=="block":selected="REJECT"
         elif direct_ok:selected="DIRECT"
-        elif cur in nodes and cur in opts and encrypted_node(nodes[cur]) and not nodes[cur].get("excluded") and healthy(g,cur):
+        elif cur in nodes and cur in opts and encrypted_node(nodes[cur],hybrid_ids) and not nodes[cur].get("excluded") and healthy(g,cur):
             selected=cur
         else:
             selected="REJECT"
@@ -889,10 +893,16 @@ def tun_snapshot(snapshot,routes,healthy):
         group["selected"]=selected
     return snap,blocked,degraded
 
-def compile_config(state,mixed,controller,secret,probe_ports=None,*,tun_dns=None,tun_device=None,bridge_ports=None):
+def compile_config(state,mixed,controller,secret,probe_ports=None,*,tun_dns=None,tun_device=None,bridge_ports=None,hybrid_plan=None):
     if tun_dns is not None and (tun_dns not in TUN_DNS or not isinstance(tun_device,str) or not re.fullmatch(r"SmartRoute-[0-9a-f]{8}",tun_device)):
         raise UserError("Некорректный профиль TUN.")
-    nodes={k:n for k,n in all_nodes(state).items() if not n.get("excluded") and (tun_dns is None or encrypted_node(n))}; rules=list(LAN); policies=[]
+    if hybrid_plan is not None and tun_dns is None:raise UserError("Гибридный профиль требует явный запуск TUN.")
+    hybrid_ids=hybrid_plan["ips"] if hybrid_plan is not None else None
+    nodes={k:n for k,n in all_nodes(state).items() if not n.get("excluded") and (tun_dns is None or encrypted_node(n,hybrid_ids))}; rules=list(LAN); policies=[]
+    if hybrid_plan is not None:
+        from hybrid_tun import guard_rules
+        if set(hybrid_ids)!={k for k,n in nodes.items() if n.get("backend")=="xray"}:raise UserError("Не совпадают подготовленные маршруты Xray TUN.")
+        rules=guard_rules(hybrid_plan)+rules
     for r in sorted(state["rules"],key=lambda x:x["priority"]):
         if not r["enabled"]:continue
         if r["type"] in ("GEOIP","GEOSITE") and not state["settings"]["geo"]:continue
@@ -938,6 +948,7 @@ def compile_config(state,mixed,controller,secret,probe_ports=None,*,tun_dns=None
         x_out.append(outbound)
         x_rules.append({"type":"field","inboundTag":[tag],"outboundTag":ident})
     cfg={"listeners":listeners,"mixed-port":mixed,"bind-address":"127.0.0.1","allow-lan":False,"mode":"rule","log-level":"silent","external-controller":f"127.0.0.1:{controller}","secret":secret,"tun":{"enable":False},"dns":{"enable":False},"profile":{"store-selected":False,"store-fake-ip":False},"find-process-mode":"strict","geodata-mode":True,"proxies":proxies,"proxy-groups":policies,"rules":rules}
+    if hybrid_plan is not None:cfg["_hybrid"]=deepcopy(hybrid_plan)
     if x_in:cfg["_xray"]={"log":{"loglevel":"none"},"inbounds":x_in,"outbounds":x_out,"routing":{"domainStrategy":"AsIs","rules":x_rules}}
     if tun_dns is not None:
         doh=TUN_DNS[tun_dns]

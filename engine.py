@@ -3,6 +3,7 @@ import base64, contextlib, ctypes, hashlib, http.client, io, json, os, platform,
 from pathlib import Path
 from routing import UserError,TUN_DNS,encrypted_node
 from xray_convert import XRAY_VERSION,XRAY_ASSETS,validate_xray_node
+from hybrid_tun import bound_bridge,guard_rules
 
 VERSION="v1.19.36"
 ASSETS={
@@ -160,20 +161,47 @@ class XrayBridge:
     """One owned process; configuration via stdin only, never on disk."""
     def __init__(self,root,exe_override=None):
         self.root=Path(root);self.exe_override=exe_override
-        self.proc=None;self.job=None;self.last_error=None;self.count=0
+        self.proc=None;self.job=None;self.last_error=None;self.invalid_nodes=[];self.count=0;self.startup_cancelled=lambda:False
     @property
     def running(self):return self.proc is not None and self.proc.poll() is None
     @property
     def installed(self):return bool(self.exe_override or (os.name=="nt" and (self.root/_xray_asset()[0]).is_file()))
     def executable(self):return Path(self.exe_override) if self.exe_override else prepare_xray_exe(self.root)
-    def validate(self,config):
-        self.last_error=None
+    def _invalid_ids(self,config,exe):
+        # No raw stderr or node credentials are returned. Bounded static
+        # validation splits the generated outbounds to locate failing IDs.
+        deadline=time.monotonic()+15;budget=[20];bad=[]
+        def visit(indices):
+            if not indices or len(bad)>=10 or budget[0]<=0 or time.monotonic()>=deadline:return
+            budget[0]-=1
+            outbound=[config["outbounds"][0]]+[config["outbounds"][i+1] for i in indices]
+            partial={"log":config["log"],"inbounds":[config["inbounds"][i] for i in indices],
+                     "outbounds":outbound,"routing":{"domainStrategy":"AsIs","rules":[config["routing"]["rules"][i] for i in indices]}}
+            try:
+                raw=json.dumps(partial,ensure_ascii=False,allow_nan=False).encode()
+                result=subprocess.run([str(exe),"run","-test","-config","stdin:"],input=raw,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=max(.1,min(3,deadline-time.monotonic())),env=core_env(),creationflags=0x08000000 if os.name=="nt" else 0)
+                if result.returncode==0:return
+            except Exception:return
+            if len(indices)==1:
+                tag=outbound[1].get("tag","")
+                if re.fullmatch(r"N-[0-9a-f]{20}",tag):bad.append(tag)
+            else:
+                middle=len(indices)//2;visit(indices[:middle]);visit(indices[middle:])
+        visit(list(range(len(config["inbounds"]))))
+        return bad
+    def validate(self,config,hybrid=None):
+        self.last_error=None;self.invalid_nodes=[]
         try:
             validate_bridge_config(config)
-            raw=json.dumps(config,ensure_ascii=False,allow_nan=False).encode()
+            actual=bound_bridge(config,hybrid) if hybrid is not None else config
+            raw=json.dumps(actual,ensure_ascii=False,allow_nan=False).encode()
             if len(raw)>8_000_000:raise UserError("Слишком большая конфигурация Xray.")
-            r=subprocess.run([str(self.executable()),"run","-test","-config","stdin:"],input=raw,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30,env=core_env(),creationflags=0x08000000 if os.name=="nt" else 0)
-            if r.returncode:raise UserError("Xray отклонил конфигурацию. Отключите несовместимые узлы.")
+            exe=self.executable()
+            r=subprocess.run([str(exe),"run","-test","-config","stdin:"],input=raw,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30,env=core_env(),creationflags=0x08000000 if os.name=="nt" else 0)
+            if r.returncode:
+                self.invalid_nodes=self._invalid_ids(actual,exe)
+                hint=(" Узлы: "+", ".join(self.invalid_nodes)+".") if self.invalid_nodes else ""
+                raise UserError("Xray отклонил конфигурацию."+hint+" Отключите несовместимые узлы.")
         except UserError:
             self.last_error="xray_validation_failed" if self.installed else "xray_missing"
             raise
@@ -202,22 +230,29 @@ class XrayBridge:
             if cls._recv_exact(conn,2)!=b"\x05\x02":raise OSError()
             conn.sendall(bytes((1,len(user)))+user+bytes((len(password),))+password)
             if cls._recv_exact(conn,2)!=b"\x01\x00":raise OSError()
-    def start(self,config):
+    def start(self,config,hybrid=None):
         if self.running:raise UserError("Xray уже работает.")
-        self.validate(config)
-        raw=json.dumps(config,ensure_ascii=False,allow_nan=False).encode()
+        self.validate(config,hybrid) if hybrid is not None else self.validate(config)
+        actual=bound_bridge(config,hybrid) if hybrid is not None else config
+        raw=json.dumps(actual,ensure_ascii=False,allow_nan=False).encode()
         try:
-            self.proc=subprocess.Popen([str(self.executable()),"run","-config","stdin:"],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=core_env(),creationflags=0x08000000 if os.name=="nt" else 0)
+            exe=self.executable()
+            if self.startup_cancelled():raise UserError("Запуск Xray отменён.")
+            self.proc=subprocess.Popen([str(exe),"run","-config","stdin:"],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=core_env(),creationflags=0x08000000 if os.name=="nt" else 0)
             # stdin is held open until ownership is secured. No configuration
             # or listener can be initialized before the Job Object is attached.
             self.job=win_job(self.proc)
             if os.name=="nt" and not self.job:raise UserError("Не удалось создать защищённый Job Object Xray.")
+            if self.startup_cancelled():raise UserError("Запуск Xray отменён.")
             self.proc.stdin.write(raw);self.proc.stdin.close()
             # Verify each loopback port and private SOCKS authentication.
             deadline=time.monotonic()+15
             while self.running and time.monotonic()<deadline:
+                if self.startup_cancelled():raise UserError("Запуск Xray отменён.")
                 try:
-                    for listener in config["inbounds"]:self._verify_socks(listener)
+                    for listener in config["inbounds"]:
+                        if self.startup_cancelled():raise UserError("Запуск Xray отменён.")
+                        self._verify_socks(listener)
                     self.count=len(config["inbounds"]);self.last_error=None
                     return
                 except OSError:time.sleep(.15)
@@ -253,7 +288,8 @@ class Core:
         self.root=Path(root);self.root.mkdir(parents=True,exist_ok=True);self.runtime=self.root/"runtime";self.runtime.mkdir(exist_ok=True)
         for filename in ("live.json","candidate.json"):(self.runtime/filename).unlink(missing_ok=True)
         self.exe_override=exe_override; self.proc=None;self.job=None;self.config=None;self.mixed=None;self.controller=None;self.secret=None;self.probe_slots=queue.Queue();self.last_error=None;self.tun_attempted=False;self.tun_cleanup_ack=None
-        self.bridge=XrayBridge(self.root/"xray",xray_exe_override);self.bridge_exit_callback=None
+        self.bridge=XrayBridge(self.root/"xray",xray_exe_override);self.bridge_exit_callback=None;self.startup_cancelled=lambda:False
+        self.bridge.startup_cancelled=lambda:self.startup_cancelled()
         self.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
     @property
     def running(self):return self.proc is not None and self.proc.poll() is None
@@ -281,8 +317,11 @@ class Core:
                     ident=inbound["tag"][3:];password=inbound["settings"]["accounts"][0]["pass"]
                     expected={"name":ident,"type":"socks5","server":"127.0.0.1","port":inbound["port"],"username":"smartroute","password":password,"udp":True}
                     if [p for p in config.get("proxies",[]) if p.get("name")==ident]!=[expected]:raise UserError("Конфигурация локального моста Xray не соответствует Mihomo.")
-                self.bridge.validate(bridge)
-            exe=self.executable();atom(p,json.dumps({k:v for k,v in config.items() if k!="_xray"},ensure_ascii=False).encode())
+                plan=config.get("_hybrid")
+                if plan is not None:self.bridge.validate(bridge,plan)
+                else:self.bridge.validate(bridge)
+            elif config.get("_hybrid"):raise UserError("Гибридный профиль без Xray.")
+            exe=self.executable();atom(p,json.dumps({k:v for k,v in config.items() if k not in ("_xray","_hybrid")},ensure_ascii=False).encode())
             result=subprocess.run([str(exe),"-t","-d",str(self.runtime),"-f",str(p)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=30,env=core_env(),creationflags=0x08000000 if os.name=="nt" else 0)
             if result.returncode:
                 # Official core's raw error can include server addresses/passwords. Keep only
@@ -299,7 +338,8 @@ class Core:
             self._error("validation","validation_timeout")
             raise UserError("Проверка конфигурации Mihomo превысила 30 секунд")
         except UserError:
-            if self.last_error is None:self._error("validation","core_unavailable")
+            if self.last_error is None:
+                self._error("validation",self.bridge.last_error or "core_unavailable",nodes=self.bridge.invalid_nodes)
             raise
         except Exception:
             self._error("validation","validation_failed")
@@ -308,7 +348,17 @@ class Core:
     def start(self,config):
         self._start(config,False)
     def start_tun(self,config):
-        if config.get("_xray"):raise UserError("Xray-узлы пока не поддерживают системный TUN.")
+        plan=config.get("_hybrid")
+        bridge_names=set()
+        if config.get("_xray"):
+            if not plan or self.bridge.exe_override is not None:raise UserError("Xray TUN требует защищённый гибридный профиль.")
+            # Only exact verified executable path; never trust path from a subscription.
+            if plan.get("path")!=str(self.bridge.executable().resolve()):raise UserError("Не подтверждён путь собственного Xray.")
+            expected=guard_rules(plan)
+            if config.get("rules",[])[:len(expected)]!=expected:raise UserError("Не подтверждены правила защиты от рекурсии Xray.")
+            validate_bridge_config(config["_xray"]);bound_bridge(config["_xray"],plan)
+            bridge_names=set(plan["ips"])
+        elif plan:raise UserError("Гибридный профиль без Xray.")
         if os.name!="nt" or self.exe_override is not None:raise UserError("TUN требует официального ядра Windows.")
         tun=config.get("tun",{});dns=config.get("dns",{})
         if not (tun.get("enable") is True and tun.get("auto-route") is True and tun.get("strict-route") is True
@@ -319,7 +369,7 @@ class Core:
                 and dns.get("enhanced-mode")=="redir-host" and not dns.get("listen")
                 and any(all(dns.get(k)==urls for k in ("nameserver","default-nameserver","proxy-server-nameserver")) for urls in TUN_DNS.values())
                 and not dns.get("fallback") and not dns.get("nameserver-policy")
-                and all(encrypted_node({"config":n}) for n in config.get("proxies",[]))):
+                and all(n.get("name") in bridge_names or encrypted_node({"config":n}) for n in config.get("proxies",[]))):
             raise UserError("Безопасный профиль TUN не подтверждён.")
         self._start(config,True)
     def _start(self,config,system):
@@ -327,25 +377,31 @@ class Core:
         if self.bridge.running:raise UserError("Сначала остановите оставшийся собственный Xray.")
         if config.get("allow-lan") is not False or config.get("bind-address")!="127.0.0.1" or not config["external-controller"].startswith("127.0.0.1:"):
             raise UserError("Изоляция локальных портов не подтверждена")
-        if not system and (config.get("tun",{}).get("enable") is not False or config.get("dns",{}).get("enable") is not False):
+        if not system and (config.get("_hybrid") or config.get("tun",{}).get("enable") is not False or config.get("dns",{}).get("enable") is not False):
             raise UserError("Изоляция не подтверждена")
         self.tun_attempted=False;self.tun_cleanup_ack=None
         if any(l.get("listen")!="127.0.0.1" or l.get("type")!="mixed" or l.get("udp") is not False for l in config.get("listeners",[])):raise UserError("Небезопасный тестовый listener")
         self.validate(config)
+        if self.startup_cancelled():raise UserError("Запуск ядра отменён.")
         self.mixed=config["mixed-port"];self.controller=int(config["external-controller"].split(":")[-1]);self.secret=config["secret"]
         # Register Job Object before any OS routes/firewall can be installed:
         # bootstrap controller/listeners/internal DNS with TUN disabled, then
         # explicitly activate via authenticated PATCH /configs.
-        boot={k:v for k,v in config.items() if k!="_xray"}
+        boot={k:v for k,v in config.items() if k not in ("_xray","_hybrid")}
         if system:boot["tun"]={**config["tun"],"enable":False}
         exe=self.executable();p=self.runtime/"live.json";atom(p,json.dumps(boot,ensure_ascii=False).encode())
         try:
-            if config.get("_xray"):self.bridge.start(config["_xray"])
+            if self.startup_cancelled():raise UserError("Запуск ядра отменён.")
+            if config.get("_xray"):
+                if config.get("_hybrid"):self.bridge.start(config["_xray"],config["_hybrid"])
+                else:self.bridge.start(config["_xray"])
+            if self.startup_cancelled():raise UserError("Запуск ядра отменён.")
             self.proc=subprocess.Popen([str(exe),"-d",str(self.runtime),"-f",str(p)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=core_env(),creationflags=0x08000000 if os.name=="nt" else 0)
             self.job=win_job(self.proc)
             if os.name=="nt" and not self.job:
                 self._error("startup","job_object_failed");raise UserError("Не удалось создать защищённый Job Object")
             for _ in range(50):
+                if self.startup_cancelled():raise UserError("Запуск ядра отменён.")
                 if not self.running:break
                 try:
                     ver=self.api("/version",timeout=0.4)
@@ -357,12 +413,14 @@ class Core:
                         self.config=config;self.probe_slots=queue.Queue()
                         for i,l in enumerate(config.get("listeners",[])):self.probe_slots.put((i,l["port"]))
                         if system:
+                            if self.startup_cancelled():raise UserError("Запуск TUN отменён.")
                             self.tun_attempted=True
                             self.api("/configs","PATCH",{"tun":config["tun"]},timeout=12)
                             actual=self.api("/configs",timeout=3).get("tun") or {}
                             if actual.get("enable") is not True or actual.get("device")!=config["tun"]["device"]:
                                 self._error("startup","tun_not_confirmed")
                                 raise UserError("Mihomo не подтвердил запуск TUN.")
+                        if self.startup_cancelled():raise UserError("Запуск ядра отменён.")
                         if config.get("_xray"):
                             if not self.bridge.running:raise UserError("Xray неожиданно завершился.")
                             owned=self.bridge.proc
@@ -375,7 +433,7 @@ class Core:
                         self.last_error=None
                         return
                 except Exception:
-                    if self.tun_attempted or (config.get("_xray") and not self.bridge.running):raise
+                    if self.startup_cancelled() or self.tun_attempted or (config.get("_xray") and not self.bridge.running):raise
                     time.sleep(.2)
             exit_code=self.proc.poll() if self.proc else None
             self._error("startup","core_exited" if exit_code is not None else "local_listener_unavailable",exit_code)

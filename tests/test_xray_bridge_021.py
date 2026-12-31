@@ -49,6 +49,72 @@ class BridgeTests(unittest.TestCase):
         ):
             c=copy.deepcopy(original);mut(c)
             with self.assertRaises(Exception):validate_bridge_config(c)
+    @unittest.skipUnless(CORE,"official test core required")
+    def test_stop_during_apply_validation_cancels_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            s=Service(d,dev=True,exe=CORE)
+            entered=threading.Event();release=threading.Event()
+            try:
+                s.apply();self.assertTrue(s.core.running)
+                original=s.core.validate
+                def waiting(config):
+                    entered.set();release.wait(5);return original(config)
+                with patch.object(s.core,"validate",side_effect=waiting),patch.object(s.core,"start",wraps=s.core.start) as launch:
+                    s.action("apply_config",{});self.assertTrue(entered.wait(5))
+                    s.action("stop",{})
+                    self.assertTrue(s.state()["stopping"]);self.assertTrue(s.cancel_check.is_set())
+                    with self.assertRaises(Exception):s.action("start",{})
+                    release.set()
+                    limit=time.monotonic()+10
+                    while s.stop_requested.is_set() and time.monotonic()<limit:time.sleep(.02)
+                    self.assertFalse(s.stop_requested.is_set());self.assertFalse(s.core.running)
+                    launch.assert_not_called();self.assertEqual(s.result_status,"ok")
+            finally:release.set();s.close()
+    @unittest.skipUnless(CORE,"official test core required")
+    def test_stop_during_matrix_cancels_and_stops(self):
+        with tempfile.TemporaryDirectory() as d:
+            s=Service(d,dev=True,exe=CORE)
+            entered=threading.Event();release=threading.Event()
+            try:
+                s.import_sub({"name":"Synthetic","text":"ss://YWVzLTEyOC1nY206Zml4dHVyZQ@example.invalid:443"})
+                s.apply()
+                def probe(*_):
+                    entered.set();release.wait(5)
+                    return {"status":"ok","delay":1,"reason":"expected_response","http_code":204}
+                with patch.object(s.core,"probe_detail",side_effect=probe):
+                    s.action("check",{"group":"default","activate":True})
+                    self.assertTrue(entered.wait(5));s.action("stop",{});self.assertTrue(s.state()["stopping"])
+                    release.set()
+                    limit=time.monotonic()+10
+                    while s.stop_requested.is_set() and time.monotonic()<limit:time.sleep(.02)
+                    self.assertFalse(s.stop_requested.is_set());self.assertFalse(s.core.running)
+                    self.assertEqual(s.result_status,"ok")
+            finally:release.set();s.close()
+    @unittest.skipUnless(CORE and XRAY,"both official cores required")
+    def test_pending_missing_bridge_then_download_and_apply(self):
+        with tempfile.TemporaryDirectory() as d:
+            s=Service(d,dev=True,exe=CORE)
+            def wait():
+                limit=time.monotonic()+15
+                while s.task and time.monotonic()<limit:time.sleep(.02)
+                self.assertFalse(s.task)
+            try:
+                s.import_sub({"name":"Synthetic","text":"ss://YWVzLTEyOC1nY206Zml4dHVyZQ@example.invalid:443"})
+                s.apply();self.assertTrue(s.core.running)
+                s.import_sub({"name":"Synthetic Xray","text":uri()})
+                s.action("apply_config",{});wait()
+                st=s.state();self.assertTrue(st["pending"]);self.assertEqual(st["pending_status"],"failed")
+                self.assertEqual(st["core_error"]["reason"],"xray_missing")
+                self.assertTrue(s.core.running);self.assertEqual(st["active_count"],1)
+                def install(*_):s.core.bridge.exe_override=XRAY;return True
+                with patch("app.download_xray",side_effect=install):
+                    s.action("download_xray",{});wait()
+                st=s.state();self.assertTrue(st["pending"]);self.assertEqual(st["pending_status"],"draft")
+                self.assertIsNone(st["core_error"]);self.assertTrue(s.core.running)
+                s.action("apply_config",{});wait()
+                st=s.state();self.assertFalse(st["pending"]);self.assertEqual(st["pending_status"],"none")
+                self.assertEqual(st["active_count"],2);self.assertTrue(s.core.bridge.running)
+            finally:s.close()
     @unittest.skipUnless(CORE and XRAY,"both official cores required")
     def test_real_bridge_auth_and_crash_watchdog(self):
         with tempfile.TemporaryDirectory() as d:

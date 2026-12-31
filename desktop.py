@@ -16,6 +16,7 @@ from pathlib import Path
 import secrets
 import sys
 import threading
+import time
 
 from app import Handler, Server, Service, free_port, APP_VERSION, ROOT
 from portable import PortableError, legacy_root, resolve_data_root, prepare_data_root, migration_message, validate_data_root
@@ -56,32 +57,35 @@ def webview2_available(registry=None) -> bool:
 
 
 @contextlib.contextmanager
-def instance_lock(root: Path):
-    """Use the SAME byte-lock as app.py to reject a concurrently running 0.1.0."""
+def instance_lock(root: Path, wait_seconds: float = 0):
+    """Use the same OS byte-lock and never remove a live instance lock."""
     validate_data_root(root)
     root.mkdir(parents=True, exist_ok=True)
-    file = (root / "instance.lock").open("a+b")
+    file=(root/"instance.lock").open("a+b")
     try:
-        try:
-            if os.name == "nt":
-                import msvcrt
-                file.seek(0, os.SEEK_END)
-                if file.tell() == 0:
-                    file.write(b"0")
-                    file.flush()
-                file.seek(0)
-                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise StartupError(
-                "SmartRoute уже запущен. Нажми «Выход» в предыдущем SmartRoute или закрой его старое консольное окно, "
-                "затем снова открой Start.cmd. Действующий VPN-клиент закрывать не нужно."
-            ) from None
+        deadline=time.monotonic()+max(0,min(float(wait_seconds),5))
+        while True:
+            try:
+                if os.name=="nt":
+                    import msvcrt
+                    file.seek(0,os.SEEK_END)
+                    if file.tell()==0:file.write(b"0");file.flush()
+                    file.seek(0)
+                    msvcrt.locking(file.fileno(),msvcrt.LK_NBLCK,1)
+                else:
+                    import fcntl
+                    fcntl.flock(file.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic()<deadline:
+                    time.sleep(.12);continue
+                raise StartupError(
+                    "SmartRoute уже работает или ещё завершает работу. Закрой предыдущий SmartRoute, дождись окончания остановки "
+                    "и снова запусти SmartRoute.exe. Если окно уже закрыто, проверь оставшийся SmartRoute.exe в Диспетчере задач. "
+                    "Не завершай другие VPN-клиенты и не удаляй папку data."
+                ) from None
         yield
-    finally:
-        file.close()
+    finally:file.close()
 
 
 class LocalRuntime:
@@ -98,6 +102,7 @@ class LocalRuntime:
         self.service = None
         self.server = None
         self.thread = None
+        self.last_close_result = None
 
     @property
     def url(self) -> str:
@@ -114,7 +119,7 @@ class LocalRuntime:
 
     def __enter__(self):
         # If lock acquisition itself fails, do not stop the other instance.
-        lock = instance_lock(self.root)
+        lock = instance_lock(self.root, wait_seconds=3 if os.name=="nt" else 0)
         lock.__enter__()
         self.lock = lock
         try:
@@ -146,7 +151,7 @@ class LocalRuntime:
         finally:
             try:
                 if self.service is not None:
-                    self.service.close()
+                    self.last_close_result = self.service.close()
             finally:
                 if self.lock is not None:
                     self.lock.__exit__(None, None, None)
@@ -154,6 +159,39 @@ class LocalRuntime:
 
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()
+
+
+def confirm_native_exit(window, service) -> bool:
+    """Native close confirmation; do not evaluate JS in a blocking closing event.
+
+    This is deliberately conservative: even when the last frontend snapshot
+    looks clean, a just-typed value could still be unsaved. A normal X/Alt+F4
+    always warns; an explicitly confirmed UI exit skips this second prompt.
+    """
+    if os.name != "nt":
+        return True  # only mocked/non-native tests use this path
+    try:
+        hwnd=None
+        try:
+            native=getattr(window,"native",None)
+            if native is not None:hwnd=int(native.Handle.ToInt64())
+        except Exception:
+            hwnd=None
+        message=("Сохранённые настройки останутся. Несохранённые изменения формы будут потеряны. "
+                 "Собственные ядра SmartRoute будут остановлены.")
+        if getattr(service,"tun",{}).get("active"):
+            message += " Системный TUN/DNS отключится, и трафик может вернуться к обычной сети."
+        message += "\n\nЗакрыть SmartRoute?"
+        box=ctypes.windll.user32.MessageBoxW
+        box.argtypes=[ctypes.c_void_p,ctypes.c_wchar_p,ctypes.c_wchar_p,ctypes.c_uint]
+        box.restype=ctypes.c_int
+        # MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2; a task-modal dialog is
+        # used only if a native owner handle cannot be obtained. Default No.
+        return box(hwnd,message,"SmartRoute",0x04|0x30|0x100|(0x2000 if hwnd is None else 0))==6
+    except Exception:
+        # Fail closed if the warning cannot be displayed. The explicit UI
+        # Exit button is still available.
+        return False
 
 
 def run_window(runtime: LocalRuntime, webview):
@@ -171,6 +209,21 @@ def run_window(runtime: LocalRuntime, webview):
     selected = {"renderer": None}
     shutdown_event = runtime.service.shutdown
     closed = threading.Event()
+    native_closing=threading.Event()
+    watchdog_armed=threading.Event()
+
+    def arm_exit_watchdog():
+        # Only the frozen Windows application, only after an approved quit.
+        # A wedged GUI or worker must not leave the own process holding the
+        # instance lock forever. Closing the process also closes its Jobs.
+        # An interrupted TUN session retains its conservative recovery marker.
+        if os.name!="nt" or not getattr(sys,"frozen",False) or watchdog_armed.is_set():return
+        watchdog_armed.set()
+        timeout=120 if getattr(runtime.service,"_tun_before",None) is not None or runtime.service.tun.get("active") else 35
+        def force_if_stuck():
+            time.sleep(timeout)
+            os._exit(1)
+        threading.Thread(target=force_if_stuck,name="SmartRoute approved-exit watchdog",daemon=True).start()
 
     def verify_renderer(renderer):
         selected["renderer"] = renderer
@@ -179,6 +232,17 @@ def run_window(runtime: LocalRuntime, webview):
         return renderer == "edgechromium"
 
     window.events.initialized += verify_renderer
+
+    def on_closing():
+        # The authenticated UI exit/update already confirmed the action.
+        # Native X / Alt+F4 / taskbar Close need their own warning.
+        if shutdown_event.is_set():
+            arm_exit_watchdog();return True
+        if not confirm_native_exit(window,runtime.service):return False
+        native_closing.set();arm_exit_watchdog();shutdown_event.set()
+        return True
+
+    window.events.closing += on_closing
 
     def on_closed():
         closed.set()
@@ -189,7 +253,7 @@ def run_window(runtime: LocalRuntime, webview):
     def close_on_exit():
         # Handles the explicit Exit button in the UI and backend shutdown.
         shutdown_event.wait()
-        if closed.is_set():
+        if closed.is_set() or native_closing.is_set():
             return
         try:
             window.destroy()
@@ -290,8 +354,15 @@ def main() -> int:
         except Exception:
             pass
         with LocalRuntime(root,portable=True,legacy=legacy) as runtime:
+            closed_service=runtime.service
             run_window(runtime, webview)
-            launch_path=runtime.service.updater.launch_path
+            launch_path=closed_service.updater.launch_path
+        # Normal native close has now performed graceful owned-core cleanup.
+        # If cleanup could not be verified, do not claim a restored network
+        # or launch an update over an uncertain prior system session.
+        if (runtime.last_close_result and not runtime.last_close_result.get("stopped")) or closed_service.tun.get("cleanup")=="uncertain" or closed_service.core.running or closed_service.core.bridge.running:
+            show_error("SmartRoute закрывается, но не удалось подтвердить остановку собственных ядер или восстановление сети. Проверьте подключения Windows; перед новым TUN при необходимости перезагрузите компьютер.")
+            return 1
         # The previous LocalRuntime (including the instance lock and own Mihomo
         # process) is now closed. Only the explicit verified update can launch.
         if launch_path:
@@ -308,10 +379,14 @@ def main() -> int:
         # No tracebacks containing subscription endpoints, credentials or paths.
         show_error(
             "Не удалось открыть SmartRoute. Проверь, что предыдущая версия закрыта, WebView2 установлен, "
-            "а папка SmartRoute доступна для записи. Системные параметры сети не изменялись."
+            "а папка SmartRoute доступна для записи. Если ранее был включён системный TUN, проверь состояние сети Windows."
         )
     return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    code=main()
+    # The native runtime already performed its bounded shutdown/lock release
+    # and any requested relaunch. Avoid lingering in managed GUI threads.
+    if os.name=="nt" and getattr(sys,"frozen",False):os._exit(code)
+    raise SystemExit(code)

@@ -54,7 +54,7 @@ class FakeWebview:
     def __init__(self, renderer="edgechromium", exit_from_ui=None):
         self.renderer = renderer
         self.exit_from_ui = exit_from_ui
-        self.events = type("Events", (), {"initialized": FakeEvent(), "closed": FakeEvent(), "shown": FakeEvent()})()
+        self.events = type("Events", (), {"initialized": FakeEvent(), "closing": FakeEvent(), "closed": FakeEvent(), "shown": FakeEvent()})()
         self.closed = False
         self.closed_event = threading.Event()
         self.cfg = None
@@ -65,9 +65,11 @@ class FakeWebview:
         return self
 
     def destroy(self):
+        if False in self.events.closing.call():return False
         self.closed = True
         self.events.closed.call()
         self.closed_event.set()
+        return True
 
     def start(self, **kwargs):
         self.opts = kwargs
@@ -155,6 +157,28 @@ class DesktopTests(unittest.TestCase):
                 run_window(runtime, webview)
                 self.assertTrue(webview.closed)
                 self.assertTrue(runtime.service.shutdown.is_set())
+
+    def test_native_close_cancel_then_confirm_preserves_core_until_close(self):
+        with tempfile.TemporaryDirectory() as d:
+            with LocalRuntime(Path(d), dev=True) as runtime:
+                service=runtime.service
+                webview=FakeWebview()
+                def simulate_native(**kwargs):
+                    webview.events.initialized.call("edgechromium");webview.events.shown.call()
+                    self.assertFalse(webview.destroy())
+                    self.assertFalse(webview.closed);self.assertFalse(service.shutdown.is_set())
+                    self.assertTrue(webview.destroy())
+                    self.assertTrue(service.shutdown.is_set());self.assertTrue(webview.closed)
+                webview.start=simulate_native
+                with patch("desktop.confirm_native_exit",side_effect=[False,True]) as confirm,patch.object(service.core,"stop",wraps=service.core.stop) as stop:
+                    run_window(runtime,webview);self.assertEqual(confirm.call_count,2)
+                    runtime.close();stop.assert_called_once()
+    def test_explicit_exit_skips_duplicate_native_warning(self):
+        with tempfile.TemporaryDirectory() as d:
+            with LocalRuntime(Path(d), dev=True) as runtime:
+                webview=FakeWebview(exit_from_ui=runtime.service.shutdown.set)
+                with patch("desktop.confirm_native_exit") as confirm:
+                    run_window(runtime,webview);confirm.assert_not_called();self.assertTrue(webview.closed)
 
     def test_api_exit_signal_stops_server(self):
         with tempfile.TemporaryDirectory() as d:

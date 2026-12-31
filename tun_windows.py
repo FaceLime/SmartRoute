@@ -8,6 +8,7 @@ import ctypes
 import ipaddress
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import time
@@ -15,15 +16,18 @@ import urllib.request
 
 from routing import UserError
 
+VPN_RE=r"^(happ|clash.*|mihomo.*|xray.*|v2ray.*|sing-box.*|openvpn.*|wireguard.*|tailscale.*|zerotier.*|forticlient.*|globalprotect.*|vpnui|vpnagent|outline.*|nekoray.*|hiddify.*)$"
 PS=r"""
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new()
 $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 $admin=$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-$a=@(Get-NetAdapter -IncludeHidden | Select-Object Name,InterfaceIndex,Status,HardwareInterface,InterfaceDescription)
+$a=@(Get-NetAdapter -IncludeHidden | Select-Object Name,InterfaceIndex,Status,HardwareInterface,InterfaceDescription,@{Name="InterfaceGuid";Expression={[string]$_.InterfaceGuid}})
 $r=@(Get-NetRoute -PolicyStore ActiveStore | Select-Object InterfaceIndex,DestinationPrefix,NextHop,RouteMetric)
 $d=@(Get-DnsClientServerAddress | Select-Object InterfaceIndex,AddressFamily,ServerAddresses)
-$f=@(Get-NetIPInterface | Where-Object {$_.Forwarding -eq 'Enabled' -and $_.ConnectionState -eq 'Connected'}).Count -gt 0
+$interfaces=@(Get-NetIPInterface | Select-Object InterfaceIndex,InterfaceAlias,@{Name="AddressFamily";Expression={$_.AddressFamily.ToString()}},@{Name="WeakHostSend";Expression={$_.WeakHostSend.ToString()}},@{Name="Forwarding";Expression={$_.Forwarding.ToString()}},@{Name="ConnectionState";Expression={$_.ConnectionState.ToString()}})
+$addresses=@(Get-NetIPAddress | Select-Object InterfaceIndex,IPAddress,PrefixLength,@{Name="AddressState";Expression={$_.AddressState.ToString()}})
+$f=@($interfaces | Where-Object {$_.Forwarding -eq 'Enabled' -and $_.ConnectionState -eq 'Connected'}).Count -gt 0
 $boot=([DateTimeOffset](Get-CimInstance Win32_OperatingSystem).LastBootUpTime).ToUnixTimeSeconds()
 $proxy=$false
 foreach($path in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings','HKLM:\Software\Microsoft\Windows\CurrentVersion\Internet Settings')){
@@ -43,8 +47,20 @@ foreach($path in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Set
   }
  }
 }
-$v=@(Get-Process | Where-Object { $_.Id -notin @(__OWN_PID__) -and $_.ProcessName -match '^(happ|clash.*|mihomo.*|xray.*|v2ray.*|sing-box.*|openvpn.*|wireguard.*|tailscale.*|zerotier.*|forticlient.*|globalprotect.*|vpnui|vpnagent|outline.*|nekoray.*|hiddify.*)$' }).Count -gt 0
-@{admin=$admin; proxy=$proxy; vpn=$v; forwarding=$f; boot=$boot; adapters=$a; routes=$r; dns=$d} | ConvertTo-Json -Compress -Depth 6
+$session=(Get-Process -Id $PID).SessionId
+$ownerSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$processes=@(Get-Process | Where-Object { $_.Id -notin @(__OWN_PID__) -and $_.ProcessName -match '__VPN_RE__' } | ForEach-Object {
+ $started=''; $canClose=$false
+ try {
+  $started=$_.StartTime.ToUniversalTime().Ticks.ToString()
+  $target=Get-CimInstance Win32_Process -Filter ("ProcessId="+$_.Id)
+  $sid=(Invoke-CimMethod -InputObject $target -MethodName GetOwnerSid).Sid
+  $canClose=($sid -eq $ownerSid -and $_.SessionId -eq $session -and $_.SessionId -ne 0 -and $_.MainWindowHandle -ne 0)
+ } catch {}
+ @{name=$_.ProcessName;pid=$_.Id;started=$started;can_close=$canClose}
+})
+$v=$processes.Count -gt 0
+@{admin=$admin; proxy=$proxy; vpn=$v; forwarding=$f; boot=$boot; adapters=$a; routes=$r; dns=$d; processes=$processes; interfaces=$interfaces; addresses=$addresses} | ConvertTo-Json -Compress -Depth 6
 """
 
 def _winhttp_proxy():
@@ -66,47 +82,130 @@ def read_snapshot(owned_pid=0):
     try:
         # Absolute Windows binary path: do not run a PowerShell found in user PATH.
         exe=Path(os.environ["SystemRoot"])/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe"
-        result=subprocess.run([str(exe),"-NoProfile","-NonInteractive","-Command",PS.replace("__OWN_PID__",",".join(str(int(pid or 0)) for pid in (owned_pid if isinstance(owned_pid,(list,tuple)) else [owned_pid])))],capture_output=True,timeout=12,creationflags=0x08000000)
+        result=subprocess.run([str(exe),"-NoProfile","-NonInteractive","-Command",PS.replace("__VPN_RE__",VPN_RE).replace("__OWN_PID__",",".join(str(int(pid or 0)) for pid in (owned_pid if isinstance(owned_pid,(list,tuple)) else [owned_pid])))],capture_output=True,timeout=12,creationflags=0x08000000)
         if result.returncode or len(result.stdout)>2_000_000:raise ValueError()
         doc=json.loads(result.stdout.decode("utf-8-sig"))
-        if any(type(doc.get(k)) is not bool for k in ("admin","proxy","vpn","forwarding")) or type(doc.get("boot")) is not int or any(not isinstance(doc.get(k),list) for k in ("adapters","routes","dns")):raise ValueError()
+        if any(type(doc.get(k)) is not bool for k in ("admin","proxy","vpn","forwarding")) or type(doc.get("boot")) is not int or any(not isinstance(doc.get(k),list) for k in ("adapters","routes","dns","processes","interfaces","addresses")):raise ValueError()
         if not doc["adapters"] or not doc["routes"]:raise ValueError()
         # Explicit environment proxy and WinHTTP settings are conflicts too.
         doc["proxy"]=doc["proxy"] or _winhttp_proxy() or any(k.lower() in ("http_proxy","https_proxy","all_proxy") and bool(v) for k,v in os.environ.items())
         return doc
     except Exception:raise UserError("Не удалось надёжно проверить сетевое состояние Windows.") from None
 
-def assess(snap):
-    """Conservative: only one active physical egress and no VPN/proxy."""
+def _adapter_row(a):
+    return {"kind":"adapter","alias":str(a["Name"])[:200],"index":int(a["InterfaceIndex"]),"status":str(a["Status"])[:30],"description":str(a.get("InterfaceDescription",""))[:200],"guid":str(a.get("InterfaceGuid",""))[:80]}
+def _private_or_local(prefix):
+    # A host-only virtual adapter may expose private/link-local/multicast
+    # subnets, but never trust a public/split/default route as soft.
+    network=ipaddress.ip_network(prefix,strict=False)
+    local=("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","127.0.0.0/8","224.0.0.0/4","255.255.255.255/32","fc00::/7","fe80::/10","ff00::/8","::1/128")
+    return any(network.version==n.version and network.subnet_of(n) for n in map(ipaddress.ip_network,local))
+def conflict_details(snap):
+    """Fixed hard categories + local-only soft evidence. Unknown fails closed."""
+    hard=[];soft=[];physical_alias=None;physical_index=None
     checks={"admin":False,"network":False,"proxy_clear":False,"conflicts_clear":False}
     reasons=[]
     try:
-        checks["admin"]=snap["admin"] is True
-        checks["proxy_clear"]=snap["proxy"] is False
+        checks["admin"]=snap["admin"] is True;checks["proxy_clear"]=snap["proxy"] is False
         active=[a for a in snap["adapters"] if a["Status"]=="Up"]
-        physical={int(a["InterfaceIndex"]) for a in active if a["HardwareInterface"] is True}
-        # Hidden Windows WAN Miniports can report Up even when no connection
-        # exists. Only exempt the known OS miniport when it has no active route
-        # or DNS binding; a connected VPN still has routes / process evidence.
-        routed={int(r["InterfaceIndex"]) for r in snap["routes"]}
-        dns_index={int(r["InterfaceIndex"]) for r in snap["dns"] if r["ServerAddresses"]}
-        virtual=[a for a in active if a["HardwareInterface"] is not True and not (
-            str(a.get("InterfaceDescription","")).casefold().startswith("wan miniport") and
-            int(a["InterfaceIndex"]) not in routed|dns_index)]
+        physical={int(a["InterfaceIndex"]):a for a in active if a["HardwareInterface"] is True}
         defaults=[r for r in snap["routes"] if r["DestinationPrefix"] in ("0.0.0.0/0","::/0")]
         ipv4={int(r["InterfaceIndex"]) for r in defaults if r["DestinationPrefix"]=="0.0.0.0/0"}
         all_defaults={int(r["InterfaceIndex"]) for r in defaults}
-        # Split-default routes are often an existing tunnel; no guessing.
-        split=any(r["DestinationPrefix"] in ("0.0.0.0/1","128.0.0.0/1","::/1","8000::/1") for r in snap["routes"])
-        checks["network"]=len(ipv4)==1 and all_defaults==ipv4 and ipv4<=physical
-        checks["conflicts_clear"]=snap["vpn"] is False and snap.get("forwarding") is False and not virtual and not split
+        checks["network"]=len(ipv4)==1 and all_defaults==ipv4 and ipv4<=set(physical)
+        if checks["network"]:
+            physical_index=next(iter(ipv4));physical_alias=physical[physical_index]["Name"]
+        else:hard.append({"kind":"default_route"})
+        if not checks["admin"]:hard.append({"kind":"admin"})
+        if not checks["proxy_clear"]:hard.append({"kind":"system_proxy"})
+        if snap.get("forwarding") is not False:hard.append({"kind":"forwarding"})
+        split={int(r["InterfaceIndex"]) for r in snap["routes"] if r["DestinationPrefix"] in ("0.0.0.0/1","128.0.0.0/1","::/1","8000::/1")}
+        for i in sorted(split):hard.append({"kind":"split_route","index":i})
+        for a in active:
+            if a["HardwareInterface"] is True:continue
+            i=int(a["InterfaceIndex"])
+            routes=[r for r in snap["routes"] if int(r["InterfaceIndex"])==i]
+            dns=any(int(r["InterfaceIndex"])==i and r["ServerAddresses"] for r in snap["dns"])
+            # No public route, split, or DNS server allowed on a nonphysical
+            # active adapter; those indicate actual interference.
+            if i in all_defaults or i in split or dns or any(not _private_or_local(r["DestinationPrefix"]) for r in routes):
+                hard.append({**_adapter_row(a),"kind":"adapter_route"})
+            elif routes or not str(a.get("InterfaceDescription","")).casefold().startswith("wan miniport"):
+                row=_adapter_row(a)
+                if not re.fullmatch(r"\{?[0-9a-fA-F-]{36}\}?",row["guid"]):hard.append({**row,"kind":"adapter_unknown"})
+                else:soft.append(row)
+        # Existing fixture snapshots from 0.2.1 omit processes. A true VPN
+        # without evidence must not be overridable.
+        processes=snap.get("processes")
+        if processes is None:
+            if snap.get("vpn"):hard.append({"kind":"unknown_process"})
+        else:
+            if not isinstance(processes,list) or bool(processes)!=(snap.get("vpn") is True):raise ValueError()
+            for p in processes:
+                name=p["name"];pid=p["pid"];started=p["started"]
+                if not isinstance(name,str) or not re.fullmatch(VPN_RE,name,re.I) or type(pid) is not int or pid<=0 or not isinstance(started,str):raise ValueError()
+                if not re.fullmatch(r"[0-9]{1,20}",started):
+                    hard.append({"kind":"process_unknown","name":name[:100],"pid":pid})
+                else:soft.append({"kind":"process","name":name[:100],"pid":pid,"started":started,"can_close":p["can_close"] is True})
+        checks["conflicts_clear"]=not hard and not soft
     except (KeyError,ValueError,TypeError):
-        reasons.append("Сетевое состояние Windows не удалось подтвердить.")
+        hard.append({"kind":"unknown"});reasons.append("Сетевое состояние Windows не удалось подтвердить.")
     if not checks["admin"]:reasons.append("Запустите SmartRoute от имени администратора.")
     if not checks["proxy_clear"]:reasons.append("Обнаружен системный прокси или PAC. Отключите его самостоятельно перед TUN.")
     if not checks["network"]:reasons.append("Не подтверждён единственный физический маршрут по умолчанию.")
-    if not checks["conflicts_clear"]:reasons.append("Обнаружен другой VPN, виртуальный интерфейс или конфликт маршрутов. Закройте его самостоятельно.")
+    if any(x["kind"] not in ("admin","system_proxy","default_route") for x in hard):reasons.append("Обнаружен конфликт маршрутов, DNS или пересылки пакетов; устраните его вручную.")
+    if soft:reasons.append("Обнаружены запущенные VPN-клиенты или виртуальные интерфейсы без подтверждённого активного маршрута. Закройте их или явно примите предупреждение.")
+    return checks,reasons,hard,soft,physical_alias,physical_index
+
+def assess(snap):
+    checks,reasons,_,_,_,_=conflict_details(snap)
     return checks,reasons
+
+def soft_identity(soft):
+    return tuple(sorted((x["kind"],str(x.get("pid",x.get("index"))),x.get("name",x.get("alias","")),x.get("started",""),x.get("description",""),x.get("guid","")) for x in soft))
+
+def physical_binding(snap):
+    """Only one proven physical egress and strong-host mode in both families."""
+    checks,_,hard,_,alias,index=conflict_details(snap)
+    if hard or not alias or not isinstance(alias,str) or len(alias)>120 or any(ord(c)<32 or ord(c)==127 for c in alias):return None
+    try:
+        entries=[r for r in snap["interfaces"] if int(r["InterfaceIndex"])==index]
+        # PowerShell enum values may serialize as numeric (Disabled=0);
+        # accept only explicit Disabled, not missing/default truthiness.
+        def disabled(value):return value=="Disabled" or type(value) is int and value==0
+        families={str(r["AddressFamily"]):r for r in entries}
+        v4=families.get("IPv4") or families.get("2");v6=families.get("IPv6") or families.get("23")
+        if not v4 or not v6 or any(not disabled(r["WeakHostSend"]) or not disabled(r["Forwarding"]) or r["InterfaceAlias"]!=alias for r in (v4,v6)):return None
+        adapter=next(a for a in snap["adapters"] if int(a["InterfaceIndex"])==index)
+        guid=str(adapter["InterfaceGuid"])
+        if not re.fullmatch(r"\{?[0-9a-fA-F-]{36}\}?",guid):return None
+        addresses=tuple(sorted((str(ipaddress.ip_address(a["IPAddress"])),int(a["PrefixLength"])) for a in snap["addresses"] if int(a["InterfaceIndex"])==index and a.get("AddressState") in ("Preferred",4)))
+        if not any(":" not in addr for addr,_ in addresses):return None
+        return {"alias":alias,"index":index,"guid":guid,"addresses":addresses,"ipv6":any(r["DestinationPrefix"]=="::/0" and int(r["InterfaceIndex"])==index for r in snap["routes"])}
+    except (KeyError,ValueError,TypeError):return None
+
+def close_gui_conflict(pid,name,started,owned_pids=()):
+    """Request WM_CLOSE only for a matching, revalidated interactive VPN GUI."""
+    if os.name!="nt" or type(pid) is not int or pid<=0 or pid in owned_pids or not isinstance(name,str) or not re.fullmatch(VPN_RE,name,re.I) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}",name) or not isinstance(started,str) or not re.fullmatch(r"[0-9]{1,20}",started):
+        raise UserError("Некорректный процесс для закрытия.")
+    snap=read_snapshot(owned_pids)
+    if not any(p.get("pid")==pid and p.get("name")==name and p.get("started")==started and p.get("can_close") is True for p in snap["processes"]):
+        raise UserError("Процесс изменился или не имеет доступного окна. Закройте его вручную.")
+    # All interpolated values are strictly validated, never arbitrary commands.
+    script=f"""$ErrorActionPreference='Stop'
+$p=Get-Process -Id {pid}
+$target=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'
+$sid=(Invoke-CimMethod -InputObject $target -MethodName GetOwnerSid).Sid
+if($sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value){{exit 4}}
+if($p.ProcessName -cne '{name}' -or $p.StartTime.ToUniversalTime().Ticks.ToString() -ne '{started}' -or $p.SessionId -eq 0 -or $p.SessionId -ne (Get-Process -Id $PID).SessionId -or $p.MainWindowHandle -eq 0){{exit 2}}
+if(-not $p.CloseMainWindow()){{exit 3}}
+"""
+    try:
+        exe=Path(os.environ["SystemRoot"])/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe"
+        result=subprocess.run([str(exe),"-NoProfile","-NonInteractive","-Command",script],capture_output=True,timeout=8,creationflags=0x08000000)
+        if result.returncode:raise ValueError()
+    except Exception:raise UserError("Не удалось запросить закрытие окна. Закройте приложение вручную.") from None
+    return True
 
 def _route_set(snap):
     return {(int(r["InterfaceIndex"]),str(ipaddress.ip_network(r["DestinationPrefix"],strict=False)),str(r["NextHop"]),int(r["RouteMetric"])) for r in snap["routes"]}
@@ -114,7 +213,7 @@ def _dns_set(snap):
     return {(int(r["InterfaceIndex"]),str(r["AddressFamily"]),tuple(r["ServerAddresses"] or [])) for r in snap["dns"]}
 def same_network(a,b):
     try:
-        return all(a[k]==b[k] for k in ("admin","proxy","vpn","forwarding","boot")) and _route_set(a)==_route_set(b) and _dns_set(a)==_dns_set(b) and {(x["Name"],x["InterfaceIndex"],x["Status"],x["HardwareInterface"]) for x in a["adapters"]}=={(x["Name"],x["InterfaceIndex"],x["Status"],x["HardwareInterface"]) for x in b["adapters"]}
+        return all(a[k]==b[k] for k in ("admin","proxy","vpn","forwarding","boot")) and soft_identity(conflict_details(a)[3])==soft_identity(conflict_details(b)[3]) and _route_set(a)==_route_set(b) and _dns_set(a)==_dns_set(b) and {(x["Name"],x["InterfaceIndex"],x["Status"],x["HardwareInterface"],str(x.get("InterfaceGuid",""))) for x in a["adapters"]}=={(x["Name"],x["InterfaceIndex"],x["Status"],x["HardwareInterface"],str(x.get("InterfaceGuid",""))) for x in b["adapters"]}
     except (KeyError,ValueError,TypeError):return False
 
 def observed_active(snap,before,device):
@@ -136,7 +235,12 @@ def observed_active(snap,before,device):
         foreign_split=any(int(r["InterfaceIndex"])!=index and r["DestinationPrefix"] in ("0.0.0.0/1","128.0.0.0/1","::/1","8000::/1") for r in snap["routes"])
         def defaults(x,omit=None):return {(int(r["InterfaceIndex"]),r["DestinationPrefix"],r["NextHop"]) for r in x["routes"] if r["DestinationPrefix"] in ("0.0.0.0/0","::/0") and int(r["InterfaceIndex"])!=omit}
         other_virtual=[a for a in snap["adapters"] if a["Status"]=="Up" and a["HardwareInterface"] is not True and int(a["InterfaceIndex"])!=index and not any(int(b["InterfaceIndex"])==int(a["InterfaceIndex"]) and b["Status"]=="Up" for b in before["adapters"])]
-        return v4 and (not old_v6 or v6) and dns_bound and not foreign_split and not other_virtual and defaults(snap,index)==defaults(before)
+        outside={**snap,"adapters":[a for a in snap["adapters"] if int(a["InterfaceIndex"])!=index],"routes":[r for r in snap["routes"] if int(r["InterfaceIndex"])!=index],"dns":[r for r in snap["dns"] if int(r["InterfaceIndex"])!=index]}
+        _,_,hard,soft,_,_=conflict_details(outside)
+        before_soft=soft_identity(conflict_details(before)[3])
+        # A previously acknowledged warning may disappear, but new processes
+        # or virtual adapters require a fresh preflight.
+        return v4 and (not old_v6 or v6) and dns_bound and not foreign_split and not other_virtual and not hard and set(soft_identity(soft))<=set(before_soft) and defaults(snap,index)==defaults(before)
     except (KeyError,ValueError,TypeError):return False
 
 def observed_restored(snap,before,device):
@@ -158,3 +262,11 @@ def wait_observation(predicate,owned_pid=0,attempts=4):
         except UserError:pass
         if i+1<attempts:time.sleep(.4)
     return False
+
+def observed_hybrid(snap,before,device,binding):
+    if not observed_active(snap,before,device):return False
+    try:
+        index=next(int(a["InterfaceIndex"]) for a in snap["adapters"] if a["Name"]==device and a["Status"]=="Up")
+        outside={**snap,"adapters":[a for a in snap["adapters"] if int(a["InterfaceIndex"])!=index],"routes":[r for r in snap["routes"] if int(r["InterfaceIndex"])!=index],"dns":[r for r in snap["dns"] if int(r["InterfaceIndex"])!=index]}
+        return physical_binding(outside)==binding
+    except (KeyError,ValueError,TypeError,StopIteration):return False

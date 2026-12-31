@@ -35,3 +35,5 @@ button.app-shortcut{color:var(--text);text-align:left;font:inherit}.app-shortcut
 @media(max-width:900px){.tun-layout{grid-template-columns:1fr}}
 
 .logo{background:#102738;border:1px solid #2e596c;box-shadow:0 6px 20px #00000028}.logo svg{width:34px;height:34px}
+
+.tun-conflict-section{margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}.tun-conflict-section>b{display:block;margin-bottom:6px}.tun-conflict{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid var(--line)}.tun-conflict>div{min-width:0}.tun-conflict b,.tun-conflict small{display:block;margin:5px 0;overflow-wrap:anywhere}.tun-hybrid{display:flex;gap:9px;align-items:flex-start;padding:12px;border:1px solid var(--line);border-radius:8px;margin:12px 0}.tun-hybrid small{display:block;color:var(--muted);margin-top:4px}
