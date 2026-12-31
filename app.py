@@ -1414,7 +1414,10 @@ class Service:
         # operation lock, and the task/status distinguishes in-flight apply.
         with self.store.lock:
             st=copy.deepcopy(self.st);active=copy.deepcopy(self.active)
-            subs=[{k:s.get(k) for k in ("id","name","expiry","updated","auto")} | {"report":safe_count_report(s.get("report",{})),"remote":bool(s.get("url")),"count":len(s["nodes"])} for s in st["subs"]]
+            # Counts describe saved/imported nodes, not proven network availability.
+            # Use effective deduplicated exclusions, including shared nodes.
+            effective=all_nodes(st)
+            subs=[{k:s.get(k) for k in ("id","name","expiry","updated","auto")} | {"report":safe_count_report(s.get("report",{})),"remote":bool(s.get("url")),"count":len(s["nodes"]),"included_count":len({n["id"] for n in s["nodes"] if not effective[n["id"]].get("excluded")})} for s in st["subs"]]
             events=[{"t":t,"msg":m} for t,m in self.store.db.execute("SELECT t,msg FROM events ORDER BY t DESC LIMIT 100")]
             progress=copy.deepcopy(self.progress);task=self.task;result=self.result;result_status=self.result_status;checking=self.matrix_job
             running=self.core.running;pending=self._configuration_changed(st,self._tun_original if self.tun["active"] else active)
