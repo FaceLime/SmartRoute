@@ -43,11 +43,23 @@ NESTED={"reality-opts":{"public-key","short-id","support-x25519mlkem768"},
         "xhttp-opts":XHTTP_STRINGS|{"headers","no-grpc-header","x-padding-obfs-mode","max-receive-buffer-per-stream","reuse-settings","download-settings"}}
 class ImportProblem(UserError):
     """Stable secret-free error for counting rejected individual records."""
-    def __init__(self,reason,kind="invalid"):
+    def __init__(self,reason,kind="invalid",field_names=(),hidden_fields=0):
         super().__init__(reason)
         self.kind=kind
+        self.field_names=tuple(field_names)
+        self.hidden_fields=int(hidden_fields)
 def unsupported(reason="неподдерживаемые параметры"):
     raise ImportProblem(reason,"unsupported")
+def safe_unknown_field(value):
+    """Allow short, conventional protocol option *names*, never option values."""
+    if not isinstance(value,str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,24}",value):
+        return None
+    if re.search(r"(?i)^(?:ghp_|github_pat_|eyJ)|\d{5,}|[0-9a-f]{12,}|secret|pass(?:word|wd)|token|credential|private[-_]?key|api[-_]?key|authorization|bearer",value):
+        return None
+    # Long opaque alphanumerics are not useful names and can be identifiers.
+    if len(value)>16 and not re.search(r"[-_]|[a-z][A-Z]",value):
+        return None
+    return value
 def invalid(reason="некорректный узел"):
     raise ImportProblem(reason,"invalid")
 def insecure():
@@ -307,7 +319,13 @@ def check_insecure(q):
 def unknown(q,reason):
     # Reject even blank unknown fields: an unknown option may mean a default
     # specific to the provider. Only explicitly understood metadata is ignored.
-    if q:unsupported(reason)
+    if q:
+        names=[];hidden=0
+        for key in q:
+            sanitized=safe_unknown_field(key)
+            if sanitized is None or len(names)>=16:hidden+=1
+            elif sanitized not in names:names.append(sanitized)
+        raise ImportProblem(reason,"unsupported",names,hidden)
 def range_string(v):
     if isinstance(v,int) and not isinstance(v,bool):return str(uint(v))
     if not isinstance(v,str) or not re.fullmatch(r"[0-9]+(?:-[0-9]+)?",v):invalid("некорректный диапазон XHTTP")
@@ -674,13 +692,22 @@ def parse(text):
             elif isinstance(d,dict) and "type" in d:records.append(d)
             elif isinstance(d,str):records.append(d)
             else:records.append(ImportProblem("неизвестный формат записи","invalid"))
-    nodes={};reasons={};counts={"unsupported":0,"invalid":0,"insecure":0};dupes=0
+    nodes={};reasons={};counts={"unsupported":0,"invalid":0,"insecure":0};dupes=0;unsupported_fields={};hidden_fields=0
     def reject(e):
+        nonlocal hidden_fields
         # Reasons must be static strings produced in this module.
         kind=e.kind if isinstance(e,ImportProblem) else "unsupported"
         reason=str(e) if isinstance(e,(ImportProblem,UserError)) else "некорректный узел"
         counts[kind]+=1
         reasons[reason]=reasons.get(reason,0)+1
+        if isinstance(e,ImportProblem):
+            hidden_fields+=e.hidden_fields
+            for key in e.field_names:
+                # Cap report cardinality and never access values in a URI.
+                clean=safe_unknown_field(key)
+                if clean is None or (clean not in unsupported_fields and len(unsupported_fields)>=64):
+                    hidden_fields+=1
+                else:unsupported_fields[clean]=unsupported_fields.get(clean,0)+1
     for raw in records[:500]:
         try:
             if isinstance(raw,ImportProblem):raise raw
@@ -695,7 +722,7 @@ def parse(text):
     protocols={}
     for n in nodes.values():
         k=n["config"]["type"];protocols[k]=protocols.get(k,0)+1
-    return list(nodes.values()),{"format":fmt,"total":len(records),"accepted":len(nodes),"rejected":sum(counts.values()),"duplicates":dupes,"reasons":reasons,"protocols":protocols,**counts}
+    return list(nodes.values()),{"format":fmt,"total":len(records),"accepted":len(nodes),"rejected":sum(counts.values()),"duplicates":dupes,"reasons":reasons,"protocols":protocols,"unsupported_fields":dict(sorted(unsupported_fields.items())),"hidden_fields":hidden_fields,**counts}
 
 def all_nodes(state):
     n={}

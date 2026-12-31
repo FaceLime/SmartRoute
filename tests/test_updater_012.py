@@ -20,7 +20,7 @@ from app import Service, Server, Handler, APP_VERSION
 from updater import (REQUIRED, API_URL, GITHUB, UpdateError, Updater, parse_release,
                      source_plan, safe_extract, current_launcher)
 
-NEXT="0.1.4"
+NEXT="0.1.5"
 
 
 def package(version=NEXT, inject=None):
@@ -65,7 +65,7 @@ class UpdaterTests(unittest.TestCase):
             data=Path(d)/"data";data.mkdir()
             (data/"settings.dpapi").write_bytes(b"private-data-must-not-change")
             source=FakeTransport(fail_github=True)
-            u=Updater(data,APP_VERSION,source)
+            u=Updater(data,APP_VERSION,source,portable=False)
             u.save_settings(True,"auto","gh-proxy.org")
             self.assertEqual(u.check()["available"]["version"],NEXT)
             self.assertFalse((data/"versions").exists())
@@ -83,21 +83,21 @@ class UpdaterTests(unittest.TestCase):
             self.assertIsNone(current_launcher(data,NEXT))
             self.assertEqual((data/"settings.dpapi").read_bytes(),b"private-data-must-not-change")
             self.assertTrue((data/"updates"/"current.json").is_file())
-            history=Updater(data,NEXT,source).snapshot()["history"]
+            history=Updater(data,NEXT,source,portable=False).snapshot()["history"]
             self.assertEqual(history[0]["event"],"activated")
             # Pointer verifies the actual installed source files before forwarding.
             (launcher.parent/"app.py").write_text("APP_VERSION=\"0.1.4\"\n# tampered")
             with self.assertRaises(UpdateError):current_launcher(data,APP_VERSION)
     def test_digest_mismatch_and_changed_release_refuse(self):
         with tempfile.TemporaryDirectory() as d:
-            t=FakeTransport();u=Updater(d,APP_VERSION,t);u.check()
+            t=FakeTransport();u=Updater(d,APP_VERSION,t,portable=False);u.check()
             t.blob=t.blob[:-1]+bytes([t.blob[-1]^1])
             with self.assertRaises(UpdateError) as ctx:u.download(NEXT)
             self.assertEqual(ctx.exception.code,"digest_mismatch")
             self.assertIsNone(u.snapshot()["staged"])
             self.assertFalse((Path(d)/"versions").exists())
         with tempfile.TemporaryDirectory() as d:
-            t=FakeTransport();u=Updater(d,APP_VERSION,t);u.check();u.download(NEXT)
+            t=FakeTransport();u=Updater(d,APP_VERSION,t,portable=False);u.check();u.download(NEXT)
             candidate=next((Path(d)/"updates").glob("asset-*.zip"));candidate.write_bytes(b"tampered")
             with self.assertRaises(UpdateError):u.install(NEXT)
             self.assertIsNone(u.launch_path)
@@ -131,7 +131,7 @@ class UpdaterTests(unittest.TestCase):
     def test_automatic_check_only_no_download(self):
         with tempfile.TemporaryDirectory() as d:
             now=[1000.0];t=FakeTransport()
-            u=Updater(d,APP_VERSION,t,clock=lambda:now[0])
+            u=Updater(d,APP_VERSION,t,clock=lambda:now[0],portable=False)
             u.tick();self.assertEqual(t.calls,[])
             now[0]+=61;u.tick();u.worker.join(timeout=3)
             self.assertEqual([x[0] for x in t.calls],["metadata"])
@@ -144,7 +144,7 @@ class UpdaterTests(unittest.TestCase):
 class UpdateHTTPTests(unittest.TestCase):
     def test_api_state_auth_download_and_install_ack(self):
         with tempfile.TemporaryDirectory() as d:
-            s=Service(d,dev=True);s.updater.transport=FakeTransport()
+            s=Service(d,dev=True);s.updater.transport=FakeTransport();s.updater.portable=False
             http=Server(("127.0.0.1",0),Handler)
             http.service=s;http.token="local-test-update-token";thread=threading.Thread(target=http.serve_forever,daemon=True);thread.start()
             base=f"http://127.0.0.1:{http.server_port}"

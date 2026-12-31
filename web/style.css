@@ -23,3 +23,8 @@ button.app-shortcut{color:var(--text);text-align:left;font:inherit}.app-shortcut
 .update-cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.update-state{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:15px 0}.update-progress{padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--pane-alt)}
 .update-release{background:var(--pane-alt);padding:14px;border:1px solid var(--line);border-radius:9px;margin:14px 0}.update-release code{display:block;overflow-wrap:anywhere;white-space:normal;margin:9px 0 15px;font-size:12px;color:var(--muted)}.update-release pre{background:var(--pane);border:1px solid var(--line);max-height:360px}.update-notes-heading{margin-top:16px}
 @media(max-width:720px){.update-cards{grid-template-columns:1fr}.update-banner{align-items:flex-start}}
+
+#confirm-dialog{width:min(460px,calc(100vw - 32px));max-height:calc(100vh - 32px);overflow:auto;border:1px solid var(--line);border-radius:var(--radius);background:var(--pane);color:var(--text);padding:24px;box-shadow:0 16px 70px #0008;margin:auto}
+#confirm-dialog::backdrop{background:#03070fb3}
+#confirm-message{margin:12px 0 20px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted)}
+.confirm-actions{justify-content:flex-end;margin-bottom:0}

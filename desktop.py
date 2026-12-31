@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import importlib.metadata
+import importlib.util
+import json
 import os
 from pathlib import Path
 import secrets
 import sys
 import threading
 
-from app import Handler, Server, Service, free_port, APP_VERSION
+from app import Handler, Server, Service, free_port, APP_VERSION, ROOT
+from portable import PortableError, legacy_root, resolve_data_root, prepare_data_root, migration_message, validate_data_root
 from updater import current_launcher, open_launcher, UpdateError
 
 RUNTIME_URL = "https://developer.microsoft.com/microsoft-edge/webview2/#download-section"
@@ -54,6 +58,7 @@ def webview2_available(registry=None) -> bool:
 @contextlib.contextmanager
 def instance_lock(root: Path):
     """Use the SAME byte-lock as app.py to reject a concurrently running 0.1.0."""
+    validate_data_root(root)
     root.mkdir(parents=True, exist_ok=True)
     file = (root / "instance.lock").open("a+b")
     try:
@@ -82,11 +87,13 @@ def instance_lock(root: Path):
 class LocalRuntime:
     """Run the existing, authenticated loopback backend on a background thread."""
 
-    def __init__(self, root: Path, port: int = 18900, dev: bool = False, core=None):
+    def __init__(self, root: Path, port: int = 18900, dev: bool = False, core=None,portable=False,legacy=None):
         self.root = root
         self.port = port
         self.dev = dev
         self.core = core
+        self.portable=portable
+        self.legacy=legacy
         self.lock = None
         self.service = None
         self.server = None
@@ -111,7 +118,12 @@ class LocalRuntime:
         lock.__enter__()
         self.lock = lock
         try:
+            report=prepare_data_root(self.root,self.legacy,self.dev) if self.portable else None
             self.service = Service(self.root, self.dev, self.core)
+            if report:
+                self.service.migration=report
+                notice=migration_message(report)
+                if notice:self.service.result=notice;self.service.result_status="ok";self.service.event(notice)
             self.server = Server(("127.0.0.1", free_port(self.port)), Handler)
             self.server.service = self.service
             self.server.token = secrets.token_urlsafe(32)
@@ -191,7 +203,7 @@ def run_window(runtime: LocalRuntime, webview):
         threading.Thread(target=close_on_exit, name="SmartRoute UI exit", daemon=True).start()
 
     window.events.shown += on_shown
-    webview.start(gui="edgechromium", debug=False, http_server=False, private_mode=True)
+    webview.start(gui="edgechromium", debug=False, http_server=False, private_mode=True, storage_path=str(runtime.root/"webview"))
     if selected["renderer"] != "edgechromium":
         raise StartupError(
             "Не удалось запустить современный WebView2. Проверь Microsoft Edge WebView2 Runtime и .NET Framework 4.6.2 или новее, "
@@ -211,7 +223,42 @@ def show_error(message: str):
         print(message, file=sys.stderr)
 
 
+def frozen_self_test():
+    """Headless, offline bundle check: no server, GUI, data or core creation."""
+    if os.name!="nt" or not getattr(sys,"frozen",False):return 10
+    try:
+        if sys.version_info[:2]!=(3,12):return 11
+        manifest=json.loads((ROOT/"SmartRoute-release.json").read_text(encoding="utf-8"))
+        if manifest!={"schema":1,"layout":"portable","version":APP_VERSION,"python":"3.12","arch":"x64"}:return 12
+        if not (ROOT/"third_party_notices"/"THIRD_PARTY_NOTICES.txt").is_file():return 13
+        for name in ("index.html","app.js","style.css"):
+            text=(ROOT/"web"/name).read_text(encoding="utf-8")
+            if not text.strip():return 14
+        if f"SmartRoute {APP_VERSION}" not in (ROOT/"web"/"index.html").read_text(encoding="utf-8"):return 15
+    except Exception:return 16
+    try:
+        import yaml
+        if importlib.metadata.version("PyYAML")!="6.0.5" or yaml.safe_load("fixture: true")!={"fixture":True}:return 20
+    except Exception:return 21
+    try:
+        import webview
+        if importlib.metadata.version("pywebview")!="6.2.1":return 22
+        import clr
+        # Directly import EdgeChromium's managed SDK bridge, never initialize
+        # WinForms/IE fallback or create a WebView. WinForms module is collected
+        # and discoverable, and normal startup checks the installed OS Runtime.
+        if importlib.util.find_spec("webview.platforms.winforms") is None:return 23
+        from webview.platforms import edgechromium
+        from webview.util import interop_dll_path
+        if edgechromium.renderer!="edgechromium":return 24
+        for arch in ("win-x64","win-x86","win-arm64"):
+            if not (Path(interop_dll_path(arch))/"WebView2Loader.dll").is_file():return 25
+    except Exception:return 26
+    return 0
+
+
 def main() -> int:
+    if "--self-test" in sys.argv[1:]:return frozen_self_test()
     if os.name != "nt":
         show_error("SmartRoute Desktop предназначен для Windows.")
         return 1
@@ -219,19 +266,17 @@ def main() -> int:
         if not webview2_available():
             raise StartupError(
                 "В Windows не найден Microsoft Edge WebView2 Runtime. Установи официальный Evergreen Runtime "
-                "для своего компьютера и снова запусти Start.cmd. Обычная вкладка браузера не открывается. "
+                "для своего компьютера и снова запусти SmartRoute. Обычная вкладка браузера не открывается. "
                 f"Ссылка: {RUNTIME_URL}"
             )
         try:
             import webview
         except Exception:
+            if getattr(sys,"frozen",False):raise StartupError("В portable-сборке отсутствует оконная библиотека. Распакуй архив релиза заново; Python и Setup не требуются.") from None
             raise StartupError("Оконная библиотека не установлена. Запусти Setup.cmd и затем Start.cmd.") from None
-        # A local user data directory separate from the application files.
-        # It matches the original release, so saved settings/subscriptions remain.
-        data = os.environ.get("LOCALAPPDATA")
-        if not data:
-            raise StartupError("Не удалось определить папку LocalAppData текущего пользователя Windows.")
-        root=Path(data)/"SmartRoute"
+        legacy=legacy_root()
+        frozen=bool(getattr(sys,"frozen",False))
+        root=resolve_data_root(sys.executable if frozen else __file__,frozen,legacy)
         if "--rollback" not in sys.argv[1:]:
             try:
                 redirect=current_launcher(root,APP_VERSION)
@@ -239,12 +284,12 @@ def main() -> int:
                     open_launcher(redirect)
                     return 0
             except UpdateError as exc:
-                raise StartupError(str(exc)+" Открой Rollback.cmd для явного запуска сохранённой старой версии.") from None
+                raise StartupError(str(exc)+" Запусти прежний SmartRoute.exe с параметром --rollback (или Rollback.cmd в исходной сборке).") from None
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SmartRoute.Desktop")
         except Exception:
             pass
-        with LocalRuntime(root) as runtime:
+        with LocalRuntime(root,portable=True,legacy=legacy) as runtime:
             run_window(runtime, webview)
             launch_path=runtime.service.updater.launch_path
         # The previous LocalRuntime (including the instance lock and own Mihomo
@@ -255,15 +300,15 @@ def main() -> int:
                 if redirect!=launch_path:raise UpdateError("unsafe_pointer","Указатель новой версии не совпадает с проверенным обновлением.")
                 open_launcher(redirect)
             except Exception:
-                raise StartupError("Новая версия подготовлена, но её запуск не удался. Открой SmartRoute снова или используй Rollback.cmd.") from None
+                raise StartupError("Новая версия подготовлена, но её запуск не удался. Открой SmartRoute снова или запусти прежний SmartRoute.exe с параметром --rollback (Rollback.cmd в исходной сборке).") from None
         return 0
-    except StartupError as exc:
+    except (StartupError,PortableError) as exc:
         show_error(str(exc))
     except Exception:
         # No tracebacks containing subscription endpoints, credentials or paths.
         show_error(
             "Не удалось открыть SmartRoute. Проверь, что предыдущая версия закрыта, WebView2 установлен, "
-            "а Setup.cmd завершился без ошибок. Системные параметры сети не изменялись."
+            "а папка SmartRoute доступна для записи. Системные параметры сети не изменялись."
         )
     return 1
 

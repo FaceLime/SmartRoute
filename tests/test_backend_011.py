@@ -45,6 +45,32 @@ class MigrationTests(unittest.TestCase):
                 self.assertEqual(report["diagnostic_events"][0]["reason"],"network_timeout")
             finally:http.shutdown();http.server_close();s.close()
 
+class ApplySaveTests(unittest.TestCase):
+    def test_apply_and_rollback_while_stopped_never_launch(self):
+        with tempfile.TemporaryDirectory() as d:
+            s=Service(d,dev=True)
+            try:
+                s.action("rule",{"type":"DOMAIN","value":"fixture.example","group":"default","priority":100,"enabled":True})
+                with patch.object(s.core,"start") as start, patch.object(s.core,"validate") as validate:
+                    s.action("apply_config",{})
+                    s.worker.join(5)
+                    self.assertFalse(s.core.running)
+                    self.assertIsNone(s.active)
+                    self.assertFalse(s.state()["active_count"])
+                    self.assertEqual(s.result_status,"ok")
+                    start.assert_not_called();validate.assert_not_called()
+                    import copy
+                    s.st["last_good"]={k:copy.deepcopy(s.st[k]) for k in ("subs","groups","rules","settings")}
+                    rule=s.st["rules"][0]
+                    s.action("delete_rule",{"id":rule["id"]})
+                    s.action("rollback",{})
+                    s.worker.join(5)
+                    self.assertEqual(s.st["rules"],[rule])
+                    self.assertFalse(s.core.running)
+                    self.assertIsNone(s.active)
+                    start.assert_not_called();validate.assert_not_called()
+            finally:s.close()
+
 class ExitResponseTests(unittest.TestCase):
     def test_exit_acknowledgement_received_before_process_shutdown(self):
         root=Path(__file__).resolve().parents[1]

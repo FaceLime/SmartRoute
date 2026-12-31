@@ -4,8 +4,9 @@ from pathlib import Path
 from routing import *
 from engine import *
 from updater import Updater, UpdateError, current_launcher, open_launcher
-ROOT=Path(__file__).resolve().parent
-APP_VERSION="0.1.3"
+from portable import legacy_root, resolve_data_root, prepare_data_root, migration_message, validate_data_root
+ROOT=Path(getattr(__import__("sys"),"_MEIPASS",Path(__file__).resolve().parent))
+APP_VERSION="0.1.4"
 LIMITS={"active":(15,3600),"reserve":(60,86400),"inactive":(120,86400),"recover":(30,3600),"timeout":(2,20),"errors":(2,10),"successes":(2,10),"cooldown":(60,3600),"parallel":(1,4),"candidates":(1,8)}
 class Store:
     def __init__(self,path,dev=False):
@@ -47,7 +48,7 @@ def safe_count_report(report):
     """Parser reports contain static categories only. Exclude all unknown legacy fields."""
     result={}
     if not isinstance(report,dict):return result
-    for key in ("total","accepted","rejected","duplicates","unsupported","invalid","insecure"):
+    for key in ("total","accepted","rejected","duplicates","unsupported","invalid","insecure","hidden_fields"):
         value=report.get(key)
         if isinstance(value,int) and 0<=value<=100000:result[key]=value
     fmt=report.get("format")
@@ -62,6 +63,15 @@ def safe_count_report(report):
     result["reasons"]=reasons
     if isinstance(report.get("protocols"),dict):
         result["protocols"]={k:v for k,v in report["protocols"].items() if k in ALLOWED_TYPES and isinstance(v,int) and 0<=v<=100000}
+    if isinstance(report.get("unsupported_fields"),dict):
+        fields={}
+        hidden=result.get("hidden_fields",0)
+        for k,v in report["unsupported_fields"].items():
+            if not isinstance(v,int) or not 0<=v<=100000:continue
+            if safe_unknown_field(k)==k and len(fields)<64:fields[k]=v
+            else:hidden+=v
+        result["unsupported_fields"]=fields
+        result["hidden_fields"]=hidden
     return result
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,req,fp,code,msg,headers,newurl):return None
@@ -95,7 +105,7 @@ $routes=@(Get-NetRoute | Where-Object {$_.DestinationPrefix -in @('0.0.0.0/0',':
     except Exception:raise UserError("Диагностика Windows не завершилась; настройки не менялись")
 class Service:
     def __init__(self,path,dev=False,exe=None):
-        self.dev=dev;self.store=Store(path,dev);self.core=Core(self.store.path/"core",exe);self.guard=threading.RLock()
+        self.dev=dev;self.migration=None;self.store=Store(path,dev);self.core=Core(self.store.path/"core",exe);self.guard=threading.RLock()
         self.active=None;self.matrix_job=False;self.task="";self.result="";self.shutdown=threading.Event();self.last_change={};self.rotate={}; self.last_update={}
         self.diag=None;self.result_status="";self.core_error=None;self.progress=None;self.cancel_check=threading.Event();self.worker=None
         self.updater=Updater(self.store.path,APP_VERSION,shutdown=self.shutdown)
@@ -156,12 +166,22 @@ class Service:
             for i in range(4):
                 port=free_port(p);ports.append(port);p=port+1
         return compile_config(snapshot,mixed,controller,secret,ports)
-    def apply(self,rollback=False):
+    def apply(self,rollback=False,start_allowed=True):
         with self.store.lock:
             if rollback:
                 if not self.st.get("last_good"):raise UserError("Нет сохранённой рабочей конфигурации")
                 snap=copy.deepcopy(self.st["last_good"])
             else:snap={k:copy.deepcopy(self.st[k]) for k in ("subs","groups","rules","settings")}
+        # Save/restore is separate from launch. In particular an apply command
+        # queued while the core has stopped must never create a new process.
+        if not start_allowed and not self.core.running:
+            if rollback:
+                with self.store.lock:
+                    for k in ("subs","groups","rules","settings"):self.st[k]=copy.deepcopy(snap[k])
+                    self.store.save()
+            self.active=None
+            self.store.diagnostic("core_apply","saved",running=False)
+            return "Настройки сохранены. Тестовое ядро остановлено; запустите его в разделе Обзор."
         cfg=self.validate_snapshot(snap)
         self.core_error=None
         try:self.core.validate(cfg)
@@ -173,7 +193,10 @@ class Service:
         # Reconfigure only our own isolated process. Validate before stopping; restore prior snapshot on error.
         with self.guard:
             if self.shutdown.is_set():raise UserError("Приложение завершает работу")
-            previous=self.validate_snapshot(self.active) if self.core.running and self.active else self.core.config
+            if not start_allowed and not self.core.running:
+                self.active=None
+                return "Тестовое ядро остановлено. Настройки сохранены."
+            previous=(self.validate_snapshot(self.active) if self.active else self.core.config) if self.core.running else None
             if self.core.running:self.core.stop()
             try:self.core.start(cfg)
             except Exception:
@@ -369,7 +392,7 @@ class Service:
                 c=self.core.api("/connections",timeout=1)
                 traffic={"up":c.get("uploadTotal",0),"down":c.get("downloadTotal",0),"connections":len(c.get("connections",[]))}
             except Exception:pass
-        return {"version":APP_VERSION,"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":self._configuration_changed(st,active),"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good")),"updates":self.updater.snapshot()}
+        return {"version":APP_VERSION,"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":self._configuration_changed(st,active),"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good")),"updates":self.updater.snapshot(),"build_type":"portable" if getattr(__import__("sys"),"frozen",False) else "source","data_layout":"portable","migration":self.migration}
     def diagnostics(self):
         # This export is shareable: it deliberately includes no labels, URLs,
         # addresses, credentials, configuration, process list or Windows routes.
@@ -436,7 +459,8 @@ class Service:
             def diag():self.diag=diagnose();return "Диагностика завершена (только чтение)"
             self.schedule("Диагностика Windows",diag,"windows_diagnosis");return
         if a=="start":self.schedule("Валидация и запуск ядра",self.apply,"core_apply");return
-        if a=="rollback":self.schedule("Восстановление тестовой конфигурации",lambda:self.apply(True),"core_restore");return
+        if a=="apply_config":self.schedule("Применение сохранённой конфигурации",lambda:self.apply(start_allowed=False),"core_apply");return
+        if a=="rollback":self.schedule("Восстановление тестовой конфигурации",lambda:self.apply(True,start_allowed=False),"core_restore");return
         if a=="stop":
             # Never stop any processes other than our own process.
             if self.task or self.matrix_job:raise UserError("Дождитесь завершения текущей проверки")
@@ -542,6 +566,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send(200,(ROOT/"web"/path[1:]).read_bytes(),"text/javascript; charset=utf-8" if path.endswith(".js") else "text/css; charset=utf-8")
             elif path=="/api/state":self.send(200,self.server.service.state())
             elif path=="/api/diagnostics":self.send(200,self.server.service.diagnostics())
+            elif path=="/api/licenses":
+                notice=ROOT/"third_party_notices"/"THIRD_PARTY_NOTICES.txt"
+                if notice.is_file() and notice.stat().st_size<=4_000_000:
+                    self.send(200,{"text":notice.read_text(encoding="utf-8")})
+                else:self.send(200,{"text":"В исходном Python-режиме лицензии поставляются с установленными пакетами. Portable Windows содержит полный файл уведомлений о сторонних компонентах."})
             else:self.send(404,{"error":"Не найдено"})
         except Exception:self.send(500,{"error":"Не удалось получить данные"})
     def do_POST(self):
@@ -573,7 +602,9 @@ def main():
     if os.name!="nt" and not args.dev:raise SystemExit("SmartRoute is for Windows. --dev is for isolated tests only.")
     if args.dev and not args.data:raise SystemExit("--dev requires explicit temporary --data")
     if args.core and not args.dev:raise SystemExit("--core is only for tests")
-    root=Path(args.data or (Path(os.environ["LOCALAPPDATA"])/"SmartRoute"))
+    if args.data and not args.dev:raise SystemExit("--data is available only in isolated dev mode")
+    root=Path(args.data) if args.dev else resolve_data_root(__file__,False,legacy_root())
+    validate_data_root(root)
     # One instance per data directory; lock held by process until termination.
     root.mkdir(parents=True,exist_ok=True);lf=open(root/"instance.lock","a+b")
     try:
@@ -584,7 +615,13 @@ def main():
             import fcntl
             fcntl.flock(lf,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except OSError:raise SystemExit("SmartRoute уже запущен.")
-    service=Service(root,args.dev,args.core);server=Server(("127.0.0.1",free_port(args.port)),Handler);server.service=service;server.token=secrets.token_urlsafe(32)
+    report=prepare_data_root(root,legacy_root()) if not args.dev else None
+    service=Service(root,args.dev,args.core)
+    if report:
+        service.migration=report
+        notice=migration_message(report)
+        if notice:service.result=notice;service.result_status="ok";service.event(notice)
+    server=Server(("127.0.0.1",free_port(args.port)),Handler);server.service=service;server.token=secrets.token_urlsafe(32)
     url=f"http://127.0.0.1:{server.server_port}/"
     print("SmartRoute: "+url+" — Ctrl+C для выхода",flush=True)
     if not args.no_browser:webbrowser.open(url)

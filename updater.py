@@ -69,7 +69,7 @@ def clean_notes(value):
     return "".join(c for c in value[:16000] if c in "\n\r\t" or ord(c) >= 32)
 
 
-def parse_release(doc, current="0.1.3"):
+def parse_release(doc, current="0.1.4", portable=None):
     """Validate official REST release metadata; caller must use official TLS endpoint."""
     semver(current)
     if not isinstance(doc, dict):
@@ -81,11 +81,13 @@ def parse_release(doc, current="0.1.3"):
         fail("invalid_version", "Тег релиза должен иметь формат vX.Y.Z.")
     version = tag[1:]
     semver(version)
-    name = f"SmartRoute-{version}-Windows.zip"
-    url = f"{GITHUB}{tag}/{name}"
     assets = doc.get("assets")
     if not isinstance(assets, list):
         fail("invalid_metadata", "GitHub не предоставил список файлов релиза.")
+    if portable is None:
+        portable=any(isinstance(a,dict) and a.get("name")==f"SmartRoute-{version}-Portable-Windows.zip" for a in assets)
+    name = f"SmartRoute-{version}{'-Portable' if portable else ''}-Windows.zip"
+    url = f"{GITHUB}{tag}/{name}"
     matches = [a for a in assets if isinstance(a, dict) and a.get("name") == name]
     if len(matches) != 1:
         fail("asset_missing", "В релизе отсутствует единственный официальный Windows ZIP.")
@@ -103,7 +105,7 @@ def parse_release(doc, current="0.1.3"):
         date = None
     return {"version": version, "tag": tag, "notes": clean_notes(doc.get("body")),
             "published_at": date, "asset_name": name, "url": url,
-            "sha256": digest.split(":", 1)[1].lower(), "size": size}
+            "sha256": digest.split(":", 1)[1].lower(), "size": size, "portable":bool(portable)}
 
 
 def _cached_release(value):
@@ -114,11 +116,12 @@ def _cached_release(value):
         version = value["version"]
         tag = value["tag"]
         if tag != "v" + version: return None
-        name = f"SmartRoute-{version}-Windows.zip"
+        portable=value.get("asset_name")==f"SmartRoute-{version}-Portable-Windows.zip"
+        name = f"SmartRoute-{version}{'-Portable' if portable else ''}-Windows.zip"
         return parse_release({"draft":False,"prerelease":False,"tag_name":tag,
             "body":value.get("notes"),"published_at":value.get("published_at"), "assets":[{
             "name":name,"state":"uploaded","size":value["size"],"digest":"sha256:"+value["sha256"],
-            "browser_download_url":value["url"]}]})
+            "browser_download_url":value["url"]}]},portable=portable)
     except (UpdateError, KeyError, TypeError):
         return None
 
@@ -129,7 +132,7 @@ def same_asset(a, b):
 
 def valid_public_asset(public_url):
     if not isinstance(public_url,str):return False
-    match=re.fullmatch(re.escape(GITHUB)+r"v([0-9.]+)/SmartRoute-([0-9.]+)-Windows\.zip",public_url)
+    match=re.fullmatch(re.escape(GITHUB)+r"v([0-9.]+)/SmartRoute-([0-9.]+)(?:-Portable)?-Windows\.zip",public_url)
     if not match or match[1]!=match[2]:return False
     try:semver(match[1]);return True
     except UpdateError:return False
@@ -264,7 +267,7 @@ def verify_asset(path, release):
         fail("digest_mismatch", "SHA-256 не совпадает с официальным GitHub. Файл отклонён.")
 
 
-def _archive_members(z):
+def _archive_members(z,portable=False):
     infos = z.infolist()
     if not 1 <= len(infos) <= MAX_ENTRIES:
         fail("unsafe_zip", "Недопустимое количество файлов ZIP.")
@@ -310,12 +313,20 @@ def _archive_members(z):
             fail("unsafe_zip", "Распакованный ZIP превышает допустимый размер.")
         entries.append((info,parts,directory))
     files = {"/".join(parts[1:]) for _,parts,directory in entries if not directory}
-    if not REQUIRED <= files:
+    if portable:
+        required={"SmartRoute.exe","_internal/SmartRoute-release.json","_internal/python312.dll",
+                  "_internal/web/index.html","_internal/web/app.js","_internal/web/style.css",
+                  "_internal/third_party_notices/THIRD_PARTY_NOTICES.txt"}
+        if not required<=files or any(f!="SmartRoute.exe" and not f.startswith("_internal/") for f in files):
+            fail("invalid_package","Portable ZIP должен содержать SmartRoute.exe и только каталог _internal.")
+        if any(len(parts)>1 and parts[1] not in ("SmartRoute.exe","_internal") for _,parts,_ in entries):
+            fail("invalid_package","Portable ZIP содержит неожиданный каталог.")
+    elif not REQUIRED <= files:
         fail("invalid_package", "В ZIP отсутствуют обязательные файлы SmartRoute.")
     return entries
 
 
-def safe_extract(archive_path, destination, version):
+def safe_extract(archive_path, destination, version, portable=False):
     """Validate then extract into a never-before-existing directory; no extractall."""
     semver(version)
     destination = Path(destination)
@@ -324,7 +335,7 @@ def safe_extract(archive_path, destination, version):
     created = False
     try:
         with zipfile.ZipFile(archive_path, "r") as z:
-            entries = _archive_members(z)
+            entries = _archive_members(z,portable)
             destination.mkdir()
             created = True
             for info,parts,directory in entries:
@@ -343,6 +354,15 @@ def safe_extract(archive_path, destination, version):
                 if count != info.file_size:
                     fail("unsafe_zip", "Размер распакованного файла не совпадает с ZIP.")
         app = destination / "SmartRoute"
+        if portable:
+            try:manifest=json.loads((app/"_internal"/"SmartRoute-release.json").read_text(encoding="utf-8"))
+            except Exception:fail("invalid_package","В portable ZIP повреждён манифест релиза.")
+            if manifest!={"schema":1,"layout":"portable","version":version,"python":"3.12","arch":"x64"}:
+                fail("version_mismatch","Манифест portable-сборки не соответствует официальному релизу.")
+            for binary in (app/"SmartRoute.exe",app/"_internal"/"python312.dll"):
+                with binary.open("rb") as f:
+                    if f.read(2)!=b"MZ":fail("invalid_package","В portable ZIP отсутствует корректный Windows-бинарник.")
+            return app
         text = (app / "app.py").read_text(encoding="utf-8")
         if semver(version)>=(0,1,3) and not (app / "setup_deps.py").is_file():
             fail("invalid_package", "В ZIP отсутствует setup_deps.py для установки зависимостей.")
@@ -357,11 +377,11 @@ def safe_extract(archive_path, destination, version):
         if created: shutil.rmtree(destination,ignore_errors=True)
         fail("invalid_package", "ZIP не прошёл проверку или не удалось безопасно распаковать файлы.")
 
-def _verify_installed_tree(archive, folder, version):
+def _verify_installed_tree(archive, folder, version,portable=False):
     """Verify all release files against the already SHA-verified ZIP before launch."""
     expected=set()
     with zipfile.ZipFile(archive,"r") as z:
-        for info,parts,directory in _archive_members(z):
+        for info,parts,directory in _archive_members(z,portable):
             rel=PurePosixPath(*parts[1:]);target=folder.joinpath(*rel.parts)
             if directory:
                 if is_reparse(target) or not target.is_dir():fail("unsafe_local_path","Папка текущей версии повреждена.")
@@ -388,7 +408,7 @@ def _verify_installed_tree(archive, folder, version):
             if is_reparse(p):fail("unsafe_local_path","Папка текущей версии содержит ссылку.")
             if p.relative_to(folder).as_posix() not in expected:
                 fail("installed_changed","Папка установленной версии содержит неожиданный файл.")
-    return folder/"Start.cmd"
+    return folder/("SmartRoute.exe" if portable else "Start.cmd")
 
 
 def current_launcher(root, current, require_new=True):
@@ -407,7 +427,7 @@ def current_launcher(root, current, require_new=True):
         if is_reparse(versions) or is_reparse(folder) or not folder.is_dir():raise ValueError()
         archive=updates/("asset-"+release["sha256"]+".zip")
         verify_asset(archive,release)
-        return _verify_installed_tree(archive,folder,release["version"])
+        return _verify_installed_tree(archive,folder,release["version"],release.get("portable",False))
     except UpdateError:raise
     except Exception:fail("unsafe_pointer","Указатель текущей версии повреждён.")
 
@@ -421,10 +441,11 @@ def open_launcher(path):
 
 
 class Updater:
-    def __init__(self, root, current="0.1.3", transport=None, clock=time.time, shutdown=None):
+    def __init__(self, root, current="0.1.4", transport=None, clock=time.time, shutdown=None,portable=True):
         semver(current)
         self.root = Path(root)
         self.current = current
+        self.portable=bool(portable)
         self.transport = transport if transport is not None else GitHubTransport()
         self.clock = clock
         self.shutdown = shutdown if shutdown is not None else threading.Event()
@@ -466,6 +487,8 @@ class Updater:
                 if type(val) in (float,int) and math.isfinite(val) and 0<=val<=self.clock()+3600:setattr(self,key,val)
             self.available=_cached_release(raw.get("available"))
             self.staged=_cached_release(raw.get("staged"))
+            if self.available and self.available.get("portable")!=self.portable:self.available=None
+            if self.staged and self.staged.get("portable")!=self.portable:self.staged=None
             if self.available and semver(self.available["version"])<=semver(self.current): self.available=None
             if not same_asset(self.available,self.staged):self.staged=None
             if self.staged:
@@ -549,7 +572,7 @@ class Updater:
     def _official(self):
         with self.lock:self.last_checked=self.clock()
         try:
-            release = parse_release(self.transport.metadata(),self.current)
+            release = parse_release(self.transport.metadata(),self.current,portable=self.portable)
         except Exception:
             with self.lock:self._save()
             raise
@@ -607,7 +630,7 @@ class Updater:
                         raise
                     verify_asset(path,release)
                     with self.lock:self.progress={"phase":"verify","source":label,"size":release["size"]}
-                    safe_extract(path,Path(temporary)/"unpacked",release["version"])
+                    safe_extract(path,Path(temporary)/"unpacked",release["version"],release["portable"])
                     with self.lock:
                         if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
                         cache=self._cache_path(release)
@@ -643,7 +666,7 @@ class Updater:
                 shutil.copyfile(cache,candidate)
                 verify_asset(candidate,release)
                 unpacked=Path(temporary)/"unpacked"
-                app=safe_extract(candidate,unpacked,release["version"])
+                app=safe_extract(candidate,unpacked,release["version"],release["portable"])
                 final=versions/f"v{release['version']}-{release['sha256'][:12]}-{uuid.uuid4().hex[:8]}"
                 with self.lock:
                     if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
@@ -656,7 +679,7 @@ class Updater:
                     # Stable pointer is written only after verified files are in
                     # place. Existing/older Start.cmd files and vault remain intact.
                     atom(self.dir/"current.json",json.dumps({"schema":1,"release":release,"directory":final.name},ensure_ascii=False).encode("utf-8"))
-                    self.launch_path=final/"Start.cmd"
+                    self.launch_path=final/("SmartRoute.exe" if release["portable"] else "Start.cmd")
                     return self.launch_path
 
     def tick(self):
