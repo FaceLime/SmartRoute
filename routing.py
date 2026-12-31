@@ -299,9 +299,64 @@ def xray_nodes(doc):
         except (KeyError,TypeError,ValueError,AttributeError):yield ImportProblem("некорректный Xray outbound")
 # The share-link mappings below match the corresponding Mihomo v1.19.36
 # outbound options. Unknown nonempty fields are deliberately not discarded.
-def query_dict(value):
+# Fixed public diagnostic vocabulary: one category per recognized field per
+# URI record, even on rejected records. Never include a field value, nested
+# key, credential, URI, hostname or user-provided label in the report.
+SEMANTIC_CLASSES=frozenset({
+    "fm_empty","fm_tcp_mask","fm_udp_mask","fm_tcp_udp_mask","fm_quic",
+    "fm_other","fm_malformed","fm_oversize","fm_duplicate","fm_wrong_protocol",
+    "heartbeat_zero","heartbeat_nonzero","heartbeat_invalid","heartbeat_duplicate",
+    "heartbeat_wrong_transport",
+})
+FM_PROTOCOLS=frozenset({"vless","hysteria2"})
+def _fm_object(pairs):
+    result={}
+    for k,v in pairs:
+        if k in result:raise ValueError("duplicate key")
+        result[k]=v
+    return result
+def _reject_json_constant(value):
+    raise ValueError("nonfinite JSON value")
+def fm_class(value,protocol):
+    # Xray FinalMask is percent-encoded JSON, not ignorable metadata.
+    # Xray's StreamConfig.Build appends TCP/UDP masks only from those arrays
+    # and builds QuicParams when nonnil; only known empty arrays/{} are a no-op.
+    # Mihomo v1.19.36 has no generic FinalMask support.
+    if protocol not in FM_PROTOCOLS:return "fm_wrong_protocol"
+    if not isinstance(value,str):return "fm_malformed"
+    if len(value.encode("utf-8",errors="replace"))>16384:return "fm_oversize"
+    try:
+        doc=json.loads(value,object_pairs_hook=_fm_object,parse_constant=_reject_json_constant)
+    except (ValueError,TypeError,RecursionError):return "fm_malformed"
+    if not isinstance(doc,dict):return "fm_other"
+    if set(doc)-{"tcp","udp","quicParams"}:return "fm_other"
+    if "quicParams" in doc:return "fm_quic"
+    if any(not isinstance(doc[k],list) for k in doc):return "fm_other"
+    tcp=bool(doc.get("tcp"));udp=bool(doc.get("udp"))
+    return "fm_tcp_udp_mask" if tcp and udp else "fm_tcp_mask" if tcp else "fm_udp_mask" if udp else "fm_empty"
+def heartbeat_class(value,protocol,transport):
+    # Xray websocket/connection.go only starts the periodic Ping task when
+    # uint32 HeartbeatPeriod is nonzero. No equivalent option exists in
+    # Mihomo's WSOptions; gRPC PingInterval is not a WebSocket equivalent.
+    if protocol!="vless" or transport.lower()!="ws":
+        return "heartbeat_wrong_transport"
+    if value=="0":return "heartbeat_zero"
+    if isinstance(value,str) and re.fullmatch(r"[1-9][0-9]{0,9}",value) and int(value)<=4294967295:
+        return "heartbeat_nonzero"
+    return "heartbeat_invalid"
+def query_dict(value,semantic_counts=None,protocol=None):
     try:pairs=urllib.parse.parse_qsl(value,keep_blank_values=True,errors="strict",max_num_fields=100)
     except (ValueError,UnicodeError):invalid("некорректные параметры URI")
+    if protocol is not None:
+        transport=next((v for k,v in pairs if k=="type"),"tcp")
+        for key in ("fm","heartbeatPeriod"):
+            values=[v for k,v in pairs if k==key]
+            if not values:continue
+            category=("fm_duplicate" if key=="fm" else "heartbeat_duplicate") if len(values)>1 else (
+                fm_class(values[0],protocol) if key=="fm" else heartbeat_class(values[0],protocol,transport))
+            if semantic_counts is not None:semantic_counts[category]=semantic_counts.get(category,0)+1
+        if any(sum(k==key for k,_ in pairs)>1 for key in ("fm","heartbeatPeriod")):
+            invalid("повтор параметра fm/heartbeatPeriod")
     q={}
     for k,v in pairs:
         if k in q and q[k]!=v:invalid("повтор параметра URI с разными значениями")
@@ -564,7 +619,7 @@ def ss_plugin(value):
         unknown(q,"неподдерживаемые параметры SS v2ray-plugin")
         return {"plugin":"v2ray-plugin","plugin-opts":opts}
     unsupported("плагин Shadowsocks не поддержан")
-def parse_uri(line):
+def parse_uri(line,semantic_counts=None):
     if not isinstance(line,str) or len(line)>65536:invalid("слишком длинный URI")
     line=line.strip().lstrip("\ufeff")
     # URI scheme is case-insensitive; preserve base64/userinfo case.
@@ -592,11 +647,13 @@ def parse_uri(line):
         m=re.match(r"^(hysteria2://[^/?#]*?@(?:\[[^]]+\]|[^:/?#]+):)([0-9,-]+)(.*)$",line)
         if m and any(c in m.group(2) for c in ",-"):
             ports=range_ports(m.group(2));line=m.group(1)+re.split("[-,]",ports)[0]+m.group(3)
-    try:u=urllib.parse.urlsplit(line);q=query_dict(u.query);port=u.port
+    try:u=urllib.parse.urlsplit(line);q=query_dict(u.query,semantic_counts,typ);port=u.port
     except (ValueError,UnicodeError):invalid("некорректный URI")
     if u.path not in ("","/"):unsupported("нестандартный путь URI")
     x={"type":typ,"name":urllib.parse.unquote(u.fragment),"server":u.hostname,"port":port if port is not None else (443 if typ=="hysteria2" else None),"udp":True}
     check_insecure(q)
+    if "fm" in q and fm_class(q["fm"],typ)=="fm_empty":q.pop("fm")
+    if "heartbeatPeriod" in q and heartbeat_class(q["heartbeatPeriod"],typ,q.get("type","tcp"))=="heartbeat_zero":q.pop("heartbeatPeriod")
     if typ=="ss":
         auth=urllib.parse.unquote(u.username or "")
         if u.password is not None:auth+=":"+urllib.parse.unquote(u.password)
@@ -692,7 +749,7 @@ def parse(text):
             elif isinstance(d,dict) and "type" in d:records.append(d)
             elif isinstance(d,str):records.append(d)
             else:records.append(ImportProblem("неизвестный формат записи","invalid"))
-    nodes={};reasons={};counts={"unsupported":0,"invalid":0,"insecure":0};dupes=0;unsupported_fields={};hidden_fields=0
+    nodes={};reasons={};counts={"unsupported":0,"invalid":0,"insecure":0};dupes=0;unsupported_fields={};hidden_fields=0;semantic_counts={}
     def reject(e):
         nonlocal hidden_fields
         # Reasons must be static strings produced in this module.
@@ -711,7 +768,7 @@ def parse(text):
     for raw in records[:500]:
         try:
             if isinstance(raw,ImportProblem):raise raw
-            n=normalize(parse_uri(raw) if isinstance(raw,str) else raw)
+            n=normalize(parse_uri(raw,semantic_counts) if isinstance(raw,str) else raw)
             if n["id"] in nodes:dupes+=1
             else:nodes[n["id"]]=n
         except (ImportProblem,UserError) as e:reject(e)
@@ -722,7 +779,7 @@ def parse(text):
     protocols={}
     for n in nodes.values():
         k=n["config"]["type"];protocols[k]=protocols.get(k,0)+1
-    return list(nodes.values()),{"format":fmt,"total":len(records),"accepted":len(nodes),"rejected":sum(counts.values()),"duplicates":dupes,"reasons":reasons,"protocols":protocols,"unsupported_fields":dict(sorted(unsupported_fields.items())),"hidden_fields":hidden_fields,**counts}
+    return list(nodes.values()),{"format":fmt,"total":len(records),"accepted":len(nodes),"rejected":sum(counts.values()),"duplicates":dupes,"reasons":reasons,"protocols":protocols,"unsupported_fields":dict(sorted(unsupported_fields.items())),"hidden_fields":hidden_fields,"semantic_counts":dict(sorted(semantic_counts.items())),**counts}
 
 def all_nodes(state):
     n={}

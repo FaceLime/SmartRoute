@@ -6,7 +6,7 @@ from engine import *
 from updater import Updater, UpdateError, current_launcher, open_launcher
 from portable import legacy_root, resolve_data_root, prepare_data_root, migration_message, validate_data_root
 ROOT=Path(getattr(__import__("sys"),"_MEIPASS",Path(__file__).resolve().parent))
-APP_VERSION="0.1.5"
+APP_VERSION="0.1.6"
 LIMITS={"active":(15,3600),"reserve":(60,86400),"inactive":(120,86400),"recover":(30,3600),"timeout":(2,20),"errors":(2,10),"successes":(2,10),"cooldown":(60,3600),"parallel":(1,4),"candidates":(1,8)}
 class Store:
     def __init__(self,path,dev=False):
@@ -72,6 +72,8 @@ def safe_count_report(report):
             else:hidden+=v
         result["unsupported_fields"]=fields
         result["hidden_fields"]=hidden
+    if isinstance(report.get("semantic_counts"),dict):
+        result["semantic_counts"]={k:v for k,v in report["semantic_counts"].items() if k in SEMANTIC_CLASSES and type(v) is int and 0<=v<=500}
     return result
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,req,fp,code,msg,headers,newurl):return None
@@ -359,7 +361,7 @@ class Service:
         with self.store.lock:
             st=copy.deepcopy(self.st)
             active=copy.deepcopy(self.active)
-            subs=[{k:s.get(k) for k in ("id","name","report","expiry","updated","auto")} | {"remote":bool(s.get("url")),"count":len(s["nodes"])} for s in st["subs"]]
+            subs=[{k:s.get(k) for k in ("id","name","expiry","updated","auto")} | {"report":safe_count_report(s.get("report",{})),"remote":bool(s.get("url")),"count":len(s["nodes"])} for s in st["subs"]]
             events=[{"t":t,"msg":m} for t,m in self.store.db.execute("SELECT t,msg FROM events ORDER BY t DESC LIMIT 100")]
         with self.guard:
             progress=copy.deepcopy(self.progress);task=self.task;result=self.result;result_status=self.result_status;checking=self.matrix_job

@@ -75,7 +75,7 @@ def clean_notes(value):
     return "".join(c for c in value[:16000] if c in "\n\r\t" or ord(c) >= 32)
 
 
-def parse_release(doc, current="0.1.5", portable=None):
+def parse_release(doc, current="0.1.6", portable=None):
     """Validate official release metadata; caller must use official TLS endpoints."""
     semver(current)
     if not isinstance(doc, dict):
@@ -597,7 +597,7 @@ def open_launcher(path):
 
 
 class Updater:
-    def __init__(self, root, current="0.1.5", transport=None, clock=time.time, shutdown=None,portable=True):
+    def __init__(self, root, current="0.1.6", transport=None, clock=time.time, shutdown=None,portable=True):
         semver(current)
         self.root = Path(root)
         self.current = current
