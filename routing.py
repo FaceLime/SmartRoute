@@ -66,7 +66,7 @@ def insecure():
     raise ImportProblem("отключена проверка TLS","insecure")
 
 def initial():
-    return {"subs":[],"groups":{g:{"mode":p,"pin":"","region":"","allow_direct":False,"selected":"","paused":False} for g,_,_,_,p,_ in PRESETS},"rules":[],"settings":{"active":60,"reserve":300,"inactive":900,"recover":120,"timeout":5,"errors":3,"successes":3,"cooldown":300,"parallel":4,"candidates":3,"geo":False,"auto":False},"last_good":None}
+    return {"subs":[],"groups":{g:{"mode":p,"pin":"","region":"","allow_direct":False,"selected":"","paused":False} for g,_,_,_,p,_ in PRESETS},"rules":[],"app_routes":{},"settings":{"active":60,"reserve":300,"inactive":900,"recover":120,"timeout":5,"errors":3,"successes":3,"cooldown":300,"parallel":4,"candidates":3,"geo":False,"auto":False},"last_good":None}
 def safe_label(value, fallback):
     s=str(value or "").strip()[:100]
     if not s or re.search(r"https?://|\w+://|[0-9a-f]{8}-[0-9a-f]{4}-|[A-Za-z0-9_=-]{32,}",s,re.I):return fallback
@@ -896,6 +896,26 @@ def tun_snapshot(snapshot,routes,healthy,hybrid_ids=None,allow_unverified=False)
     return snap,blocked,degraded
 
 
+def effective_app_routes(routes):
+    """Only exact, current local executable paths; never registry commands."""
+    import installed_apps as inventory
+    if not isinstance(routes,dict) or len(routes)>inventory.MAX_KNOWN:
+        raise UserError("Некорректные правила приложений.")
+    result={}
+    for ident,row in routes.items():
+        if not isinstance(row,dict) or set(row)!={"path","choice"} or not isinstance(row["choice"],str) or row["choice"] not in ({"DIRECT"}|set(META)):
+            raise UserError("Некорректное правило приложения.")
+        path=row["path"]
+        if not isinstance(path,str) or inventory._path_parts(path)!=path or inventory._id("path",path.casefold())!=ident:
+            raise UserError("Некорректный путь приложения.")
+        if inventory.safe_executable_path(path)!=path:
+            raise UserError("Исполняемый файл сохранённого правила недоступен. Выберите наследование или обновите правило приложения.")
+        result[ident]=dict(row)
+    return result
+
+def app_route_rule(row):
+    return "PROCESS-PATH,"+row["path"]+","+(group_name(row["choice"]) if row["choice"] in META else "DIRECT")
+
 def compile_config(state,mixed,controller,secret,probe_ports=None,*,tun_dns=None,tun_device=None,bridge_ports=None,hybrid_plan=None):
     if tun_dns is not None and (tun_dns not in TUN_DNS or not isinstance(tun_device,str) or not re.fullmatch(r"SmartRoute-[0-9a-f]{8}",tun_device)):
         raise UserError("Некорректный профиль TUN.")
@@ -906,6 +926,7 @@ def compile_config(state,mixed,controller,secret,probe_ports=None,*,tun_dns=None
         from hybrid_tun import guard_rules
         if set(hybrid_ids)!={k for k,n in nodes.items() if n.get("backend")=="xray"}:raise UserError("Не совпадают подготовленные маршруты Xray TUN.")
         rules=guard_rules(hybrid_plan)+rules
+    rules.extend(app_route_rule(row) for row in effective_app_routes(state.get("app_routes",{})).values())
     for r in sorted(state["rules"],key=lambda x:x["priority"]):
         if not r["enabled"]:continue
         if r["type"] in ("GEOIP","GEOSITE") and not state["settings"]["geo"]:continue

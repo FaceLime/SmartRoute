@@ -431,7 +431,16 @@ class ChildHandler(Handler):
             size=int(self.headers.get("Content-Length","0"))
             if not 0<size<=4_300_000 or self.headers.get("Content-Type")!="application/json":
                 raise IPCError("Некорректный запрос")
-            data=json.loads(self.rfile.read(size))
+            raw=self.rfile.read(size)
+            if len(raw)!=size:raise IPCError("Некорректный запрос")
+            def unique(pairs):
+                result={}
+                for key,value in pairs:
+                    if key in result:raise ValueError()
+                    result[key]=value
+                return result
+            def reject_constant(value):raise ValueError()
+            data=json.loads(raw.decode("utf-8"),object_pairs_hook=unique,parse_constant=reject_constant)
             if not isinstance(data,dict):raise IPCError("Некорректный запрос")
             if self.path=="/api/ui-ready":
                 if set(data)!={"ready"} or data["ready"] is not True:raise IPCError("Некорректный запрос")

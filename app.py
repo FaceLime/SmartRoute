@@ -7,9 +7,10 @@ from updater import Updater, UpdateError, current_launcher, open_launcher, is_re
 from xray_convert import MASK_TYPE_CLASSES
 import tun_windows
 import hybrid_tun
+import installed_apps as inventory
 from portable import legacy_root, resolve_data_root, prepare_data_root, migration_message, validate_data_root, check_data_access, legacy_available, load_legacy_settings, PortableError
 ROOT=Path(getattr(__import__("sys"),"_MEIPASS",Path(__file__).resolve().parent))
-APP_VERSION="0.2.8"
+APP_VERSION="0.2.9"
 LIMITS={"active":(15,3600),"reserve":(60,86400),"inactive":(120,86400),"recover":(30,3600),"timeout":(2,20),"errors":(2,10),"successes":(2,10),"cooldown":(60,3600),"parallel":(1,4),"candidates":(1,8)}
 class Store:
     def __init__(self,path,dev=False):
@@ -130,6 +131,88 @@ class Service:
         self.core.bridge_exit_callback=self._bridge_exited
         self.core.startup_cancelled=lambda:self.shutdown.is_set() or self.stop_requested.is_set()
         self.scheduler=threading.Thread(target=self.loop,daemon=True);self.scheduler.start()
+        self._inventory_wake=threading.Event();self._inventory_lock=threading.Lock();self._inventory_thread=None
+        self._inventory={"supported":os.name=="nt" and not dev,"status":"idle" if os.name=="nt" and not dev else "unavailable","apps":[],"new_ids":[],"last_scan":None}
+        if os.name=="nt" and not dev:self._start_inventory()
+    def _start_inventory(self):
+        with self._inventory_lock:
+            if self.shutdown.is_set():return
+            if self._inventory_thread and self._inventory_thread.is_alive():self._inventory_wake.set();return
+            self._inventory_wake.clear()
+            self._inventory_thread=threading.Thread(target=self._inventory_loop,name="SmartRoute app inventory",daemon=True);self._inventory_thread.start()
+    def _inventory_loop(self):
+        while not self.shutdown.is_set():
+            self._scan_apps_once()
+            if self.dev or os.name!="nt":return
+            self._inventory_wake.wait(60);self._inventory_wake.clear()
+    def _scan_apps_once(self):
+        if self.shutdown.is_set() or self.live_update_pending:return
+        self._inventory={**self._inventory,"status":"scanning"}
+        try:scan=inventory.scan_installed_apps(cancel=self.shutdown)
+        except Exception:scan={"supported":os.name=="nt","status":"unavailable","apps":[]}
+        # Do not hold the service operation lock across Windows registry access.
+        if not self.guard.acquire(blocking=False):
+            self._inventory={**self._inventory,"status":"idle"};return
+        try:
+            with self.store.lock:
+                if self.shutdown.is_set() or self.live_update_pending:
+                    self._inventory={**self._inventory,"status":"idle"};return
+                old=self.st.get("apps_inventory")
+                merged=inventory.merge_inventory(old,scan)
+                saved={k:merged[k] for k in ("baseline","known","new_ids")}
+                if saved!=old and merged["status"] in ("ok","partial"):
+                    self.st["apps_inventory"]=saved
+                    try:self.store.save()
+                    except Exception:
+                        if old is None:self.st.pop("apps_inventory",None)
+                        else:self.st["apps_inventory"]=old
+                        self._inventory={**self._inventory,"status":"unavailable"};return
+                self._inventory={**merged,"last_scan":time.time()}
+        finally:self.guard.release()
+    def _inventory_state(self,st,active,running):
+        current=copy.deepcopy(self._inventory);saved=st.get("app_routes",{});applied=(active or {}).get("app_routes",{}) if running else {}
+        new=set((st.get("apps_inventory") or {}).get("new_ids",[]));rows=[]
+        for row in current.get("apps",[]):
+            ident=row["id"];choice=saved.get(ident,{}).get("choice","inherit");actual=applied.get(ident,{}).get("choice","inherit") if running else None
+            rows.append({**row,"new":ident in new,"routable":bool(row.get("path")),"choice":choice,"applied_choice":actual,"pending":running and choice!=actual})
+        seen={r["id"] for r in rows}
+        for ident,row in {**applied,**saved}.items():
+            if ident in seen:continue
+            actual=applied.get(ident,{}).get("choice","inherit") if running else None
+            rows.append({"id":ident,"name":"Недоступное приложение","source":"uninstall","path":None,"reason":"missing_executable","new":False,"routable":False,"choice":saved.get(ident,{}).get("choice","inherit"),"applied_choice":actual,"pending":running and saved.get(ident,{}).get("choice","inherit")!=actual})
+        return {"supported":current["supported"],"status":current["status"],"last_scan":current.get("last_scan"),"apps":rows,"new_ids":[r["id"] for r in rows if r["new"]]}
+    def _app_choice(self,a,d):
+        if set(d)-({"action","id","choice","confirm"} if a=="app_route" else {"action","id"}):raise UserError("Некорректная команда приложения.")
+        ident=d.get("id")
+        if not isinstance(ident,str) or not re.fullmatch(r"app-[0-9a-f]{24}",ident):raise UserError("Приложение не найдено.")
+        choice=d.get("choice")
+        if a=="app_route" and (not isinstance(choice,str) or choice not in ({"inherit","DIRECT"}|set(META)) or (choice=="DIRECT" and d.get("confirm") is not True)):
+            raise UserError("Выберите маршрут; для DIRECT требуется явное подтверждение.")
+        if not self.guard.acquire(blocking=False):raise UserError("Дождитесь окончания операции.")
+        try:
+            with self.store.lock:
+                if self.shutdown.is_set() or self.live_update_pending or self.task or self.matrix_job or self.stop_requested.is_set():raise UserError("Дождитесь окончания операции.")
+                row=next((x for x in self._inventory.get("apps",[]) if x["id"]==ident),None)
+                routes=copy.deepcopy(self.st.get("app_routes",{}));known=copy.deepcopy(self.st.get("apps_inventory",{}))
+                if row is None and not (a=="app_route" and choice=="inherit" and ident in routes):raise UserError("Приложение не найдено. Обновите список.")
+                if a=="app_route":
+                    if choice=="inherit":routes.pop(ident,None)
+                    else:
+                        path=row.get("path") if row else None
+                        if not path or inventory.safe_executable_path(path)!=path:raise UserError("Исполняемый файл недоступен. Правило не изменено.")
+                        routes[ident]={"path":path,"choice":choice};effective_app_routes({ident:routes[ident]})
+                known["new_ids"]=[n for n in known.get("new_ids",[]) if n!=ident]
+                old={k:self.st.get(k) for k in ("app_routes","apps_inventory")}
+                self.st.update(app_routes=routes,apps_inventory=known)
+                try:self.store.save()
+                except Exception:
+                    for k,v in old.items():
+                        if v is None:self.st.pop(k,None)
+                        else:self.st[k]=v
+                    raise
+                if a=="app_route":self.apply_status="draft";self.apply_reason=""
+        finally:self.guard.release()
+        self.store.diagnostic("app_inventory","ok",kind="route_saved" if a=="app_route" else "acknowledged")
     @property
     def st(self):return self.store.state
     def event(self,s):self.store.event(s)
@@ -755,18 +838,22 @@ class Service:
                 if not self.st.get("last_good"):raise UserError("Нет сохранённой рабочей конфигурации")
                 snap=copy.deepcopy(self.st["last_good"])
             else:snap={k:copy.deepcopy(self.st[k]) for k in ("subs","groups","rules","settings")}
+            snap["app_routes"]=copy.deepcopy(snap.get("app_routes",self.st.get("app_routes",{}) if not rollback else {}))
         # Save/restore is separate from launch. In particular an apply command
         # queued while the core has stopped must never create a new process.
         if not start_allowed and not self.core.running:
+            effective_app_routes(snap["app_routes"])
             if rollback:
                 with self.store.lock:
-                    for k in ("subs","groups","rules","settings"):self.st[k]=copy.deepcopy(snap[k])
+                    for k in ("subs","groups","rules","settings","app_routes"):self.st[k]=copy.deepcopy(snap[k])
                     self.store.save()
             self.active=None
             self.store.diagnostic("core_apply","saved",running=False)
             self.apply_status="saved_stopped";self.apply_reason=""
             return "Настройки сохранены. Тестовое ядро остановлено; запустите его в разделе Обзор."
+        snap["app_routes"]=effective_app_routes(snap["app_routes"])
         cfg=self.validate_snapshot(snap)
+        snap["app_routes"]={k:v for k,v in snap["app_routes"].items() if app_route_rule(v) in cfg["rules"]}
         self.core_error=None
         try:self.core.validate(cfg)
         except Exception:
@@ -782,7 +869,15 @@ class Service:
             if not start_allowed and not self.core.running:
                 self.active=None;self.apply_status="saved_stopped";self.apply_reason=""
                 return "Тестовое ядро остановлено. Настройки сохранены."
-            previous=(self.validate_snapshot(self.active) if self.active else self.core.config) if self.core.running else None
+            previous=None
+            if self.core.running:
+                # A stale saved application path must not prevent explicitly
+                # removing its rule. Preserve the actual running config for
+                # rollback rather than compiling a now-unavailable old path.
+                try:previous=self.validate_snapshot(self.active) if self.active else self.core.config
+                except UserError:
+                    if not (self.active or {}).get("app_routes"):raise
+                    previous=copy.deepcopy(self.core.config)
             if self.core.running:self.core.stop()
             try:
                 if self.stop_requested.is_set() or self.shutdown.is_set():raise UserError("Применение отменено.")
@@ -805,7 +900,7 @@ class Service:
             with self.store.lock:
                 self.st["last_good"]=copy.deepcopy(snap)
                 if rollback:
-                    for k in ("subs","groups","rules","settings"):self.st[k]=copy.deepcopy(snap[k])
+                    for k in ("subs","groups","rules","settings","app_routes"):self.st[k]=copy.deepcopy(snap[k])
                 self.store.save()
             self.last_change={g:0 for g in META}
         self.apply_status="none";self.apply_reason=""
@@ -939,19 +1034,22 @@ class Service:
         with self.guard:
             if self.shutdown.is_set() or self.core.bridge.proc is not owned or self.core.bridge.running or not (self.core.config or {}).get("_xray"):return
             self.core.bridge.last_error="xray_exited"
+            # Diagnostic capture must never prevent safety cleanup.
+            try:detail=self.core.bridge.runtime_exit_detail(owned)
+            except Exception:detail={"exit_code":None,"exit_category":"exit_code_unavailable","stderr_present":False,"stderr_capture_complete":False}
             try:verified=self._stop_owned()
             except Exception:verified=False
             if not verified:
-                self.core_error={"stage":"runtime","reason":"xray_stop_failed"}
+                self.core_error={"stage":"runtime","reason":"xray_stop_failed",**detail}
                 live=bool(self.core.running or self.core.bridge.running)
                 self.result=("Xray завершился; остановка собственных ядер не подтверждена. Повторите остановку." if live else "Xray завершился; собственные ядра остановлены, но восстановление сети Windows не подтверждено.")
                 self.result_status="error"
-                self.store.diagnostic("xray_runtime","error",reason="xray_stop_failed")
+                self.store.diagnostic("xray_runtime","error",reason="xray_stop_failed",**detail)
                 return
-            self.core_error={"stage":"runtime","reason":"xray_exited"}
+            self.core_error={"stage":"runtime","reason":"xray_exited",**detail}
             self.result="Xray неожиданно завершился. Собственное ядро остановлено, чтобы не использовать освободившиеся локальные порты."
             self.result_status="error"
-            self.store.diagnostic("xray_runtime","error",reason="xray_exited")
+            self.store.diagnostic("xray_runtime","error",reason="xray_exited",**detail)
             self.event("Xray неожиданно завершился; собственное ядро остановлено.")
     def _observe_tun_once(self):
         # Shared timer/guard prevents duplicate reads by scheduler and the
@@ -1019,7 +1117,7 @@ class Service:
         def policy(s,g):
             x=s["groups"][g]
             return (x["mode"],bool(x.get("allow_direct")),x.get("region",""),x.get("pin") if x["mode"]=="fixed" else "")
-        return bool(draft["settings"]["geo"]!=active["settings"]["geo"] or node_cfg(draft)!=node_cfg(active) or draft["rules"]!=active["rules"] or any(policy(draft,g)!=policy(active,g) for g in META))
+        return bool(draft["settings"]["geo"]!=active["settings"]["geo"] or node_cfg(draft)!=node_cfg(active) or draft["rules"]!=active["rules"] or draft.get("app_routes",{})!=active.get("app_routes",{}) or any(policy(draft,g)!=policy(active,g) for g in META))
     def _xray_state(self,nodes=None):
         nodes=all_nodes(self.st) if nodes is None else nodes
         count=sum(n.get("backend")=="xray" and not n.get("excluded") for n in nodes.values())
@@ -1032,9 +1130,9 @@ class Service:
         default=initial()
         with self.store.lock:
             if self.core.running or self.core.bridge.running or self.tun["active"] or self.tun["cleanup"]=="uncertain":return False
-            if any(self.st.get(k)!=default[k] for k in ("subs","groups","rules","settings")):return False
+            if self.st.get("app_routes") or any(self.st.get(k)!=default[k] for k in ("subs","groups","rules","settings")):return False
             last=self.st.get("last_good")
-            return last is None or isinstance(last,dict) and all(last.get(k)==default[k] for k in ("subs","groups","rules","settings"))
+            return last is None or isinstance(last,dict) and not last.get("app_routes") and all(last.get(k)==default[k] for k in ("subs","groups","rules","settings"))
     def _import_legacy(self):
         if not self._legacy_destination_empty():raise UserError("Импорт старых подписок доступен только в пустой конфигурации с остановленными ядрами.")
         try:old=load_legacy_settings(self.legacy_path,self.store.path,self.dev)
@@ -1154,7 +1252,7 @@ class Service:
         updates=self.updater.snapshot()
         return {"version":APP_VERSION,"backend_version":APP_VERSION,"owner_version":APP_VERSION,"ui_version":self.ui_version,
                 "session_protocol":LIVE_SESSION_PROTOCOL,"owner_api":LIVE_OWNER_API,"ui_role":"active" if callable(self.live_update_request) else "legacy",
-                "ui_candidate":False,"live_ui":self._live_ui_state(updates),"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"elevation":copy.deepcopy(self.elevation),"stopping":self.stop_requested.is_set(),"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":pending,"pending_status":pending_status,"pending_reason":pending_reason,"tun":copy.deepcopy(self.tun),"tun_preferences":copy.deepcopy(self._tun_preferences),"xray":xray,"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") and (n.get("backend")!="xray" or xray["running"]) for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good")),"updates":updates,"build_type":"portable" if getattr(__import__("sys"),"frozen",False) else "source","data_layout":"portable","migration":self.migration,"data_location":self._data_location()}
+                "ui_candidate":False,"live_ui":self._live_ui_state(updates),"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"elevation":copy.deepcopy(self.elevation),"stopping":self.stop_requested.is_set(),"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":pending,"pending_status":pending_status,"pending_reason":pending_reason,"tun":copy.deepcopy(self.tun),"tun_preferences":copy.deepcopy(self._tun_preferences),"xray":xray,"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") and (n.get("backend")!="xray" or xray["running"]) for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good")),"updates":updates,"build_type":"portable" if getattr(__import__("sys"),"frozen",False) else "source","data_layout":"portable","migration":self.migration,"data_location":self._data_location(),"apps_inventory":self._inventory_state(st,active,running)}
     def diagnostics(self):
         # This export is shareable: it deliberately includes no labels, URLs,
         # addresses, credentials, configuration, process list or Windows routes.
@@ -1251,6 +1349,10 @@ class Service:
         if self.live_update_pending:raise UserError("Дождитесь окончания безопасной замены интерфейса.")
         if a in ("stop","tun_stop"):return self._request_stop()
         if a not in ("exit","cancel_check") and self.stop_requested.is_set():raise UserError("Дождитесь окончания остановки ядра.")
+        if a=="apps_refresh":
+            if set(d)-{"action"}:raise UserError("Некорректная команда приложений.")
+            self._start_inventory();return
+        if a in ("app_route","app_acknowledge"):return self._app_choice(a,d)
         if a=="open_data_folder":
             if set(d)-{"action"} or os.name!="nt" or self.dev:raise UserError("Открытие папки данных доступно только в SmartRoute Windows.")
             root=self.store.path
@@ -1457,6 +1559,7 @@ class Service:
     def close(self):
         self.shutdown.set()
         self.cancel_check.set()
+        self._inventory_wake.set()
         self.updater.close()
         stopped=False
         try:
@@ -1468,7 +1571,7 @@ class Service:
         # synchronize with any in-flight vault write before releasing instance lock.
         with self.store.lock:pass
         current=threading.current_thread()
-        for worker in (self.worker,self.scheduler,self.stop_worker,self._tun_monitor):
+        for worker in (self.worker,self.scheduler,self.stop_worker,self._tun_monitor,self._inventory_thread):
             if worker and worker is not current and worker.is_alive():worker.join(timeout=35)
         # Late subscription/download work cannot modify files after shutdown
         # (both paths re-check shutdown under the respective write locks).

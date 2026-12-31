@@ -157,11 +157,116 @@ def validate_bridge_config(config):
         if config["routing"]!={"domainStrategy":"AsIs","rules":rules}:raise ValueError()
     except Exception:raise UserError("Небезопасная конфигурация локального моста Xray.") from None
 
+class _XrayRuntimeCapture:
+    """Drain exact owned Xray stderr; retain only fixed evidence, not log text.
+
+    Keep at most one 4 KiB read plus a bounded partial-line prefix. Even a
+    huge untrusted panic trace or an overlong line cannot fill the child's
+    pipe or be stored/logged here. We only recognize Go runtime line prefixes;
+    no arbitrary match text, remote address, UUID, or config is retained.
+    """
+    _PREFIX_LIMIT=256
+    _READ_SIZE=4096
+    _MARKERS=(
+        ("go_out_of_memory",(b"fatal error: out of memory",b"runtime: out of memory",
+                             b"fatal error: runtime: out of memory")),
+        ("go_socks_domain_address_panic",(b"panic: calling ip() on a domainaddress",)),
+        ("go_runtime_panic",(b"panic:",)),
+        ("go_runtime_fatal",(b"fatal error:",)),
+    )
+    _STATUS={
+        0xC0000005:"windows_access_violation",
+        0xC00000FD:"windows_stack_overflow",
+        0xC000001D:"windows_illegal_instruction",
+        0xC0000017:"windows_no_memory",
+        0xC000009A:"windows_insufficient_resources",
+        0xC0000409:"windows_fail_fast",
+        0xC000013A:"windows_control_exit",
+        0xC0000374:"windows_heap_corruption",
+    }
+    _SIGNALS={-6:"signal_abort",-9:"signal_kill",-11:"signal_segmentation_fault",-15:"signal_terminate",-2:"signal_interrupt",-4:"signal_illegal_instruction"}
+
+    def __init__(self,owned):
+        self.owned=owned
+        self.lock=threading.Lock()
+        self.done=threading.Event()
+        self.present=False
+        self.complete=False
+        self._markers=set()
+        self.thread=threading.Thread(target=self._read,name="SmartRoute owned Xray stderr",daemon=True)
+        self.thread.start()
+
+    def _inspect(self,line):
+        prefix=line.lower().lstrip(b" \t\r")
+        found=[category for category,patterns in self._MARKERS if any(prefix.startswith(p) for p in patterns)]
+        if found:
+            with self.lock:self._markers.update(found)
+
+    def _read(self):
+        stream=getattr(self.owned,"stderr",None)
+        prefix=bytearray()
+        overflow=False
+        try:
+            if stream is None:return
+            while True:
+                chunk=getattr(stream,"read1",stream.read)(self._READ_SIZE)
+                if not chunk:
+                    if prefix:self._inspect(bytes(prefix))
+                    with self.lock:self.complete=True
+                    return
+                with self.lock:self.present=True
+                # Only a bounded start of each line is ever kept; discard the
+                # rest even if the line has no newline for megabytes.
+                pieces=chunk.split(b"\n")
+                for i,piece in enumerate(pieces):
+                    if not overflow:
+                        remaining=self._PREFIX_LIMIT-len(prefix)
+                        if len(piece)>remaining:
+                            prefix.extend(piece[:remaining])
+                            self._inspect(bytes(prefix))
+                            prefix.clear()
+                            overflow=True
+                        else:prefix.extend(piece)
+                    if i<len(pieces)-1:
+                        if prefix:self._inspect(bytes(prefix))
+                        prefix.clear()
+                        overflow=False
+        except Exception:
+            # Pipe teardown/read failure is evidence missing, never a raw log.
+            pass
+        finally:
+            prefix.clear()
+            if stream is not None:
+                with contextlib.suppress(Exception):stream.close()
+            self.done.set()
+
+    @classmethod
+    def category(cls,code,markers,platform_name=None):
+        platform_name=os.name if platform_name is None else platform_name
+        # Prefer the most specific recognizable runtime marker. These are
+        # reports made by the core/runtime, not a claim about root cause.
+        for category,_ in cls._MARKERS:
+            if category in markers:return category
+        if type(code) is not int:return "exit_code_unavailable"
+        if platform_name=="nt":
+            if (code & 0xffffffff) in cls._STATUS:return cls._STATUS[code & 0xffffffff]
+        elif code in cls._SIGNALS:return cls._SIGNALS[code]
+        if code==0:return "exit_zero"
+        return "exit_nonzero"
+
+    def detail(self,code,wait=.4):
+        self.done.wait(min(.4,max(0,float(wait))))
+        if type(code) is not int or not (-0x80000000<=code<=0xffffffff):code=None
+        with self.lock:
+            return {"exit_code":code,"exit_category":self.category(code,self._markers),
+                    "stderr_present":bool(self.present),"stderr_capture_complete":bool(self.complete)}
+
+
 class XrayBridge:
     """One owned process; configuration via stdin only, never on disk."""
     def __init__(self,root,exe_override=None):
         self.root=Path(root);self.exe_override=exe_override
-        self.proc=None;self.job=None;self.last_error=None;self.invalid_nodes=[];self.count=0;self.startup_cancelled=lambda:False
+        self.proc=None;self.job=None;self.last_error=None;self.invalid_nodes=[];self.count=0;self.startup_cancelled=lambda:False;self._runtime_capture=None
     @property
     def running(self):return self.proc is not None and self.proc.poll() is None
     @property
@@ -238,7 +343,11 @@ class XrayBridge:
         try:
             exe=self.executable()
             if self.startup_cancelled():raise UserError("Запуск Xray отменён.")
-            self.proc=subprocess.Popen([str(exe),"run","-config","stdin:"],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=core_env(),creationflags=0x08000000 if os.name=="nt" else 0)
+            self.proc=subprocess.Popen([str(exe),"run","-config","stdin:"],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,env=core_env(),creationflags=0x08000000 if os.name=="nt" else 0)
+            try:self._runtime_capture=_XrayRuntimeCapture(self.proc)
+            except Exception:
+                with contextlib.suppress(Exception):self.proc.stderr.close()
+                raise
             # stdin is held open until ownership is secured. No configuration
             # or listener can be initialized before the Job Object is attached.
             self.job=win_job(self.proc)
@@ -261,6 +370,18 @@ class XrayBridge:
             self.last_error="xray_start_failed"
             self.stop()
             raise UserError("Не удалось запустить собственное ядро Xray.") from None
+    def runtime_exit_detail(self,owned):
+        capture=self._runtime_capture
+        if owned is None or owned is not self.proc:
+            return {"exit_code":None,"exit_category":"exit_code_unavailable","stderr_present":False,"stderr_capture_complete":False}
+        try:code=owned.poll()
+        except Exception:code=None
+        if code is None:
+            return {"exit_code":None,"exit_category":"exit_code_unavailable","stderr_present":False,"stderr_capture_complete":False}
+        if capture is not None and capture.owned is owned:
+            return capture.detail(code)
+        if type(code) is not int or not (-0x80000000<=code<=0xffffffff):code=None
+        return {"exit_code":code,"exit_category":_XrayRuntimeCapture.category(code,set()),"stderr_present":False,"stderr_capture_complete":False}
     def stop(self):
         if self.proc is not None and self.proc.stdin and not self.proc.stdin.closed:
             with contextlib.suppress(OSError):self.proc.stdin.close()
@@ -281,6 +402,11 @@ class XrayBridge:
         if self.running:
             self.last_error="xray_stop_failed"
             raise UserError("Не удалось подтвердить остановку собственного Xray. Повторите остановку.")
+        # The drainer owns stderr and closes it on EOF. Closing its stream
+        # from another thread can deadlock on a buffered pipe read.
+        capture=self._runtime_capture
+        if capture:capture.done.wait(.2)
+        self._runtime_capture=None
         self.proc=None;self.count=0
 
 class Core:
