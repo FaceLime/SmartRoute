@@ -59,6 +59,16 @@ try:
                     try:os.rename(asset,asset.with_suffix('.moved'))
                     except OSError:pass
                     else:raise AssertionError('verified file could be renamed while locked')
+                    try:
+                        with asset.open('r+b'):pass
+                    except OSError:pass
+                    else:raise AssertionError('verified file could be opened for writes while locked')
+                    # Production verification reads through a separate Python
+                    # handle, which must remain possible while the lock is held.
+                    assert asset.read_bytes()==b'synthetic'
+                    try:os.rename(folder,folder.with_name('moved-parent'))
+                    except OSError:pass
+                    else:raise AssertionError('verified ancestor could be renamed while locked')
                 acl.grant(h,sid,linked,mask)
                 _,_,_,after=acl.security(h)
                 try:

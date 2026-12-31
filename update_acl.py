@@ -28,7 +28,11 @@ def close(h):
 def free(p):
     if p:api("kernel32","LocalFree",ctypes.c_void_p,[ctypes.c_void_p])(p)
 def open_checked(path,write=False,directory=None):
-    access=0x20000|0x80|(0x40000 if write else 0)
+    # Metadata-only handles (READ_CONTROL/READ_ATTRIBUTES/WRITE_DAC)
+    # do not participate in Windows read/write/delete share enforcement.
+    # Request FILE_READ_DATA (or FILE_LIST_DIRECTORY for ancestors) so
+    # FILE_SHARE_READ genuinely prevents concurrent byte writes and renames.
+    access=0x20000|0x80|0x1|(0x40000 if write else 0)
     # OPEN_REPARSE_POINT + BACKUP_SEMANTICS; hold ancestors without share
     # write/delete so the verified path identity cannot be substituted.
     h=api("kernel32","CreateFileW",W.HANDLE,[W.LPCWSTR,W.DWORD,W.DWORD,ctypes.c_void_p,W.DWORD,W.DWORD,W.HANDLE])(str(path),access,1,None,3,0x02200000,None)
