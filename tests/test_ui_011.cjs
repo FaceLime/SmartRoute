@@ -39,7 +39,9 @@ async function main(){
   mock.running=false;mock.pending=false;mock.core_installed=true;mock.task='';mock.checking=false;mock.stopping=false;
   mock.xray={...mock.xray,supported:true,installed:false,running:false,configured_count:0,active_count:0};
   await page.route('**/api/state',rt=>rt.fulfill({status:200,json:mock}));
-  await page.route('**/api/action',rt=>{calls.push(rt.request().postDataJSON());return rt.fulfill({status:200,json:{ok:true}})});
+  // Delay mock completion slightly so a dialog-close/request-capture race
+  // cannot accidentally pass on a fast local browser.
+  await page.route('**/api/action',async rt=>{await new Promise(resolve=>setTimeout(resolve,75));calls.push(rt.request().postDataJSON());return rt.fulfill({status:200,json:{ok:true}})});
   const workflow=page.locator('.workflow'),xrayStep=workflow.locator('.step').nth(2),modal=page.locator('#confirm-dialog');
   const isActionRequest=r=>r.url().endsWith('/api/action')&&r.method()==='POST';
   // Closing a dialog is synchronous, but its async click handler may dispatch
