@@ -41,3 +41,5 @@ button.app-shortcut{color:var(--text);text-align:left;font:inherit}.app-shortcut
 .tun-elevation{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0;padding:12px;border:1px solid var(--line);border-radius:8px}.tun-elevation small{flex:1 0 100%;color:var(--muted);line-height:1.5}.tun-elevation p{margin:0;flex:1 0 100%}
 
 .storage-row{margin:12px 0}.storage-row small{display:block;color:var(--muted);margin-bottom:5px}.storage-row code{display:block;padding:9px 10px;border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere;white-space:pre-wrap;user-select:all}
+
+.report-reasons.report-info li b{color:var(--text);font-variant-numeric:tabular-nums}

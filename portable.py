@@ -167,7 +167,7 @@ def resolve_data_root(entry, frozen=False, legacy=None):
             "Эта сборка находится в старом каталоге LocalAppData. Скачай чистый Portable-Windows ZIP "
             "с https://github.com/FaceLime/SmartRoute/releases/latest, распакуй в выбранную папку SmartRoute "
             "и запусти SmartRoute.exe. Либо скопируй папку native целиком в выбранную папку. "
-            "Старые данные не удалены и будут перенесены в data новой папки, если это безопасно."
+            "Старые данные не удалены. Импорт старых подписок возможен только по явной команде в пустой новой data."
         )
     if is_reparse(entry) or is_reparse(folder):
         raise PortableError("Папка приложения перенаправлена; распакуй SmartRoute в обычную папку.")
