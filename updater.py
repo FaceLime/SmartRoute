@@ -1,6 +1,6 @@
 """Public-release updater; no subscription, core or system networking access.
 
-Metadata is accepted only from the official GitHub HTTPS API. A selected mirror
+Metadata is accepted only from official GitHub HTTPS releases (REST fallback). A selected mirror
 can supply public ZIP bytes, never the trusted digest. Download and installation
 are distinct user actions; installation prepares a version directory, and the
 desktop launcher starts the new Start.cmd only after the old instance exits.
@@ -8,6 +8,8 @@ desktop launcher starts the new Start.cmd only after the old instance exits.
 from __future__ import annotations
 
 import contextlib
+import email.utils
+import ssl
 import copy
 import hashlib
 import json
@@ -32,6 +34,10 @@ from routing import UserError
 REPO = "FaceLime/SmartRoute"
 API_URL = "https://api.github.com/repos/" + REPO + "/releases/latest"
 GITHUB = "https://github.com/" + REPO + "/releases/download/"
+LATEST_URL = "https://github.com/" + REPO + "/releases/latest"
+TAG_URL = "https://github.com/" + REPO + "/releases/tag/"
+MANIFEST_NAME = "SmartRoute-update.json"
+CDN_HOSTS = frozenset(("release-assets.githubusercontent.com", "objects.githubusercontent.com", "github-releases.githubusercontent.com"))
 MIRRORS = ("gh-proxy.com", "gh-proxy.org")
 SOURCES = ("github", "auto", "proxy")
 MAX_META = 1_000_000
@@ -69,8 +75,8 @@ def clean_notes(value):
     return "".join(c for c in value[:16000] if c in "\n\r\t" or ord(c) >= 32)
 
 
-def parse_release(doc, current="0.1.4", portable=None):
-    """Validate official REST release metadata; caller must use official TLS endpoint."""
+def parse_release(doc, current="0.1.5", portable=None):
+    """Validate official release metadata; caller must use official TLS endpoints."""
     semver(current)
     if not isinstance(doc, dict):
         fail("invalid_metadata", "GitHub вернул некорректные данные релиза.")
@@ -178,34 +184,184 @@ class _AssetRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _latest_tag(location):
+    if not isinstance(location,str):
+        fail("unsafe_redirect","GitHub не предоставил канонический адрес релиза.")
+    if location.startswith("/"+REPO+"/releases/tag/"):
+        location="https://github.com"+location
+    if not location.startswith(TAG_URL):
+        fail("unsafe_redirect","Недоверенное перенаправление страницы релиза GitHub.")
+    tag=location[len(TAG_URL):]
+    if not tag.startswith("v"):
+        fail("invalid_version","Некорректный стабильный тег релиза.")
+    semver(tag[1:])
+    return tag
+
+
+def _json_metadata(raw):
+    if len(raw)>MAX_META:
+        fail("metadata_size","Ответ GitHub слишком большой.")
+    try:return json.loads(raw.decode("utf-8"))
+    except (UnicodeError,ValueError):
+        fail("invalid_metadata","GitHub вернул некорректные данные релиза.")
+
+
+def parse_manifest(doc,tag):
+    """The versioned official artifact is not a cache or mirror checksum."""
+    if not isinstance(doc,dict) or type(doc.get("schema")) is not int or doc["schema"]!=1 or doc.get("repo")!=REPO or doc.get("tag_name")!=tag:
+        fail("invalid_metadata","Манифест GitHub не соответствует репозиторию, версии или формату.")
+    parse_release(doc,portable=False)
+    parse_release(doc,portable=True)
+    return doc
+
+
+def _manifest_url_ok(url,original):
+    if url==original:return True
+    try:
+        target=urllib.parse.urlsplit(url)
+        return bool(target.scheme=="https" and target.hostname in CDN_HOSTS and target.port in (None,443)
+                    and not target.username and not target.password and not target.fragment and target.path not in ("","/"))
+    except ValueError:return False
+
+
+class _ManifestRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self,url):self.url=url
+    def redirect_request(self,req,fp,code,msg,headers,newurl):
+        if not _manifest_url_ok(newurl,self.url):
+            fail("unsafe_redirect","Недоверенное перенаправление манифеста GitHub.")
+        return super().redirect_request(req,fp,code,msg,headers,newurl)
+
+
 class GitHubTransport:
     """No Authorization headers, no private data, TLS validation remains enabled."""
-    def metadata(self):
+    def __init__(self,clock=time.time):
+        self.clock=clock
+        self.api_retry_until=0
+        self.api_retry_code="api_rate_limit"
+
+    @staticmethod
+    def _request(url,accept):
+        return urllib.request.Request(url,headers={"User-Agent":"SmartRoute-Updater","Accept":accept})
+
+    @staticmethod
+    def _tls_error(error):
+        reason=getattr(error,"reason",error)
+        return isinstance(reason,ssl.SSLError)
+
+    @staticmethod
+    def _transient_http(error):
+        return error.code in (408,429,500,502,503,504)
+
+    def _latest(self):
         try:
-            req = urllib.request.Request(API_URL, headers={
-                "User-Agent":"SmartRoute-Updater", "Accept":"application/vnd.github+json",
+            request=self._request(LATEST_URL,"text/html")
+            with urllib.request.build_opener(_NoRedirect()).open(request,timeout=20):
+                fail("invalid_metadata","GitHub не перенаправил страницу последнего релиза на стабильный тег.")
+        except urllib.error.HTTPError as error:
+            if error.code in (301,302,303,307,308):
+                try:return _latest_tag(error.headers.get("Location"))
+                finally:error.close()
+            try:
+                if error.code==404 or self._transient_http(error):return None
+                if error.code==403:fail("github_denied","GitHub отклонил доступ к странице релиза.")
+                fail("github_unavailable","Страница релиза GitHub недоступна.")
+            finally:error.close()
+        except (OSError,ValueError,urllib.error.URLError) as error:
+            if self._tls_error(error):fail("github_tls","Не удалось проверить TLS GitHub.")
+            return None
+
+    def _manifest(self,tag):
+        url=f"{GITHUB}{tag}/{MANIFEST_NAME}"
+        try:
+            req=self._request(url,"application/octet-stream")
+            with urllib.request.build_opener(_ManifestRedirect(url)).open(req,timeout=20) as response:
+                if not _manifest_url_ok(response.geturl(),url):
+                    fail("unsafe_redirect","Манифест получен с недоверенного адреса.")
+                length=response.headers.get("Content-Length")
+                if length is not None and (not length.isdigit() or int(length)>MAX_META):
+                    fail("metadata_size","Манифест GitHub слишком большой.")
+                raw=response.read(MAX_META+1)
+            return parse_manifest(_json_metadata(raw),tag)
+        except urllib.error.HTTPError as error:
+            try:
+                if error.code==404 or self._transient_http(error):return None
+                if error.code==403:fail("github_denied","GitHub отклонил доступ к манифесту релиза.")
+                fail("github_unavailable","Манифест GitHub недоступен.")
+            finally:error.close()
+        except (OSError,ValueError,urllib.error.URLError) as error:
+            if self._tls_error(error):fail("github_tls","Не удалось проверить TLS GitHub.")
+            return None
+
+    def _backoff(self,error,code):
+        now=self.clock();delays=[60 if code=="api_rate_limit" else 300]
+        retry=error.headers.get("Retry-After")
+        if retry:
+            try:
+                delay=float(retry)
+                if math.isfinite(delay):delays.append(delay)
+            except ValueError:
+                try:delays.append(email.utils.parsedate_to_datetime(retry).timestamp()-now)
+                except (ValueError,TypeError,OverflowError):pass
+        reset=error.headers.get("X-RateLimit-Reset")
+        if reset:
+            try:
+                delay=float(reset)-now
+                if math.isfinite(delay):delays.append(delay)
+            except ValueError:pass
+        self.api_retry_until=now+min(21600,max(delays))
+        self.api_retry_code=code
+
+    def _api_wait(self):
+        if self.clock()<self.api_retry_until:
+            if self.api_retry_code=="api_denied":
+                fail("api_denied","Официальный API GitHub отклонил доступ. Повторите позже.")
+            fail("api_rate_limit","GitHub ограничил запросы к API. Повторите позже; повторные запросы временно приостановлены.")
+
+    def _api(self):
+        self._api_wait()
+        try:
+            req=urllib.request.Request(API_URL,headers={
+                "User-Agent":"SmartRoute-Updater","Accept":"application/vnd.github+json",
                 "X-GitHub-Api-Version":"2022-11-28",
             })
-            with urllib.request.build_opener(_NoRedirect()).open(req, timeout=20) as r:
-                if r.geturl() != API_URL:
-                    fail("invalid_metadata", "Метаданные получены не с официального API GitHub.")
-                raw = r.read(MAX_META + 1)
-            if len(raw) > MAX_META:
-                fail("metadata_size", "Ответ GitHub слишком большой.")
+            with urllib.request.build_opener(_NoRedirect()).open(req,timeout=20) as response:
+                if response.geturl()!=API_URL:
+                    fail("invalid_metadata","Метаданные получены не с официального API GitHub.")
+                raw=response.read(MAX_META+1)
+            result=_json_metadata(raw)
+            self.api_retry_until=0
+            return result
+        except urllib.error.HTTPError as error:
             try:
-                return json.loads(raw.decode("utf-8"))
-            except (UnicodeError, ValueError):
-                fail("invalid_metadata", "GitHub вернул некорректные данные релиза.")
-        except UpdateError:
-            raise
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                fail("no_release", "На GitHub ещё нет опубликованного релиза SmartRoute.")
-            if e.code in (403, 429):
-                fail("api_rate_limit", "GitHub ограничил запросы. Повторите позже.")
-            fail("api_unavailable", "Официальный API GitHub недоступен. Проверьте текущее подключение.")
-        except (OSError, ValueError, urllib.error.URLError):
-            fail("api_unavailable", "Не удалось связаться с официальным API GitHub по HTTPS.")
+                if error.code==404:fail("no_release","На GitHub ещё нет опубликованного релиза SmartRoute.")
+                if error.code in (403,429):
+                    rate=(error.code==429 or error.headers.get("X-RateLimit-Remaining")=="0" or bool(error.headers.get("Retry-After")))
+                    if not rate:
+                        try:
+                            detail=json.loads(error.read(4096).decode("utf-8"))
+                            message=detail.get("message","") if isinstance(detail,dict) else ""
+                            rate=isinstance(message,str) and ("rate limit" in message.lower() or "rate-limit" in message.lower())
+                        except (OSError,ValueError,UnicodeError):pass
+                    code="api_rate_limit" if rate else "api_denied"
+                    self._backoff(error,code)
+                    self._api_wait()
+                fail("api_unavailable","Официальный API GitHub недоступен. Проверьте текущее подключение.")
+            finally:error.close()
+        except (OSError,ValueError,urllib.error.URLError) as error:
+            if self._tls_error(error):fail("github_tls","Не удалось проверить TLS GitHub.")
+            fail("api_unavailable","Не удалось связаться с официальным API GitHub по HTTPS.")
+
+    def metadata(self):
+        tag=self._latest()
+        if tag:
+            manifest=self._manifest(tag)
+            if manifest is not None:return manifest
+        # Older releases lack the manifest. Transient availability errors also
+        # permit the official REST endpoint, but malformed/unsafe metadata never does.
+        doc=self._api()
+        if tag and (not isinstance(doc,dict) or doc.get("tag_name")!=tag):
+            fail("invalid_metadata","GitHub вернул несовпадающий тег релиза. Повторите проверку позже.")
+        return doc
 
     def download(self, url, destination, max_bytes, cancel_event):
         host = urllib.parse.urlsplit(url).hostname
@@ -441,12 +597,12 @@ def open_launcher(path):
 
 
 class Updater:
-    def __init__(self, root, current="0.1.4", transport=None, clock=time.time, shutdown=None,portable=True):
+    def __init__(self, root, current="0.1.5", transport=None, clock=time.time, shutdown=None,portable=True):
         semver(current)
         self.root = Path(root)
         self.current = current
         self.portable=bool(portable)
-        self.transport = transport if transport is not None else GitHubTransport()
+        self.transport = transport if transport is not None else GitHubTransport(clock)
         self.clock = clock
         self.shutdown = shutdown if shutdown is not None else threading.Event()
         self.lock = threading.RLock()
@@ -485,6 +641,11 @@ class Updater:
             for key in ("last_checked","last_success"):
                 val=raw.get(key)
                 if type(val) in (float,int) and math.isfinite(val) and 0<=val<=self.clock()+3600:setattr(self,key,val)
+            if isinstance(self.transport,GitHubTransport):
+                retry=raw.get("api_retry_until");code=raw.get("api_retry_code")
+                if type(retry) in (float,int) and math.isfinite(retry) and self.clock()<retry<=self.clock()+21600 and code in ("api_rate_limit","api_denied"):
+                    self.transport.api_retry_until=retry
+                    self.transport.api_retry_code=code
             self.available=_cached_release(raw.get("available"))
             self.staged=_cached_release(raw.get("staged"))
             if self.available and self.available.get("portable")!=self.portable:self.available=None
@@ -522,6 +683,8 @@ class Updater:
         data={"schema":1,"settings":self.settings,"available":self.available,"staged":self.staged,
               "last_checked":self.last_checked,"last_success":self.last_success,
               "history":self.history[-30:],"notes":dict(list(self.notes_by_version.items())[-10:])}
+        if isinstance(self.transport,GitHubTransport):
+            data.update(api_retry_until=self.transport.api_retry_until,api_retry_code=self.transport.api_retry_code)
         try:atom(self.state_path,json.dumps(data,ensure_ascii=False,allow_nan=False).encode("utf-8"))
         except OSError:fail("local_write_failed","Не удалось сохранить состояние обновлений.")
 

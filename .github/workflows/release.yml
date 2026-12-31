@@ -68,6 +68,7 @@ jobs:
           $python = ".build-venv\Scripts\python.exe"
           & $python -m pip --isolated install --disable-pip-version-check --index-url https://pypi.org/simple "--only-binary=PyYAML,PyInstaller" "pywebview==6.2.1" "PyYAML==6.0.5" "PyInstaller==6.22.3" "pythonnet==3.2.1"
           & $python scripts/build_windows.py --out dist
+          & $python scripts/make_update_manifest.py --out dist
       - name: Publish immutable release
         shell: pwsh
         env:
@@ -82,7 +83,8 @@ jobs:
             "dist/SmartRoute-$version-Windows.zip",
             "dist/SmartRoute-$version-Windows.zip.sha256",
             "dist/SmartRoute-$version-Portable-Windows.zip",
-            "dist/SmartRoute-$version-Portable-Windows.zip.sha256"
+            "dist/SmartRoute-$version-Portable-Windows.zip.sha256",
+            "dist/SmartRoute-update.json"
           )
           foreach ($asset in $assets) {
             if (!(Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing validated asset: $asset" }
