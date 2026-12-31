@@ -36,7 +36,11 @@ jobs:
           cargo --version
           rustc --version
           if (-not (Test-Path Cargo.lock)) { cargo generate-lockfile }
-          cargo test --release --locked --target x86_64-pc-windows-msvc
+          cargo test --release --locked --target x86_64-pc-windows-msvc --features console-bench
+          cargo build --release --locked --target x86_64-pc-windows-msvc --features console-bench
+          $benchDir = New-Item -ItemType Directory -Force -Path 'benchmark-bin'
+          Copy-Item -LiteralPath 'target/x86_64-pc-windows-msvc/release/smartroute-slint-prototype.exe' -Destination (Join-Path $benchDir 'SmartRoute-Rust-Benchmark.exe')
+          & (Join-Path $benchDir 'SmartRoute-Rust-Benchmark.exe') --self-test
           cargo build --release --locked --target x86_64-pc-windows-msvc
           $executables = Get-ChildItem -LiteralPath 'target/x86_64-pc-windows-msvc/release' -File -Filter '*.exe'
           if ($executables.Count -ne 1) { throw 'Expected exactly one prototype EXE' }
@@ -44,7 +48,7 @@ jobs:
           Copy-Item -LiteralPath $executables[0].FullName -Destination (Join-Path $out 'SmartRoute-Rust-Prototype.exe')
           Copy-Item -LiteralPath 'README.md','Cargo.lock','Measure-UI.ps1' -Destination $out
           Copy-Item -LiteralPath 'LICENSES' -Recurse -Destination $out
-          & (Join-Path $out 'SmartRoute-Rust-Prototype.exe') --self-test
+          py -3.12 verify_windows_gui.py (Join-Path $out 'SmartRoute-Rust-Prototype.exe') (Join-Path $benchDir 'SmartRoute-Rust-Benchmark.exe')
           py -3.12 collect_notices.py (Join-Path $out 'LICENSES')
           $hash = (Get-FileHash -LiteralPath (Join-Path $out 'SmartRoute-Rust-Prototype.exe') -Algorithm SHA256).Hash.ToLower()
           "$hash  SmartRoute-Rust-Prototype.exe" | Out-File (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
@@ -57,7 +61,7 @@ jobs:
           py -3.12 -m venv .bench-venv
           $python = '.bench-venv\Scripts\python.exe'
           & $python -m pip --isolated install --disable-pip-version-check --index-url https://pypi.org/simple "pywebview==6.2.1" "pythonnet==3.2.1" "psutil==7.0.0"
-          & $python benchmark_windows.py --prototype 'dist/SmartRoute-Rust-Prototype/SmartRoute-Rust-Prototype.exe' --output 'dist/SmartRoute-Rust-Prototype/benchmark.json' --runs 3
+          & $python benchmark_windows.py --prototype 'benchmark-bin/SmartRoute-Rust-Benchmark.exe' --output 'dist/SmartRoute-Rust-Prototype/benchmark.json' --runs 3
       - name: Upload experiment only
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:

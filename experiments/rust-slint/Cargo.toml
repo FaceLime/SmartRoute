@@ -1,18 +1,23 @@
 [package]
 name = "smartroute-slint-prototype"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
-rust-version = "1.90"
+rust-version = "1.96"
 description = "Offline native UI experiment for SmartRoute; no network control"
 publish = false
 # Prototype sources are separate from SmartRoute. Select the applicable Slint
 # license before distributing a combined binary; see README.md.
 
+[features]
+# Normal Windows release is GUI-only. This opt-in build keeps stdout for benchmarks.
+default = []
+console-bench = []
+
 [dependencies]
-slint = { version = "=1.13.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
 [build-dependencies]
-slint-build = { version = "=1.13.1" }
+slint-build = { version = "=1.19.1" }
 
 [profile.release]
 opt-level = 3
