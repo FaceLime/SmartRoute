@@ -54,7 +54,7 @@ def download_core(root,cancel=None,write_lock=None):
             atom(path,blob)
             return prepare_exe(root)
     except UserError:raise
-    except Exception:raise UserError("Не удалось загрузить официальный архив. Проверьте доступ GitHub через Happ.")
+    except Exception:raise UserError("Не удалось загрузить официальный архив. Проверьте доступ GitHub через действующий VPN-клиент.")
 def prepare_exe(root):
     name,digest=get_asset();path=root/name
     if not path.is_file():raise UserError("Сначала скачайте проверенное ядро на вкладке Обзор")
@@ -75,7 +75,7 @@ def free_port(preferred):
             except OSError:pass
     raise UserError("Нет свободного локального порта")
 def win_job(proc):
-    """Kill-on-close job: only our spawned process, never Happ."""
+    """Kill-on-close job: only our spawned process, never any other VPN client."""
     if os.name!="nt":return None
     from ctypes import wintypes as w
     class Basic(ctypes.Structure):

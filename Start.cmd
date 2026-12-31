@@ -8,7 +8,9 @@ call "%~dp0Setup.cmd" --quiet
 if errorlevel 1 goto failed
 if not exist ".venv\Scripts\pythonw.exe" goto failed
 rem pythonw hides the terminal once this batch exits. The application opens its own WebView2 window.
-start "" ".venv\Scripts\pythonw.exe" "%~dp0desktop.py"
+set "ROLLBACK="
+if /I "%~1"=="--rollback" set "ROLLBACK=--rollback"
+start "" ".venv\Scripts\pythonw.exe" "%~dp0desktop.py" %ROLLBACK%
 if errorlevel 1 goto failed
 exit /b 0
 :failed

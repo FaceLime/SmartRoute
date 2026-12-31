@@ -3,8 +3,9 @@ import argparse, atexit, concurrent.futures, copy, datetime, http.server, json, 
 from pathlib import Path
 from routing import *
 from engine import *
+from updater import Updater, UpdateError, current_launcher, open_launcher
 ROOT=Path(__file__).resolve().parent
-APP_VERSION="0.1.1"
+APP_VERSION="0.1.2"
 LIMITS={"active":(15,3600),"reserve":(60,86400),"inactive":(120,86400),"recover":(30,3600),"timeout":(2,20),"errors":(2,10),"successes":(2,10),"cooldown":(60,3600),"parallel":(1,4),"candidates":(1,8)}
 class Store:
     def __init__(self,path,dev=False):
@@ -77,7 +78,7 @@ def fetch_subscription(url):
         expiry=re.search(r"(?:^|;\s*)expire=(\d+)",info)
         return raw.decode("utf-8-sig"),int(expiry.group(1)) if expiry else None
     except UserError:raise
-    except Exception:raise UserError("Не удалось получить подписку. Проверьте URL и доступ через Happ. Перенаправления не выполняются.")
+    except Exception:raise UserError("Не удалось получить подписку. Проверьте URL и доступ через действующий VPN-клиент. Перенаправления не выполняются.")
 def diagnose():
     if os.name!="nt":return {"platform":"Не Windows (тестовая среда)","ports":[],"processes":[],"proxy":"не проверен","dns":"не проверен","routes":"не проверены"}
     script=r"""$ErrorActionPreference='SilentlyContinue'
@@ -94,9 +95,10 @@ $routes=@(Get-NetRoute | Where-Object {$_.DestinationPrefix -in @('0.0.0.0/0',':
     except Exception:raise UserError("Диагностика Windows не завершилась; настройки не менялись")
 class Service:
     def __init__(self,path,dev=False,exe=None):
-        self.store=Store(path,dev);self.core=Core(self.store.path/"core",exe);self.guard=threading.RLock()
+        self.dev=dev;self.store=Store(path,dev);self.core=Core(self.store.path/"core",exe);self.guard=threading.RLock()
         self.active=None;self.matrix_job=False;self.task="";self.result="";self.shutdown=threading.Event();self.last_change={};self.rotate={}; self.last_update={}
         self.diag=None;self.result_status="";self.core_error=None;self.progress=None;self.cancel_check=threading.Event();self.worker=None
+        self.updater=Updater(self.store.path,APP_VERSION,shutdown=self.shutdown)
         self.scheduler=threading.Thread(target=self.loop,daemon=True);self.scheduler.start()
     @property
     def st(self):return self.store.state
@@ -301,7 +303,7 @@ class Service:
                     self.result_status="warning" if cancelled or summary["ok"]==0 or summary["error"] else "ok"
                 if not jobs:
                     return prefix+("Нет разрешённых узлов для проверки; примените подписку или измените политику." if force else "Нет новых проверок.")
-                return prefix+f'Проверено {summary["done"]} из {summary["total"]}: успешно {summary["ok"]}, ошибки {summary["fail"]+summary["error"]}, неоднозначно {summary["uncertain"]}, выбрано маршрутов {summary["selected"]}. DIRECT — маршрут ядра, а не доказанный обход Happ.'
+                return prefix+f'Проверено {summary["done"]} из {summary["total"]}: успешно {summary["ok"]}, ошибки {summary["fail"]+summary["error"]}, неоднозначно {summary["uncertain"]}, выбрано маршрутов {summary["selected"]}. DIRECT — маршрут ядра, а не доказанный обход действующего VPN-клиента.'
         except Exception:
             with self.guard:self.progress["status"]="done"
             raise
@@ -309,6 +311,7 @@ class Service:
             with self.guard:self.matrix_job=False
     def loop(self):
         while not self.shutdown.wait(10):
+            if not self.dev:self.updater.tick()
             if self.task or self.matrix_job:continue
             if self.core.running and self.st["settings"]["auto"]:
                 try:self.check()
@@ -366,7 +369,7 @@ class Service:
                 c=self.core.api("/connections",timeout=1)
                 traffic={"up":c.get("uploadTotal",0),"down":c.get("downloadTotal",0),"connections":len(c.get("connections",[]))}
             except Exception:pass
-        return {"version":APP_VERSION,"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":self._configuration_changed(st,active),"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good"))}
+        return {"version":APP_VERSION,"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":self._configuration_changed(st,active),"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good")),"updates":self.updater.snapshot()}
     def diagnostics(self):
         # This export is shareable: it deliberately includes no labels, URLs,
         # addresses, credentials, configuration, process list or Windows routes.
@@ -381,8 +384,53 @@ class Service:
             hist=self.store.hist(g,n)
             groups[g]={"route":n,"last_probe":hist[0] if hist else None}
         return {"schema":1,"version":APP_VERSION,"created_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),"platform":{"os":platform.system(),"release":platform.release(),"arch":platform.machine()},"core":{"installed":self.core.installed,"running":running,"api_responding":bool(routes),"version":VERSION if running else None,"isolated":True,"error":self.core_error},"subscriptions":subs,"configured_nodes":count,"groups":groups,"progress":self.progress,"diagnostic_events":self.store.diagnostic_rows()}
+    def _update_result(self,action,version=None):
+        try:
+            if action=="update_check":
+                result=self.updater.check()
+                self.store.diagnostic("update_check","ok")
+                return "Доступно обновление "+result["available"]["version"] if result.get("available") else "Установлена актуальная стабильная версия."
+            if action=="update_download":
+                self.updater.download(version)
+                self.store.diagnostic("update_download","ok")
+                return "ZIP скачан и проверен. Новая версия не запускалась."
+        except UpdateError as e:
+            self.store.diagnostic(action,"error",reason=e.code)
+            raise
+    def _install_update(self,version):
+        # Reserve the service so the scheduler cannot begin another core task.
+        # The HTTP handler will ACK after this succeeds, then signal shutdown.
+        with self.guard:
+            if self.shutdown.is_set():raise UserError("Приложение завершает работу")
+            if self.task or self.matrix_job:raise UserError("Дождитесь завершения текущей операции")
+            self.task="Подготовка новой версии";self.result="";self.result_status=""
+        try:
+            self.updater.install(version)
+            self.store.diagnostic("update_install","ok")
+            self.result="Новая версия установлена. SmartRoute завершит работу и откроет её после освобождения блокировки."
+            self.result_status="ok"
+        except UpdateError as e:
+            self.store.diagnostic("update_install","error",reason=e.code)
+            self.result=str(e);self.result_status="error"
+            raise
+        finally:
+            with self.guard:self.task=""
     def action(self,a,d):
         if a!="exit" and self.shutdown.is_set():raise UserError("Приложение завершает работу")
+        if a=="update_settings":
+            self.updater.save_settings(d.get("auto"),d.get("source"),d.get("mirror"))
+            self.store.diagnostic("update_settings","ok")
+            return
+        if a in ("update_check","update_download"):
+            version=d.get("version")
+            if version is not None and (not isinstance(version,str) or not re.fullmatch(r"[0-9.]{5,30}",version)):raise UserError("Некорректная версия обновления")
+            self.schedule("Проверка обновлений" if a=="update_check" else "Загрузка и проверка обновления",lambda:self._update_result(a,version),a)
+            return
+        if a=="update_install":
+            version=d.get("version")
+            if not isinstance(version,str) or not re.fullmatch(r"[0-9.]{5,30}",version):raise UserError("Сначала выберите доступное обновление")
+            self._install_update(version)
+            return
         if a=="download":self.schedule("Загрузка и SHA-256 Mihomo",lambda:(download_core(self.core.root,self.shutdown,self.guard) and "Проверенное ядро установлено"),"core_download");return
         if a=="diagnose":
             def diag():self.diag=diagnose();return "Диагностика завершена (только чтение)"
@@ -464,6 +512,7 @@ class Service:
     def close(self):
         self.shutdown.set()
         self.cancel_check.set()
+        self.updater.close()
         with self.guard:self.core.stop()
         # synchronize with any in-flight vault write before releasing instance lock.
         with self.store.lock:pass
@@ -502,7 +551,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             size=int(self.headers.get("Content-Length","0"))
             if not 0<size<=4_300_000 or self.headers.get("Content-Type")!="application/json":raise UserError("Некорректный запрос")
             d=json.loads(self.rfile.read(size))
-            if d.get("action")=="exit":
+            if d.get("action") in ("exit","update_install"):
+                if d.get("action")=="update_install":self.server.service.action("update_install",d)
                 # Handler workers are daemon threads. Setting shutdown first lets
                 # main/desktop terminate the process before the HTTP body is sent.
                 # Write and flush the acknowledgement before releasing the loop.
@@ -542,5 +592,13 @@ def main():
         server.timeout=.5
         while not service.shutdown.is_set():server.handle_request()
     except KeyboardInterrupt:pass
-    finally:service.close();server.server_close();lf.close()
+    finally:
+        launch_path=service.updater.launch_path
+        service.close();server.server_close();lf.close()
+    if launch_path and os.name=="nt" and not args.dev:
+        try:
+            resolved=current_launcher(root,APP_VERSION)
+            if resolved!=launch_path:raise UserError("Указатель новой версии не совпадает с проверенным обновлением")
+            open_launcher(resolved)
+        except Exception:print("Новая версия подготовлена, но её запуск не удался. Откройте Start.cmd из папки версии вручную.")
 if __name__=="__main__":main()

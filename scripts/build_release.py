@@ -3,7 +3,7 @@ from pathlib import Path
 import argparse, hashlib, re, zipfile
 
 ROOT=Path(__file__).resolve().parents[1]
-STATIC={"Start.cmd","Setup.cmd","requirements-desktop.txt","README.md","UPGRADE.md","CHANGELOG.md","PROGRESS.md","QA_REPORT.md","UPDATES.md","LICENSE","VERSION"}
+STATIC={"Start.cmd","Setup.cmd","Rollback.cmd","requirements-desktop.txt","README.md","UPGRADE.md","CHANGELOG.md","PROGRESS.md","QA_REPORT.md","QA_REPORT_012.md","UPDATES.md","SECURITY.md","LICENSE","VERSION"}
 def app_version():
     m=re.search(r'^APP_VERSION\s*=\s*["\'](\d+\.\d+\.\d+)["\']', (ROOT/"app.py").read_text(encoding="utf-8"),re.M)
     if not m:raise SystemExit("APP_VERSION must be a stable semantic version")
@@ -29,6 +29,7 @@ def build(out):
     with zipfile.ZipFile(path) as z:
         assert z.testzip() is None
         required={"SmartRoute/Start.cmd","SmartRoute/app.py","SmartRoute/desktop.py","SmartRoute/web/index.html"}
+        if tuple(map(int,version.split("."))) >= (0,1,2):required.update({"SmartRoute/updater.py","SmartRoute/Rollback.cmd"})
         assert required.issubset(z.namelist())
     digest=hashlib.sha256(path.read_bytes()).hexdigest()
     (out/(path.name+".sha256")).write_text(digest+"  "+path.name+"\n",encoding="ascii")

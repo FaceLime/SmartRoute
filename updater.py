@@ -1,0 +1,677 @@
+"""Public-release updater; no subscription, core or system networking access.
+
+Metadata is accepted only from the official GitHub HTTPS API. A selected mirror
+can supply public ZIP bytes, never the trusted digest. Download and installation
+are distinct user actions; installation prepares a version directory, and the
+desktop launcher starts the new Start.cmd only after the old instance exits.
+"""
+from __future__ import annotations
+
+import contextlib
+import copy
+import hashlib
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+
+from engine import atom
+from routing import UserError
+
+REPO = "FaceLime/SmartRoute"
+API_URL = "https://api.github.com/repos/" + REPO + "/releases/latest"
+GITHUB = "https://github.com/" + REPO + "/releases/download/"
+MIRRORS = ("gh-proxy.com", "gh-proxy.org")
+SOURCES = ("github", "auto", "proxy")
+MAX_META = 1_000_000
+MAX_ASSET = 100 * 1024 * 1024
+MAX_EXPANDED = 160 * 1024 * 1024
+MAX_FILE = 32 * 1024 * 1024
+MAX_ENTRIES = 1000
+REQUIRED = {
+    "Start.cmd", "Rollback.cmd", "Setup.cmd", "requirements-desktop.txt", "desktop.py", "app.py",
+    "engine.py", "routing.py", "updater.py", "web/index.html", "web/app.js", "web/style.css",
+}
+DEFAULT_SETTINGS = {"auto": True, "source": "github", "mirror": "gh-proxy.com"}
+
+
+class UpdateError(UserError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def fail(code, message):
+    raise UpdateError(code, message)
+
+
+def semver(value):
+    if not isinstance(value, str) or not re.fullmatch(r"(?:0|[1-9][0-9]{0,7})\.(?:0|[1-9][0-9]{0,7})\.(?:0|[1-9][0-9]{0,7})", value):
+        fail("invalid_version", "Некорректная стабильная версия релиза.")
+    return tuple(int(p) for p in value.split("."))
+
+
+def clean_notes(value):
+    if not isinstance(value, str):
+        return ""
+    # Show public Markdown as plain text in the UI, never as executable markup.
+    return "".join(c for c in value[:16000] if c in "\n\r\t" or ord(c) >= 32)
+
+
+def parse_release(doc, current="0.1.2"):
+    """Validate official REST release metadata; caller must use official TLS endpoint."""
+    semver(current)
+    if not isinstance(doc, dict):
+        fail("invalid_metadata", "GitHub вернул некорректные данные релиза.")
+    if doc.get("draft") is not False or doc.get("prerelease") is not False:
+        fail("unstable_release", "Черновые и предварительные релизы не устанавливаются.")
+    tag = doc.get("tag_name")
+    if not isinstance(tag, str) or not tag.startswith("v"):
+        fail("invalid_version", "Тег релиза должен иметь формат vX.Y.Z.")
+    version = tag[1:]
+    semver(version)
+    name = f"SmartRoute-{version}-Windows.zip"
+    url = f"{GITHUB}{tag}/{name}"
+    assets = doc.get("assets")
+    if not isinstance(assets, list):
+        fail("invalid_metadata", "GitHub не предоставил список файлов релиза.")
+    matches = [a for a in assets if isinstance(a, dict) and a.get("name") == name]
+    if len(matches) != 1:
+        fail("asset_missing", "В релизе отсутствует единственный официальный Windows ZIP.")
+    asset = matches[0]
+    if asset.get("state") != "uploaded" or asset.get("browser_download_url") != url:
+        fail("invalid_asset", "Адрес или состояние файла релиза не соответствует официальному GitHub.")
+    digest = asset.get("digest")
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+        fail("digest_missing", "GitHub не предоставил SHA-256 файла. Установка заблокирована.")
+    size = asset.get("size")
+    if type(size) is not int or not 1 <= size <= MAX_ASSET:
+        fail("invalid_size", "Размер файла релиза вне допустимого диапазона.")
+    date = doc.get("published_at")
+    if not isinstance(date, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", date):
+        date = None
+    return {"version": version, "tag": tag, "notes": clean_notes(doc.get("body")),
+            "published_at": date, "asset_name": name, "url": url,
+            "sha256": digest.split(":", 1)[1].lower(), "size": size}
+
+
+def _cached_release(value):
+    """Treat local cache as a hint only; operations always re-fetch official metadata."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        version = value["version"]
+        tag = value["tag"]
+        if tag != "v" + version: return None
+        name = f"SmartRoute-{version}-Windows.zip"
+        return parse_release({"draft":False,"prerelease":False,"tag_name":tag,
+            "body":value.get("notes"),"published_at":value.get("published_at"), "assets":[{
+            "name":name,"state":"uploaded","size":value["size"],"digest":"sha256:"+value["sha256"],
+            "browser_download_url":value["url"]}]})
+    except (UpdateError, KeyError, TypeError):
+        return None
+
+
+def same_asset(a, b):
+    return bool(a and b and all(a[k] == b[k] for k in ("version", "url", "sha256", "size")))
+
+
+def valid_public_asset(public_url):
+    if not isinstance(public_url,str):return False
+    match=re.fullmatch(re.escape(GITHUB)+r"v([0-9.]+)/SmartRoute-([0-9.]+)-Windows\.zip",public_url)
+    if not match or match[1]!=match[2]:return False
+    try:semver(match[1]);return True
+    except UpdateError:return False
+
+
+def source_plan(source, mirror, public_url):
+    if source not in SOURCES or mirror not in MIRRORS:
+        fail("invalid_source", "Выберите GitHub или один из двух разрешённых прокси.")
+    # Validate that the only forwarded URL is exactly the public release asset.
+    if not valid_public_asset(public_url):
+        fail("invalid_asset", "Допускаются только публичные ZIP-релизы SmartRoute.")
+    proxy = (mirror, "https://" + mirror + "/" + public_url)
+    direct = ("github", public_url)
+    return [direct] if source == "github" else [proxy] if source == "proxy" else [direct, proxy]
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class _AssetRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self, initial_host):
+        self.initial_host = initial_host
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urlsplit(newurl)
+        previous = urllib.parse.urlsplit(req.full_url)
+        allowed = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+                   "github-releases.githubusercontent.com"}
+        # A mirror may redirect to its own host or public GitHub CDN. An official
+        # download must never be redirected to a mirror (especially a signed CDN URL).
+        if previous.hostname == self.initial_host and self.initial_host in MIRRORS:
+            allowed.add(self.initial_host)
+        try:
+            valid = (target.scheme == "https" and target.hostname in allowed and
+                     not target.username and not target.password and not target.fragment and
+                     target.port in (None, 443))
+        except ValueError:
+            valid = False
+        if not valid:
+            fail("unsafe_redirect", "Источник попытался перенаправить загрузку на недоверенный адрес.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class GitHubTransport:
+    """No Authorization headers, no private data, TLS validation remains enabled."""
+    def metadata(self):
+        try:
+            req = urllib.request.Request(API_URL, headers={
+                "User-Agent":"SmartRoute-Updater", "Accept":"application/vnd.github+json",
+                "X-GitHub-Api-Version":"2022-11-28",
+            })
+            with urllib.request.build_opener(_NoRedirect()).open(req, timeout=20) as r:
+                if r.geturl() != API_URL:
+                    fail("invalid_metadata", "Метаданные получены не с официального API GitHub.")
+                raw = r.read(MAX_META + 1)
+            if len(raw) > MAX_META:
+                fail("metadata_size", "Ответ GitHub слишком большой.")
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except (UnicodeError, ValueError):
+                fail("invalid_metadata", "GitHub вернул некорректные данные релиза.")
+        except UpdateError:
+            raise
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                fail("no_release", "На GitHub ещё нет опубликованного релиза SmartRoute.")
+            if e.code in (403, 429):
+                fail("api_rate_limit", "GitHub ограничил запросы. Повторите позже.")
+            fail("api_unavailable", "Официальный API GitHub недоступен. Проверьте текущее подключение.")
+        except (OSError, ValueError, urllib.error.URLError):
+            fail("api_unavailable", "Не удалось связаться с официальным API GitHub по HTTPS.")
+
+    def download(self, url, destination, max_bytes, cancel_event):
+        host = urllib.parse.urlsplit(url).hostname
+        if not (valid_public_asset(url) or any(url.startswith("https://"+mirror+"/") and valid_public_asset(url[len("https://"+mirror+"/"):]) for mirror in MIRRORS)):
+            fail("invalid_source", "Недоверенный источник загрузки.")
+        deadline = time.monotonic() + 180
+        total = 0
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent":"SmartRoute-Updater", "Accept":"application/octet-stream"})
+            with urllib.request.build_opener(_AssetRedirect(host)).open(req, timeout=20) as response:
+                declared = response.headers.get("Content-Length")
+                if declared is not None and (not declared.isdigit() or int(declared) > max_bytes):
+                    fail("download_size", "Размер ответа не соответствует официальному файлу.")
+                with Path(destination).open("wb") as file:
+                    while True:
+                        if cancel_event.is_set():
+                            fail("cancelled", "Загрузка отменена.")
+                        if time.monotonic() > deadline:
+                            fail("download_timeout", "Истекло время загрузки.")
+                        chunk = response.read(64 * 1024)
+                        if not chunk: break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            fail("download_size", "Источник вернул слишком большой файл.")
+                        file.write(chunk)
+        except UpdateError:
+            raise
+        except (OSError, ValueError, urllib.error.URLError):
+            fail("download_unavailable", "Источник загрузки недоступен.")
+
+
+def is_reparse(path):
+    try:
+        s = Path(path).lstat()
+        return stat.S_ISLNK(s.st_mode) or bool(getattr(s, "st_file_attributes", 0) & 0x400)
+    except FileNotFoundError:
+        return False
+
+
+def safe_dir(path):
+    path = Path(path)
+    if is_reparse(path):
+        fail("unsafe_local_path", "Папка обновлений перенаправлена. Выберите обычную папку данных.")
+    path.mkdir(parents=True, exist_ok=True)
+    if is_reparse(path) or not path.is_dir():
+        fail("unsafe_local_path", "Папка обновлений недоступна.")
+    return path
+
+
+def verify_asset(path, release):
+    path = Path(path)
+    if is_reparse(path) or not path.is_file() or path.stat().st_size != release["size"]:
+        fail("download_size", "Размер загруженного файла не совпадает с данными GitHub.")
+    sha = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(256 * 1024), b""):
+            sha.update(chunk)
+    if sha.hexdigest() != release["sha256"]:
+        fail("digest_mismatch", "SHA-256 не совпадает с официальным GitHub. Файл отклонён.")
+
+
+def _archive_members(z):
+    infos = z.infolist()
+    if not 1 <= len(infos) <= MAX_ENTRIES:
+        fail("unsafe_zip", "Недопустимое количество файлов ZIP.")
+    entries = []
+    explicit = set()
+    seen = {}
+    total = 0
+    for info in infos:
+        original = info.orig_filename
+        name = info.filename
+        if original != name or "\\" in name or "\x00" in name:
+            fail("unsafe_zip", "ZIP содержит недопустимое имя файла.")
+        directory = info.is_dir()
+        parts = name.rstrip("/").split("/")
+        if not parts or parts[0] != "SmartRoute" or (len(parts) == 1 and not directory):
+            fail("unsafe_zip", "В ZIP отсутствует ожидаемая корневая папка SmartRoute.")
+        for p in parts:
+            if (not re.fullmatch(r"[A-Za-z0-9._ -]{1,120}", p) or p in (".","..") or
+                p.endswith((".", " ")) or re.fullmatch(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", p.split(".")[0], re.I)):
+                fail("unsafe_zip", "ZIP содержит недопустимый путь Windows.")
+        if len("/".join(parts)) > 240:
+            fail("unsafe_zip", "Слишком длинный путь в ZIP.")
+        if info.flag_bits & 1:
+            fail("unsafe_zip", "Зашифрованные файлы ZIP не поддерживаются.")
+        ftype = stat.S_IFMT(info.external_attr >> 16)
+        if ftype not in (0, stat.S_IFDIR if directory else stat.S_IFREG) or info.external_attr & 0x400:
+            fail("unsafe_zip", "ZIP содержит ссылку или специальный файл.")
+        key = "/".join(parts).casefold()
+        if key in explicit:
+            fail("unsafe_zip", "ZIP содержит повторяющиеся или конфликтующие пути.")
+        explicit.add(key)
+        for i in range(1,len(parts)+1):
+            actual = "/".join(parts[:i])
+            folded = actual.casefold()
+            kind = "dir" if i < len(parts) or directory else "file"
+            if folded in seen and seen[folded] != (actual,kind):
+                fail("unsafe_zip", "ZIP содержит конфликт имён файлов Windows.")
+            seen[folded] = (actual,kind)
+        if info.file_size < 0 or info.file_size > MAX_FILE or (directory and info.file_size != 0):
+            fail("unsafe_zip", "Размер файла внутри ZIP превышает лимит.")
+        total += info.file_size
+        if total > MAX_EXPANDED:
+            fail("unsafe_zip", "Распакованный ZIP превышает допустимый размер.")
+        entries.append((info,parts,directory))
+    files = {"/".join(parts[1:]) for _,parts,directory in entries if not directory}
+    if not REQUIRED <= files:
+        fail("invalid_package", "В ZIP отсутствуют обязательные файлы SmartRoute.")
+    return entries
+
+
+def safe_extract(archive_path, destination, version):
+    """Validate then extract into a never-before-existing directory; no extractall."""
+    semver(version)
+    destination = Path(destination)
+    if destination.exists() or is_reparse(destination):
+        fail("unsafe_local_path", "Папка распаковки уже существует.")
+    created = False
+    try:
+        with zipfile.ZipFile(archive_path, "r") as z:
+            entries = _archive_members(z)
+            destination.mkdir()
+            created = True
+            for info,parts,directory in entries:
+                target = destination.joinpath(*parts)
+                if directory:
+                    target.mkdir(parents=True,exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True,exist_ok=True)
+                count = 0
+                with z.open(info) as r, target.open("xb") as f:
+                    for chunk in iter(lambda:r.read(64 * 1024),b""):
+                        count += len(chunk)
+                        if count > info.file_size or count > MAX_FILE:
+                            fail("unsafe_zip", "Распакованный файл превышает допустимый размер.")
+                        f.write(chunk)
+                if count != info.file_size:
+                    fail("unsafe_zip", "Размер распакованного файла не совпадает с ZIP.")
+        app = destination / "SmartRoute"
+        text = (app / "app.py").read_text(encoding="utf-8")
+        declared = re.findall(r"^APP_VERSION\s*=\s*[\"']([0-9.]+)[\"']\s*$", text, flags=re.MULTILINE)
+        if declared != [version]:
+            fail("version_mismatch", "Версия приложения внутри ZIP не совпадает с тегом GitHub.")
+        return app
+    except UpdateError:
+        if created: shutil.rmtree(destination,ignore_errors=True)
+        raise
+    except (OSError, ValueError, UnicodeError, zipfile.BadZipFile, RuntimeError):
+        if created: shutil.rmtree(destination,ignore_errors=True)
+        fail("invalid_package", "ZIP не прошёл проверку или не удалось безопасно распаковать файлы.")
+
+def _verify_installed_tree(archive, folder, version):
+    """Verify all release files against the already SHA-verified ZIP before launch."""
+    expected=set()
+    with zipfile.ZipFile(archive,"r") as z:
+        for info,parts,directory in _archive_members(z):
+            rel=PurePosixPath(*parts[1:]);target=folder.joinpath(*rel.parts)
+            if directory:
+                if is_reparse(target) or not target.is_dir():fail("unsafe_local_path","Папка текущей версии повреждена.")
+                continue
+            expected.add(rel.as_posix())
+            for i in range(1,len(rel.parts)):
+                if is_reparse(folder.joinpath(*rel.parts[:i])):fail("unsafe_local_path","Папка текущей версии содержит ссылку.")
+            if is_reparse(target) or not target.is_file() or target.stat().st_size!=info.file_size:
+                fail("installed_changed","Файлы установленной версии изменились.")
+            a=hashlib.sha256();b=hashlib.sha256()
+            with z.open(info) as r,target.open("rb") as f:
+                for chunk in iter(lambda:r.read(65536),b""):a.update(chunk)
+                for chunk in iter(lambda:f.read(65536),b""):b.update(chunk)
+            if a.digest()!=b.digest():fail("installed_changed","Файлы установленной версии изменились.")
+    # Reject unexpected Python source/code alongside the archive. Local virtual
+    # environment and caches are made by Start.cmd; they are not release assets.
+    for walk_root,dirs,files in os.walk(folder,followlinks=False):
+        parent=Path(walk_root)
+        dirs[:]=[d for d in dirs if d not in (".venv","__pycache__")]
+        for d in dirs:
+            if is_reparse(parent/d):fail("unsafe_local_path","Папка текущей версии содержит ссылку.")
+        for name in files:
+            p=parent/name
+            if is_reparse(p):fail("unsafe_local_path","Папка текущей версии содержит ссылку.")
+            if p.relative_to(folder).as_posix() not in expected:
+                fail("installed_changed","Папка установленной версии содержит неожиданный файл.")
+    return folder/"Start.cmd"
+
+
+def current_launcher(root, current, require_new=True):
+    """Resolve the current version pointer without accepting arbitrary paths."""
+    semver(current);root=Path(root);updates=root/"updates";pointer=updates/"current.json"
+    if not pointer.exists():return None
+    if any(is_reparse(x) for x in (root,updates,pointer)) or pointer.stat().st_size>100000:
+        fail("unsafe_pointer","Указатель текущей версии повреждён.")
+    try:
+        doc=json.loads(pointer.read_text(encoding="utf-8"))
+        release=_cached_release(doc["release"]);directory=doc["directory"]
+        if not release or not isinstance(directory,str):raise ValueError()
+        if not re.fullmatch(r"v"+re.escape(release["version"])+r"-"+release["sha256"][:12]+r"-[0-9a-f]{8}",directory):raise ValueError()
+        if require_new and semver(release["version"])<=semver(current):return None
+        versions=root/"versions";folder=versions/directory
+        if is_reparse(versions) or is_reparse(folder) or not folder.is_dir():raise ValueError()
+        archive=updates/("asset-"+release["sha256"]+".zip")
+        verify_asset(archive,release)
+        return _verify_installed_tree(archive,folder,release["version"])
+    except UpdateError:raise
+    except Exception:fail("unsafe_pointer","Указатель текущей версии повреждён.")
+
+
+def open_launcher(path):
+    if os.name!="nt":return False
+    # Shell opens a known, verified package's batch launcher. No command-line
+    # composition or user-provided path is ever passed to cmd.exe.
+    os.startfile(str(path))
+    return True
+
+
+class Updater:
+    def __init__(self, root, current="0.1.2", transport=None, clock=time.time, shutdown=None):
+        semver(current)
+        self.root = Path(root)
+        self.current = current
+        self.transport = transport if transport is not None else GitHubTransport()
+        self.clock = clock
+        self.shutdown = shutdown if shutdown is not None else threading.Event()
+        self.lock = threading.RLock()
+        self.started = clock()
+        self.worker = None
+        self.busy = False
+        self.operation = ""
+        self.status = "idle"
+        self.error = None
+        self.progress = None
+        self.settings = dict(DEFAULT_SETTINGS)
+        self.available = None
+        self.staged = None
+        self.last_checked = None
+        self.last_success = None
+        self.history = []
+        self.notes_by_version = {}
+        self.launch_path = None
+        self._download_path = None
+        self.dir = self.root / "updates"
+        self.state_path = self.dir / "state.json"
+        self._load()
+
+    def _load(self):
+        try:
+            if not self.state_path.exists() or is_reparse(self.root) or is_reparse(self.dir) or is_reparse(self.state_path):
+                return
+            if self.state_path.stat().st_size > 500000: return
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if not isinstance(raw,dict):return
+            s = raw.get("settings", {})
+            if isinstance(s,dict):
+                if type(s.get("auto")) is bool:self.settings["auto"]=s["auto"]
+                if s.get("source") in SOURCES:self.settings["source"]=s["source"]
+                if s.get("mirror") in MIRRORS:self.settings["mirror"]=s["mirror"]
+            for key in ("last_checked","last_success"):
+                val=raw.get(key)
+                if type(val) in (float,int) and math.isfinite(val) and 0<=val<=self.clock()+3600:setattr(self,key,val)
+            self.available=_cached_release(raw.get("available"))
+            self.staged=_cached_release(raw.get("staged"))
+            if self.available and semver(self.available["version"])<=semver(self.current): self.available=None
+            if not same_asset(self.available,self.staged):self.staged=None
+            if self.staged:
+                try:verify_asset(self._cache_path(self.staged),self.staged)
+                except (UpdateError,OSError):self.staged=None
+            rows=raw.get("history",[])
+            if isinstance(rows,list):
+                for row in rows[-30:]:
+                    if not isinstance(row,dict): continue
+                    try:
+                        semver(row["version"])
+                        if row["event"] not in ("downloaded","installed","activated") or type(row["time"]) not in (float,int) or not math.isfinite(row["time"]):continue
+                        self.history.append({"event":row["event"],"version":row["version"],"time":row["time"],"source":row.get("source") if row.get("source") in ("github",*MIRRORS) else None})
+                    except (KeyError,UpdateError):continue
+            notes=raw.get("notes",{})
+            if isinstance(notes,dict):
+                for v,n in list(notes.items())[-10:]:
+                    try:semver(v);self.notes_by_version[v]=clean_notes(n)
+                    except UpdateError:pass
+            self.status="staged" if self.staged else "available" if self.available else "idle"
+            if any(r["event"]=="installed" and r["version"]==self.current for r in self.history) and not any(r["event"]=="activated" and r["version"]==self.current for r in self.history):
+                self.history.append({"event":"activated","version":self.current,"time":self.clock(),"source":None})
+                self._save()
+        except (OSError,ValueError,TypeError,UpdateError):
+            # A damaged updater cache must never prevent SmartRoute from opening.
+            self.status="idle"
+
+    def _save(self):
+        if self.shutdown.is_set(): return
+        safe_dir(self.root);safe_dir(self.dir)
+        data={"schema":1,"settings":self.settings,"available":self.available,"staged":self.staged,
+              "last_checked":self.last_checked,"last_success":self.last_success,
+              "history":self.history[-30:],"notes":dict(list(self.notes_by_version.items())[-10:])}
+        try:atom(self.state_path,json.dumps(data,ensure_ascii=False,allow_nan=False).encode("utf-8"))
+        except OSError:fail("local_write_failed","Не удалось сохранить состояние обновлений.")
+
+    def snapshot(self):
+        with self.lock:
+            progress=copy.deepcopy(self.progress)
+            if progress and progress.get("phase")=="download" and self._download_path:
+                try:progress["downloaded"]=min(self._download_path.stat().st_size,progress["size"])
+                except OSError:progress["downloaded"]=0
+            return copy.deepcopy({"current":self.current,"available":self.available,"staged":self.staged,
+                "settings":self.settings,"last_checked":self.last_checked,"status":self.status,
+                "error":self.error,"busy":self.busy,"operation":self.operation,"progress":progress,
+                "history":list(reversed(self.history[-30:])),"current_notes":self.notes_by_version.get(self.current,"")})
+
+    def save_settings(self, auto, source, mirror):
+        if type(auto) is not bool or source not in SOURCES or mirror not in MIRRORS:
+            fail("invalid_settings","Некорректные настройки источника обновлений.")
+        with self.lock:
+            if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
+            if self.busy:fail("busy","Дождитесь завершения обновления.")
+            previous=self.settings
+            self.settings={"auto":auto,"source":source,"mirror":mirror}
+            try:self._save()
+            except Exception:self.settings=previous;raise
+
+    @contextlib.contextmanager
+    def _operation(self,action):
+        with self.lock:
+            if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
+            if self.busy:fail("busy","Операция обновления уже выполняется.")
+            self.busy=True;self.operation=action;self.status=action;self.error=None;self.progress=None
+        try:
+            yield
+        except UpdateError as e:
+            with self.lock:
+                self.status="error";self.error={"code":e.code,"message":str(e)}
+                if action=="installing" and e.code in ("not_staged","download_size","digest_mismatch","invalid_package","unsafe_zip","version_mismatch"):
+                    self.staged=None
+                    try:self._save()
+                    except UpdateError:pass
+            raise
+        except Exception:
+            with self.lock:self.status="error";self.error={"code":"update_failed","message":"Не удалось выполнить операцию обновления."}
+            fail("update_failed","Не удалось выполнить операцию обновления.")
+        finally:
+            with self.lock:self.busy=False;self.operation="";self.progress=None;self._download_path=None
+
+    def _official(self):
+        with self.lock:self.last_checked=self.clock()
+        try:
+            release = parse_release(self.transport.metadata(),self.current)
+        except Exception:
+            with self.lock:self._save()
+            raise
+        with self.lock:
+            if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
+            self.last_success=self.last_checked
+            self.notes_by_version[release["version"]]=release["notes"]
+            self.available=release if semver(release["version"])>semver(self.current) else None
+            if not same_asset(self.available,self.staged):self.staged=None
+            self._save()
+        return release
+
+    def check(self):
+        with self._operation("checking"):
+            self._official()
+            with self.lock:self.status="staged" if self.staged else "available" if self.available else "up_to_date"
+        return self.snapshot()
+
+    def _require_new(self, expected):
+        self._official()
+        with self.lock:
+            release=self.available
+            if not release:fail("up_to_date","Более новой стабильной версии нет.")
+            if expected is not None and expected!=release["version"]:
+                fail("release_changed","Доступен другой релиз. Проверьте его примечания и повторите действие.")
+            return copy.deepcopy(release)
+
+    def _cache_path(self, release):
+        return self.dir / ("asset-"+release["sha256"]+".zip")
+
+    def download(self, version=None):
+        with self._operation("downloading"):
+            with self.lock:
+                shown=copy.deepcopy(self.available)
+                source=self.settings["source"];mirror=self.settings["mirror"]
+            wanted=version or (shown or {}).get("version")
+            release=self._require_new(wanted)
+            if shown and not same_asset(shown,release):
+                fail("release_changed","Файл релиза изменился. Проверьте его и повторите загрузку.")
+            safe_dir(self.root);safe_dir(self.dir)
+            last=None;completed=False
+            for label,url in source_plan(source,mirror,release["url"]):
+                with self.lock:self.progress={"phase":"download","source":label,"size":release["size"],"downloaded":0}
+                with tempfile.TemporaryDirectory(prefix="download-",dir=self.dir) as temporary:
+                    path=Path(temporary)/"asset.zip"
+                    with self.lock:self._download_path=path
+                    try:
+                        self.transport.download(url,path,release["size"],self.shutdown)
+                    except (OSError,urllib.error.URLError):
+                        last=UpdateError("download_unavailable","Источник загрузки недоступен.")
+                        continue
+                    except UpdateError as e:
+                        last=e
+                        if e.code in ("download_unavailable","download_timeout"):continue
+                        raise
+                    verify_asset(path,release)
+                    with self.lock:self.progress={"phase":"verify","source":label,"size":release["size"]}
+                    safe_extract(path,Path(temporary)/"unpacked",release["version"])
+                    with self.lock:
+                        if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
+                        cache=self._cache_path(release)
+                        if is_reparse(cache):fail("unsafe_local_path","Кэш обновления перенаправлен.")
+                        os.replace(path,cache)
+                        self.staged=release
+                        self.history.append({"event":"downloaded","version":release["version"],"time":self.clock(),"source":label})
+                        self.status="staged"
+                        self._save()
+                    completed=True
+                    break
+            if not completed:
+                if last:raise last
+                fail("download_unavailable","Не удалось скачать обновление.")
+        return self.snapshot()
+
+    def install(self, version=None):
+        """Install into a fresh version directory. Never execute it here."""
+        with self._operation("installing"):
+            with self.lock:staged=copy.deepcopy(self.staged)
+            if not staged:fail("not_staged","Сначала скачайте и проверьте ZIP обновления.")
+            release=self._require_new(version or staged["version"])
+            if not same_asset(staged,release):fail("release_changed","Файл релиза изменился. Скачайте его повторно.")
+            safe_dir(self.root);safe_dir(self.dir)
+            versions=safe_dir(self.root/"versions")
+            cache=self._cache_path(release)
+            # Copy to a unique staging directory, verify the very bytes that will
+            # be extracted, and do not rely on any previously extracted files.
+            with tempfile.TemporaryDirectory(prefix=".install-",dir=versions) as temporary:
+                candidate=Path(temporary)/"verified.zip"
+                if is_reparse(cache) or not cache.is_file():fail("not_staged","Кэш ZIP отсутствует. Скачайте обновление заново.")
+                if cache.stat().st_size!=release["size"]:fail("download_size","Кэш ZIP повреждён.")
+                shutil.copyfile(cache,candidate)
+                verify_asset(candidate,release)
+                unpacked=Path(temporary)/"unpacked"
+                app=safe_extract(candidate,unpacked,release["version"])
+                final=versions/f"v{release['version']}-{release['sha256'][:12]}-{uuid.uuid4().hex[:8]}"
+                with self.lock:
+                    if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
+                    # Atomic same-filesystem directory move. Never overwrite an old version.
+                    os.rename(app,final)
+                    history_source=next((r.get("source") for r in reversed(self.history) if r["event"]=="downloaded" and r["version"]==release["version"]),None)
+                    self.history.append({"event":"installed","version":release["version"],"time":self.clock(),"source":history_source})
+                    self.status="installed"
+                    self._save()
+                    # Stable pointer is written only after verified files are in
+                    # place. Existing/older Start.cmd files and vault remain intact.
+                    atom(self.dir/"current.json",json.dumps({"schema":1,"release":release,"directory":final.name},ensure_ascii=False).encode("utf-8"))
+                    self.launch_path=final/"Start.cmd"
+                    return self.launch_path
+
+    def tick(self):
+        with self.lock:
+            if self.shutdown.is_set() or self.busy or not self.settings["auto"] or self.clock()-self.started<60:return
+            interval=86400 if self.last_checked is not None and self.last_success==self.last_checked else 21600
+            if self.last_checked is not None and self.last_checked>=self.started and self.clock()-self.last_checked<interval:return
+            if self.worker and self.worker.is_alive():return
+            def run():
+                try:self.check()
+                except UserError:pass
+            self.worker=threading.Thread(target=run,name="SmartRoute update check",daemon=True)
+            self.worker.start()
+
+    def close(self):
+        # The service owns shutdown; wait briefly for automatic metadata requests.
+        with self.lock:pass
+        worker=self.worker
+        if worker and worker is not threading.current_thread() and worker.is_alive():
+            worker.join(timeout=2)

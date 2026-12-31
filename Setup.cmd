@@ -48,7 +48,7 @@ goto failed
 :badvenv
 echo The local .venv is from an incompatible Python installation. Rename only that .venv folder, then run Setup.cmd.
 :failed
-echo Setup failed. Verify Python is installed and PyPI is reachable. Happ, network settings and Python system packages were not changed.
+echo Setup failed. Verify Python is installed and PyPI is reachable. The existing VPN client, network settings and Python system packages were not changed.
 if /I "%~1"=="--quiet" exit /b 1
 pause
 exit /b 1

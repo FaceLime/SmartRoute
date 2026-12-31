@@ -4,7 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from app import Service, Store, Server, Handler
+from app import Service, Store, Server, Handler, APP_VERSION
 from routing import META, initial, normalize
 from engine import Core
 
@@ -40,7 +40,7 @@ class MigrationTests(unittest.TestCase):
                 payload=op.open(urllib.request.Request(url,headers={"X-SmartRoute-Token":http.token})).read().decode()
                 for banned in (secret,uid,"private.example","Private custom label","Secret subscription name","PRIVATE-SUB",http.token):self.assertNotIn(banned,payload)
                 report=json.loads(payload)
-                self.assertEqual(report["version"],"0.1.1")
+                self.assertEqual(report["version"],APP_VERSION)
                 self.assertEqual(report["subscriptions"][0]["reasons"]["неподдерживаемые параметры"],50)
                 self.assertEqual(report["diagnostic_events"][0]["reason"],"network_timeout")
             finally:http.shutdown();http.server_close();s.close()

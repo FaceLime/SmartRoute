@@ -14,7 +14,8 @@ import secrets
 import sys
 import threading
 
-from app import Handler, Server, Service, free_port
+from app import Handler, Server, Service, free_port, APP_VERSION
+from updater import current_launcher, open_launcher, UpdateError
 
 RUNTIME_URL = "https://developer.microsoft.com/microsoft-edge/webview2/#download-section"
 RUNTIME_CLIENT = r"Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
@@ -71,7 +72,7 @@ def instance_lock(root: Path):
         except OSError:
             raise StartupError(
                 "SmartRoute уже запущен. Нажми «Выход» в предыдущем SmartRoute или закрой его старое консольное окно, "
-                "затем снова открой Start.cmd. Happ закрывать не нужно."
+                "затем снова открой Start.cmd. Действующий VPN-клиент закрывать не нужно."
             ) from None
         yield
     finally:
@@ -230,12 +231,31 @@ def main() -> int:
         data = os.environ.get("LOCALAPPDATA")
         if not data:
             raise StartupError("Не удалось определить папку LocalAppData текущего пользователя Windows.")
+        root=Path(data)/"SmartRoute"
+        if "--rollback" not in sys.argv[1:]:
+            try:
+                redirect=current_launcher(root,APP_VERSION)
+                if redirect:
+                    open_launcher(redirect)
+                    return 0
+            except UpdateError as exc:
+                raise StartupError(str(exc)+" Открой Rollback.cmd для явного запуска сохранённой старой версии.") from None
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SmartRoute.Desktop")
         except Exception:
             pass
-        with LocalRuntime(Path(data) / "SmartRoute") as runtime:
+        with LocalRuntime(root) as runtime:
             run_window(runtime, webview)
+            launch_path=runtime.service.updater.launch_path
+        # The previous LocalRuntime (including the instance lock and own Mihomo
+        # process) is now closed. Only the explicit verified update can launch.
+        if launch_path:
+            try:
+                redirect=current_launcher(root,APP_VERSION)
+                if redirect!=launch_path:raise UpdateError("unsafe_pointer","Указатель новой версии не совпадает с проверенным обновлением.")
+                open_launcher(redirect)
+            except Exception:
+                raise StartupError("Новая версия подготовлена, но её запуск не удался. Открой SmartRoute снова или используй Rollback.cmd.") from None
         return 0
     except StartupError as exc:
         show_error(str(exc))

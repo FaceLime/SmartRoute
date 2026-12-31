@@ -1,9 +1,69 @@
-name: Release temporarily paused
-on: workflow_dispatch
+name: Build and release SmartRoute
+on:
+  push:
+    branches: [main]
+    paths:
+      - "*.py"
+      - web/**
+      - tests/**
+      - scripts/**
+      - .github/workflows/release.yml
+      - Start.cmd
+      - Rollback.cmd
+      - Setup.cmd
+      - requirements-desktop.txt
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: smartroute-release
+  cancel-in-progress: false
 jobs:
-  notice:
+  verify:
     runs-on: ubuntu-latest
     steps:
-      - run: echo "Release automation temporarily paused while superseded package is removed."
+      - name: Fetch exact public source commit
+        run: |
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Prepare test environment
+        run: |
+          python3 -m venv .ci-venv
+          .ci-venv/bin/python -m pip install --disable-pip-version-check "PyYAML==6.0.3"
+          .ci-venv/bin/python scripts/get_test_core.py "$RUNNER_TEMP/mihomo-test"
+      - name: Run unit and actual-core integration tests
+        env:
+          SMARTROUTE_TEST_CORE: ${{ runner.temp }}/mihomo-test
+        run: |
+          .ci-venv/bin/python -m unittest discover -s tests -v
+          .ci-venv/bin/python tests/http_smoke.py
+          node --check web/app.js
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch verified source commit
+        run: |
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Package immutable version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 scripts/build_release.py --version)"
+          TAG="v${VERSION}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Version $TAG already published; not overwriting it."
+            exit 0
+          fi
+          python3 scripts/build_release.py
+          gh release create "$TAG" "dist/SmartRoute-${VERSION}-Windows.zip" "dist/SmartRoute-${VERSION}-Windows.zip.sha256" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "SmartRoute $VERSION" --notes "Windows test release. No changes to system TUN, DNS, proxy or any existing VPN client. See CHANGELOG.md and PROGRESS.md."
