@@ -140,5 +140,5 @@ class RouteOverrideTests(unittest.TestCase):
         snap,safe,plain,_=legacy.prepared();snap["groups"]["default"].update(mode="direct",allow_direct=False,selected="DIRECT")
         cfg=compile_config(snap,19000,19100,"fixture",tun_dns="quad9",tun_device=legacy.DEVICE)
         group=next(p for p in cfg["proxy-groups"] if p["name"]=="SR-default")
-        self.assertEqual(group["proxies"],["REJECT"]);self.assertEqual(group["default-selected"],"REJECT")
+        self.assertIn("REJECT",group["proxies"]);self.assertNotIn("DIRECT",group["proxies"]);self.assertEqual(group["default-selected"],"REJECT")
 if __name__=="__main__":unittest.main()

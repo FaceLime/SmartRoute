@@ -1,6 +1,6 @@
 """Actual Windows owned-core lifecycle smoke. No TUN, DNS, external node traffic."""
 from pathlib import Path
-import os,secrets,sys,tempfile
+import os,secrets,sys,tempfile,unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from engine import Core,download_core,download_xray,free_port
 from routing import initial,compile_config,parse
@@ -30,5 +30,16 @@ def main():
             # Never issue CONNECT, probe the fixture, or activate system TUN.
         finally:c.stop()
         assert not c.running and not c.bridge.running
+        # Same exact pinned binaries, still isolated. This test proves a
+        # long-lived local socket survives a service-selector change and a
+        # new connection follows the changed service. No system TUN/DNS.
+        os.environ["SMARTROUTE_TEST_CORE"]=str(mihomo)
+        os.environ["SMARTROUTE_TEST_XRAY"]=str(xray)
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tests"))
+        from test_hot_selector_qa_030 import HotSelectorQA
+        result=unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([
+            HotSelectorQA("test_new_route_changes_existing_unrelated_socket_and_pids_remain")
+        ]))
+        if not result.wasSuccessful() or result.skipped:raise RuntimeError("Native isolated hot-selector continuity failed")
     print('Actual Windows isolated Mihomo/Xray lifecycle and Job Objects: PASS')
 if __name__=='__main__':main()

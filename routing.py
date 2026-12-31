@@ -948,6 +948,12 @@ def compile_config(state,mixed,controller,secret,probe_ports=None,*,tun_dns=None
         # No untested VPN when starting: reject until verified or manually selected.
         default=selected if selected in opts else ("DIRECT" if opts[0]=="DIRECT" and tun_dns is None else "REJECT")
         if tun_dns is not None and default=="REJECT" and "REJECT" not in opts:opts.append("REJECT")
+        # The selector capability and the application's *allowed* policy are
+        # separate in TUN. Only the authenticated service can change the
+        # production selector. Preload encrypted candidates for a hot change;
+        # reserve critical DIRECT for explicitly authorized initial policy.
+        if tun_dns is not None:
+            opts=list(nodes)+["REJECT"]+(["DIRECT"] if g not in SENSITIVE|{"default"} or group.get("allow_direct") is True else [])
         policies.append({"name":group_name(g),"type":"select","proxies":opts,"default-selected":default})
     probe_ports=probe_ports or [controller+101+i for i in range(4)]
     listeners=[]

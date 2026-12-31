@@ -10,7 +10,7 @@ import hybrid_tun
 import installed_apps as inventory
 from portable import legacy_root, resolve_data_root, prepare_data_root, migration_message, validate_data_root, check_data_access, legacy_available, load_legacy_settings, PortableError
 ROOT=Path(getattr(__import__("sys"),"_MEIPASS",Path(__file__).resolve().parent))
-APP_VERSION="0.2.9"
+APP_VERSION="0.2.10"
 LIMITS={"active":(15,3600),"reserve":(60,86400),"inactive":(120,86400),"recover":(30,3600),"timeout":(2,20),"errors":(2,10),"successes":(2,10),"cooldown":(60,3600),"parallel":(1,4),"candidates":(1,8)}
 class Store:
     def __init__(self,path,dev=False):
@@ -122,7 +122,7 @@ class Service:
         self.elevation={"available":False,"admin":False,"status":"idle","reason":""};self.elevation_request=None
         self._tun_review=None;self._tun_review_dns=None;self._tun_route_review=None;self._tun_base_scope=None;self._tun_final_scope=None
         self._tun_preferences=self._load_tun_preferences()
-        self._tun_before=None;self._tun_device=None;self._tun_original=None;self._tun_binding=None;self._tun_last_observation=0;self._tun_monitor=None
+        self._tun_before=None;self._tun_device=None;self._tun_original=None;self._tun_binding=None;self._tun_last_observation=0;self._tun_monitor=None;self._hot_session=None;self._hot_review=None
         self._tun_marker=self.store.path/"tun-recovery.json"
         if self._tun_marker.exists() or is_reparse(self._tun_marker):
             self.tun.update(status="uncertain",cleanup="uncertain",reasons=["Предыдущий сеанс TUN не подтверждён. Перезагрузите Windows и выполните проверку снова."])
@@ -497,7 +497,7 @@ class Service:
         if verified:
             try:self._tun_marker.unlink(missing_ok=True)
             except OSError:verified=False
-        if not live:self._tun_before=None;self._tun_device=None;self._tun_original=None;self._tun_binding=None
+        if not live:self._tun_before=None;self._tun_device=None;self._tun_original=None;self._tun_binding=None;self._hot_session=None;self._hot_review=None
         self.tun.update(active=live,hybrid_active=live and self.tun["hybrid_active"],route_override_active=live and self.tun["route_override_active"],ipv6_capture=self.tun["ipv6_capture"] if live else None,status="stopped" if verified else "uncertain",cleanup="verified" if verified else "uncertain",reasons=[] if verified else ["Не удалось подтвердить восстановление маршрутов/DNS. "+("Повторите остановку собственного ядра. " if live else "")+"Не включайте другой VPN или TUN до проверки Windows; при необходимости перезагрузите ПК."])
         self.store.diagnostic("tun_cleanup","ok" if verified else "uncertain",controller_ack=bool(ack),observed=verified)
         self.event("TUN отключён; маршруты и DNS сверены." if verified else "TUN завершён, но восстановление сетевого состояния не подтверждено.")
@@ -778,6 +778,7 @@ class Service:
                         raise UserError("Физический интерфейс изменился во время проверки Xray.")
                 if self.stop_requested.is_set() or self.shutdown.is_set():raise UserError("Запуск отменён.")
                 self.active=candidate
+                self._hot_session=secrets.token_urlsafe(24);self._hot_review=None
                 self.tun.update(active=True,status="active",reasons=[],start_phase="active",start_error=None)
                 self._tun_last_observation=time.monotonic()
                 if plan and binding and not binding["ipv6"]:
@@ -913,15 +914,131 @@ class Service:
             proxies=self.core.api("/proxies",timeout=1.5).get("proxies",{})
             return {g:p.get("now","") for g in META if (p:=proxies.get(group_name(g)))}
         except Exception:return {}
+    def _hot_pool(self,g,active=None,draft=None):
+        active=self.active if active is None else active
+        if not active or not self.tun["active"] or not self._hot_session:return []
+        cfg=self.core.config or {};nodes=all_nodes(active);draft_nodes=all_nodes(self.st if draft is None else draft)
+        compiled=next((x.get("proxies",[]) for x in cfg.get("proxy-groups",[]) if x.get("name")==group_name(g)),[])
+        # Filter from the exact running config, not the draft. Every node was
+        # encrypted/pinned by TUN compilation; independently enforce again.
+        hybrid_ids=(self._tun_binding and {n for n,x in nodes.items() if x.get("backend")=="xray" and not x.get("excluded")}) or None
+        return [n for n in compiled if n in ("REJECT","DIRECT") or n in nodes and not nodes[n].get("excluded") and n in draft_nodes and not draft_nodes[n].get("excluded") and encrypted_node(nodes[n],hybrid_ids) and (nodes[n].get("backend")!="xray" or self.core.bridge.running)]
+    def _hot_context(self,g,session):
+        if not self.tun["active"] or self.tun["cleanup"]=="uncertain" or not self.core.running or not self.active or not self._tun_original or not self._hot_session or session!=self._hot_session:
+            raise UserError("Горячее переключение доступно только в текущем подтверждённом сеансе TUN.")
+        if self.shutdown.is_set() or self.stop_requested.is_set() or self.live_update_pending:raise UserError("Запрошена остановка или обновление интерфейса.")
+        pool=self._hot_pool(g)
+        if "REJECT" not in pool:raise UserError("Селектор текущего сеанса не поддерживает горячее переключение. Требуется переподключение.")
+        return pool
+    def _hot_action(self,a,d):
+        g=d.get("group");session=d.get("session")
+        base={"action","group","session","confirm","confirm_direct","confirm_unverified","review"}
+        allowed_keys=base|({"node"} if a=="hot_route" else {"mode","region","fixed","allow_direct"})
+        if not isinstance(g,str) or g not in META or not isinstance(session,str) or d.get("confirm") is not True or set(d)-allowed_keys or any(k in d and type(d[k]) is not bool for k in ("confirm_direct","confirm_unverified")):
+            raise UserError("Явно подтвердите изменение одного маршрута текущего TUN.")
+        if a=="hot_route":
+            target=d.get("node")
+            if not isinstance(target,str) or not re.fullmatch(r"(?:DIRECT|REJECT|N-[0-9a-f]{20})",target):raise UserError("Неизвестный маршрут.")
+            mode="direct" if target=="DIRECT" else "block" if target=="REJECT" else "fixed"
+            policy={"mode":mode,"region":"","allow_direct":target=="DIRECT","pin":target if mode=="fixed" else ""}
+        else:
+            mode=d.get("mode");region=d.get("region","");fixed=d.get("fixed","");direct=d.get("allow_direct")
+            if not isinstance(mode,str) or mode not in MODES or type(direct) is not bool or not isinstance(region,str) or len(region)>80 or not isinstance(fixed,str) or (mode=="fixed" and not re.fullmatch(r"N-[0-9a-f]{20}",fixed)):
+                raise UserError("Некорректная политика группы.")
+            policy={"mode":mode,"region":region,"allow_direct":direct,"pin":fixed if mode=="fixed" else ""}
+            target="DIRECT" if mode=="direct" else "REJECT" if mode=="block" else fixed if mode=="fixed" else None
+        direct_policy=policy["mode"]=="direct" or policy["allow_direct"] or policy["mode"] in ("direct_first","vpn_first") and g not in SENSITIVE|{"default"}
+        if direct_policy and d.get("confirm_direct") is not True:raise UserError("Отдельно подтвердите прямой маршрут DIRECT.")
+        with self.guard:
+            pool=self._hot_context(g,session)
+            if direct_policy and "DIRECT" not in pool:raise UserError("DIRECT не был разрешён для обязательной группы при подключении. Измените политику и переподключите TUN.")
+            if g in SENSITIVE|{"default"} and policy["mode"]=="direct" and not policy["allow_direct"]:raise UserError("DIRECT не разрешён для обязательной группы.")
+            if target is not None and target not in pool:raise UserError("Маршрут не загружен в текущий TUN. Требуется переподключение.")
+            override=d.get("confirm_unverified") is True
+            if override:
+                review=self._hot_review
+                if not review or time.monotonic()>review["expires"] or review["session"]!=session or review["group"]!=g or review["node"]!=target or review["policy"]!=policy or d.get("review")!=review["token"] or self.routes().get(g)!=review["previous"] or self.st["groups"][g]!=review["draft_group"]:
+                    raise UserError("Предупреждение для этого маршрута устарело. Повторите проверку.")
+            elif "review" in d:raise UserError("Некорректное подтверждение маршрута.")
+            self.schedule("Переключение маршрута",lambda:self._hot_switch(g,session,policy,target,override),"hot_switch",lambda:setattr(self,"_hot_review",None))
+    def _hot_switch(self,g,session,policy,target,unverified):
+        with self.guard:
+            pool=self._hot_context(g,session);owned=self.core.proc
+            old=self.routes().get(g)
+            actual_members=next((x.get("proxies",[]) for x in (self.core.config or {}).get("proxy-groups",[]) if x.get("name")==group_name(g)),[])
+            if old not in actual_members:raise UserError("Не удалось подтвердить текущий маршрут группы.")
+            nodes=all_nodes(self.active);candidate={**self.active["groups"][g],**policy}
+            options=allowed(candidate,nodes,g)
+            if g in SENSITIVE|{"default"} and not candidate.get("allow_direct"):options=[n for n in options if n!="DIRECT"]
+            if target is None:
+                verified=[n for n in options if n in pool and n not in ("DIRECT","REJECT") and self._healthy_tun(g,n)]
+                if policy["mode"]=="direct_first" and "DIRECT" in options and "DIRECT" in pool:target="DIRECT"
+                elif old in verified:target=old
+                elif verified:target=max(verified,key=lambda n:score(self.store.hist(g,n),policy["mode"]))
+                elif old=="DIRECT" and old in options and old in pool:target=old
+                else:target="REJECT"
+            if target not in pool or target!="REJECT" and target not in options:raise UserError("Выбранный маршрут не разрешён политикой группы.")
+            if target=="DIRECT" and g in SENSITIVE|{"default"} and not candidate.get("allow_direct"):raise UserError("DIRECT не разрешён для обязательной группы.")
+            timeout=self.active["settings"]["timeout"]
+        if target not in ("DIRECT","REJECT") and not self._healthy_tun(g,target):
+            _,_,url,expect,_,_=META[g]
+            try:detail=self.core.probe_detail(target,url,expect,timeout)
+            except Exception:detail={"status":"error","delay":None,"reason":"probe_internal_error","http_code":None}
+            self.store.record(g,target,detail["status"],detail["delay"],detail["reason"],detail["http_code"])
+            self.store.diagnostic("hot_probe",detail["status"],group=g,node=target,reason=detail["reason"])
+            if detail["status"]!="ok" and not unverified:
+                with self.guard:
+                    self._hot_context(g,session)
+                    if self.core.proc is owned and self.routes().get(g)==old:
+                        self._hot_review={"token":secrets.token_urlsafe(24),"session":session,"group":g,"node":target,"policy":copy.deepcopy(policy),"reason":"probe_not_confirmed","previous":old,"draft_group":copy.deepcopy(self.st["groups"][g]),"expires":time.monotonic()+120}
+                raise UserError("Выбранный защищённый маршрут не подтверждён. Проверьте узел или явно подтвердите риск для именно этой группы.")
+        with self.guard:
+            pool=self._hot_context(g,session)
+            if self.core.proc is not owned or target not in pool or self.routes().get(g)!=old:raise UserError("Состояние сеанса или маршрут изменились. Повторите выбор.")
+            if target not in ("DIRECT","REJECT") and not self._healthy_tun(g,target) and not unverified:raise UserError("Маршрут не подтверждён.")
+            if self.stop_requested.is_set():raise UserError("Запрошена остановка.")
+            with self.store.lock:
+                old_active=copy.deepcopy(self.active["groups"][g]);old_original=copy.deepcopy(self._tun_original["groups"][g]);old_draft=copy.deepcopy(self.st["groups"][g]);last=self.st.get("last_good");old_last=copy.deepcopy(last["groups"][g]) if last else None
+                try:
+                    if target!=old:self.core.select(g,target)
+                    if self.stop_requested.is_set() or self.shutdown.is_set():raise UserError("Запрошена остановка.")
+                    candidate.update(selected=target)
+                    self.active["groups"][g]=copy.deepcopy(candidate)
+                    self._tun_original["groups"][g].update(policy,selected=target)
+                    self.st["groups"][g].update(policy,selected=target)
+                    if last:last["groups"][g].update(policy,selected=target)
+                    self.store.save()
+                except Exception:
+                    self.active["groups"][g]=old_active;self._tun_original["groups"][g]=old_original;self.st["groups"][g]=old_draft
+                    if last:last["groups"][g]=old_last
+                    if target!=old:
+                        try:self.core.select(g,old)
+                        except Exception:
+                            # Unconfirmed selector state is not safe to keep.
+                            self._stop_owned()
+                            raise UserError("Маршрут и откат не подтверждены. Выполнена остановка собственного TUN; проверьте восстановление сети.") from None
+                    raise UserError("Не удалось подтвердить или сохранить изменение; предыдущий маршрут сохранён.") from None
+            self.last_change[g]=time.time()
+            # Update only this group's session readiness. No persisted warning
+            # consent, and no global change to other degraded groups.
+            for k in ("unverified_groups","rejected_groups","policy_guarded_groups","blocked_groups","degraded_groups"):
+                self.tun[k]=[x for x in self.tun[k] if x!=g]
+            if target=="REJECT" and policy["mode"]!="block":self.tun["rejected_groups"].append(g);self.tun["degraded_groups"].append(g)
+            if target not in ("DIRECT","REJECT") and not self._healthy_tun(g,target):self.tun["unverified_groups"].append(g);self.tun["degraded_groups"].append(g)
+            self.store.diagnostic("hot_switch","ok",group=g,node=target,unverified=target not in ("DIRECT","REJECT") and not self._healthy_tun(g,target))
+            self.event(META[g][1]+": маршрут изменён без перезапуска TUN.")
+        return "Маршрут группы изменён без перезапуска TUN. Новые соединения используют выбранный маршрут."
     def set_route(self,g,node,manual=False):
         with self.guard:
             if self.shutdown.is_set() or self.stop_requested.is_set():raise UserError("Запрошена остановка ядра.")
             if self.tun["cleanup"]=="uncertain":raise UserError("Сначала подтвердите восстановление сети.")
             if not self.active or not self.core.running:raise UserError("Запустите тестовое ядро")
             opts=allowed(self.active["groups"][g],all_nodes(self.active),g)
-            if node not in opts:raise UserError("Этот маршрут не разрешён политикой группы")
+            if node not in opts or self.tun["active"] and self._hot_session and node not in self._hot_pool(g):raise UserError("Этот маршрут не разрешён политикой группы или исключён из подготовленного сеанса.")
             if all_nodes(self.active).get(node,{}).get("backend")=="xray" and not self._xray_state()["running"]:
                 raise UserError("Собственное ядро Xray не работает.")
+            if self.tun["active"] and node=="DIRECT" and not manual and not (self.active["groups"][g].get("allow_direct") is True and self.active["groups"][g]["mode"] in ("direct_first","vpn_first")):
+                raise UserError("DIRECT требует явного выбора или заранее разрешённой политики переключения.")
             if self.tun["active"] and node=="DIRECT" and g in SENSITIVE|{"default"} and not self.active["groups"][g].get("allow_direct"):
                 raise UserError("DIRECT не разрешён для обязательной группы.")
             if self.tun["active"] and node not in ("DIRECT","REJECT") and not self._healthy_tun(g,node):
@@ -931,6 +1048,7 @@ class Service:
                 self.store.diagnostic("route_select","error",group=g,node=node,reason="selection_failed")
                 raise UserError("Ядро не подтвердило выбор маршрута. Проверьте тестовое ядро и диагностику.")
             self.last_change[g]=time.time()
+            if self._hot_review and self._hot_review["group"]==g:self._hot_review=None
             with self.store.lock:
                 applied=self.active["groups"][g];draft=self.st["groups"][g]
                 same_policy=all(applied.get(k)==draft.get(k) for k in ("mode","allow_direct","region"))
@@ -1009,7 +1127,7 @@ class Service:
                         # Explicit manual selection must use a success from this very
                         # check, never a cached or ambiguous route. Periodic auto
                         # also switches only after a recent successful result.
-                        if new and new!=current and tested.get((g,new),{}).get("status")=="ok":
+                        if new and new!=current and not (self.tun["active"] and new=="DIRECT" and not (active_group.get("allow_direct") is True and active_group["mode"] in ("direct_first","vpn_first"))) and tested.get((g,new),{}).get("status")=="ok":
                             try:self.set_route(g,new);self.progress["selected"]+=1
                             except Exception:self.event(META[g][1]+": выбор не подтверждён ядром")
                 self.progress["status"]="cancelled" if cancelled else "done"
@@ -1219,6 +1337,9 @@ class Service:
             running=self.core.running;pending=self._configuration_changed(st,self._tun_original if self.tun["active"] else active)
             pending_status=self.apply_status if self.apply_status in ("applying","failed","saved_stopped") else "draft" if pending else "none"
             pending_reason=self.apply_reason if pending_status=="failed" else ""
+        original=self._tun_original if self.tun["active"] else active
+        structural_pending=bool(original and self._configuration_changed({**st,"groups":original["groups"]},original))
+        hot_available=bool(self.tun["active"] and self._hot_session and self.tun["cleanup"]!="uncertain" and running)
         routes=self.routes() if running else {}
         nodes=all_nodes(st);applied_nodes=all_nodes(active) if active and running else {}
         xray=self._xray_state(nodes)
@@ -1242,17 +1363,21 @@ class Service:
             elif applied_nodes.get(current,{}).get("backend")=="xray" and not xray["running"]:route_status="error"
             elif not cell:route_status="unverified"
             else:route_status={"ok":"healthy","uncertain":"uncertain","fail":"failed","error":"error"}.get(cell["status"],"unverified")
-            rows.append(dict(id=g,title=title,group=st["groups"][g],options=opts,applied_group=applied_group,applied_options=applied_opts,current=current,cells=cells,url=url,expected=expected,pending=is_pending,route_status=route_status))
+            pool=self._hot_pool(g,active,st) if hot_available else []
+            original_group=original["groups"][g] if original else None
+            draft_group=st["groups"][g]
+            policy_pending=bool(original_group and (any(draft_group.get(k)!=original_group.get(k) for k in ("mode","region","allow_direct")) or draft_group.get("mode")=="fixed" and draft_group.get("pin")!=original_group.get("pin")))
+            rows.append(dict(id=g,title=title,group=st["groups"][g],options=opts,applied_group=applied_group,applied_options=applied_opts,current=current,cells=cells,url=url,expected=expected,pending=is_pending,route_status=route_status,hot_options=pool,hot_available=hot_available and "REJECT" in pool,hot_policy_pending=policy_pending,hot_reason="inactive" if not self.tun["active"] else "uncertain" if self.tun["cleanup"]=="uncertain" else "busy" if task or checking else "no_pool" if "REJECT" not in pool else None))
         traffic=None
         if running:
             try:
                 c=self.core.api("/connections",timeout=1)
                 traffic={"up":c.get("uploadTotal",0),"down":c.get("downloadTotal",0),"connections":len(c.get("connections",[]))}
             except Exception:pass
-        updates=self.updater.snapshot()
+        updates=self.updater.snapshot();hot_review=self._hot_review
         return {"version":APP_VERSION,"backend_version":APP_VERSION,"owner_version":APP_VERSION,"ui_version":self.ui_version,
                 "session_protocol":LIVE_SESSION_PROTOCOL,"owner_api":LIVE_OWNER_API,"ui_role":"active" if callable(self.live_update_request) else "legacy",
-                "ui_candidate":False,"live_ui":self._live_ui_state(updates),"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"elevation":copy.deepcopy(self.elevation),"stopping":self.stop_requested.is_set(),"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":pending,"pending_status":pending_status,"pending_reason":pending_reason,"tun":copy.deepcopy(self.tun),"tun_preferences":copy.deepcopy(self._tun_preferences),"xray":xray,"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") and (n.get("backend")!="xray" or xray["running"]) for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good")),"updates":updates,"build_type":"portable" if getattr(__import__("sys"),"frozen",False) else "source","data_layout":"portable","migration":self.migration,"data_location":self._data_location(),"apps_inventory":self._inventory_state(st,active,running)}
+                "ui_candidate":False,"live_ui":self._live_ui_state(updates),"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"elevation":copy.deepcopy(self.elevation),"stopping":self.stop_requested.is_set(),"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":pending,"pending_status":pending_status,"pending_reason":pending_reason,"tun":copy.deepcopy(self.tun),"tun_preferences":copy.deepcopy(self._tun_preferences),"xray":xray,"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") and (n.get("backend")!="xray" or xray["running"]) for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good")),"updates":updates,"build_type":"portable" if getattr(__import__("sys"),"frozen",False) else "source","data_layout":"portable","migration":self.migration,"data_location":self._data_location(),"apps_inventory":self._inventory_state(st,active,running),"hot_switch":{"available":hot_available,"session":self._hot_session if hot_available else None,"structural_pending":structural_pending,"review":{k:v for k,v in hot_review.items() if k in ("token","session","group","node","reason")} if hot_available and hot_review and time.monotonic()<=hot_review["expires"] and st["groups"][hot_review["group"]]==hot_review["draft_group"] else None}}
     def diagnostics(self):
         # This export is shareable: it deliberately includes no labels, URLs,
         # addresses, credentials, configuration, process list or Windows routes.
@@ -1459,7 +1584,9 @@ class Service:
             if self.matrix_job or self.task=="Проверка доступности":
                 self.cancel_check.set();self.store.diagnostic("route_check","cancel_requested")
             return
+        if a in ("hot_route","hot_policy"):return self._hot_action(a,d)
         if a=="pin":
+            if self.tun["active"] and d.get("node")=="DIRECT" and d.get("confirm_direct") is not True:raise UserError("Подтвердите DIRECT явно.")
             if d.get("group") not in META:raise UserError("Неизвестная группа")
             if self.task or self.matrix_job:raise UserError("Дождитесь завершения проверки")
             self.set_route(d["group"],d.get("node"),True);return
