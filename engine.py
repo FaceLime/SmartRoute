@@ -1,7 +1,7 @@
 """Owned Mihomo process: isolated by default; optional explicit Windows TUN."""
 import base64, contextlib, ctypes, hashlib, http.client, io, json, os, platform, queue, re, secrets, socket, ssl, subprocess, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, zipfile
 from pathlib import Path
-from routing import UserError,TUN_DNS,encrypted_node
+from routing import UserError,TUN_DNS,encrypted_node,HTTP_RESTRICTED_CODES,probe_evidence
 from xray_convert import XRAY_VERSION,XRAY_ASSETS,validate_xray_node
 from hybrid_tun import bound_bridge,guard_rules
 
@@ -606,7 +606,9 @@ class Core:
     def probe_detail(self,node,url,expected,timeout):
         # Dedicated per-worker listener/selector; never changes a production group.
         def outcome(status,reason,delay=None,http_code=None):
-            return {"status":status,"reason":reason,"delay":delay,"http_code":http_code}
+            row={"status":status,"reason":reason,"delay":delay,"http_code":http_code}
+            # Only fixed outcome categories, no response body/headers or secrets.
+            return {**row,**probe_evidence(row)}
         if self.config and self.config.get("_xray") and any(o.get("tag")==node for o in self.config["_xray"]["outbounds"][1:]) and not self.bridge.running:
             return outcome("error","xray_not_running")
         slot_queue=self.probe_slots
@@ -627,17 +629,19 @@ class Core:
                 # after CONNECT. Proxy-Authorization is a CONNECT header, never origin data.
                 conn=http.client.HTTPSConnection("127.0.0.1",port,timeout=timeout,context=ssl.create_default_context())
                 conn.set_tunnel(target.hostname,target.port or 443,headers={"Proxy-Authorization":auth})
-                conn.request("GET",path,headers={"User-Agent":"SmartRoute/0.1.1","Connection":"close"})
+                conn.request("GET",path,headers={"User-Agent":"SmartRoute-HTTPS-Probe/1","Connection":"close"})
             else:
                 conn=http.client.HTTPConnection("127.0.0.1",port,timeout=timeout)
-                conn.request("GET",url,headers={"Proxy-Authorization":auth,"User-Agent":"SmartRoute/0.1.1","Connection":"close"})
+                conn.request("GET",url,headers={"Proxy-Authorization":auth,"User-Agent":"SmartRoute-HTTPS-Probe/1","Connection":"close"})
             resp=conn.getresponse();delay=max(1,round((time.monotonic()-start)*1000))
             code=resp.status
+            if code==407:return outcome("error","local_proxy_auth",delay,code)
+            if code in (403,429,451):return outcome("uncertain","http_access_or_rate_limit",delay,code)
+            if code>=500:return outcome("fail","unexpected_http_status",delay,code)
             for part in expected.split("/"):
                 bounds=part.split("-")
                 if int(bounds[0])<=code<=int(bounds[-1]):return outcome("ok","expected_http_status",delay,code)
-            if code in (403,429):return outcome("uncertain","http_access_or_rate_limit",delay,code)
-            if code==407:return outcome("error","local_proxy_auth",delay,code)
+            if code in HTTP_RESTRICTED_CODES:return outcome("uncertain","http_access_or_rate_limit",delay,code)
             return outcome("fail","unexpected_http_status",delay,code)
         except ssl.SSLCertVerificationError:return outcome("fail","tls_certificate")
         except ssl.SSLError:return outcome("fail","tls_handshake")

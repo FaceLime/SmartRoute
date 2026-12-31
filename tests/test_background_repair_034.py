@@ -15,7 +15,7 @@ class BackgroundRepairTests(unittest.TestCase):
                 for snap in (s.st,s.active):
                     snap["subs"][0]["nodes"].append(copy.deepcopy(alt))
                     snap["groups"][g].update(mode="fixed" if pinned else "vpn",pin=safe["id"] if pinned else "",selected=safe["id"])
-                c.probe_detail.side_effect=lambda node,url,expect,timeout: {"status":"uncertain","delay":None,"reason":"http_access_or_rate_limit","http_code":403} if node==safe["id"] and url==r.META[g][2] else {"status":"ok","delay":8,"reason":"expected_http_status","http_code":200}
+                c.probe_detail.side_effect=lambda node,url,expect,timeout: {"status":"fail","delay":None,"reason":"network_timeout","http_code":None} if node==safe["id"] and url==r.META[g][2] else {"status":"ok","delay":8,"reason":"expected_http_status","http_code":200}
                 def select(group,node):
                     s.routes.return_value[group]=node
                 c.select.side_effect=select

@@ -37,7 +37,7 @@ class Store:
             self.db.execute("DELETE FROM probes WHERE t < ?",(time.time()-7*86400,));self.db.commit()
     def hist(self,g,n):
         with self.lock:
-            return [dict(t=t,status=s,delay=d,reason=r,http_code=c) for t,s,d,r,c in self.db.execute("SELECT t,status,delay,reason,http_code FROM probes WHERE g=? AND n=? AND probe_revision=? ORDER BY t DESC LIMIT 12",(g,n,PROBE_REVISIONS.get(g,0)))]
+            return [dict(t=t,status=s,delay=d,reason=r,http_code=c,**probe_evidence({"status":s,"reason":r,"http_code":c})) for t,s,d,r,c in self.db.execute("SELECT t,status,delay,reason,http_code FROM probes WHERE g=? AND n=? AND probe_revision=? ORDER BY t DESC LIMIT 12",(g,n,PROBE_REVISIONS.get(g,0)))]
     def diagnostic(self,action,outcome,**payload):
         # Only program-generated categories/IDs enter this table. Never arbitrary
         # exception messages, user labels, addresses, subscription URLs or config.
@@ -636,12 +636,19 @@ class Service:
         stops a confirmed system TUN or silently falls back to DIRECT.
         """
         nodes=all_nodes(self.active)
-        jobs=[(g,n) for g,n in actual.items() if n in nodes and not nodes[n].get("excluded")
-              and (nodes[n].get("backend")=="xray" or not self._healthy_tun(g,n))]
+        jobs=[]
+        for g,n in actual.items():
+            if n not in nodes or nodes[n].get("excluded"):continue
+            hist=self.store.hist(g,n);last=hist[0] if hist else {}
+            # Respect a recent origin restriction rather than hammering the
+            # same service after reconnect; Xray post-capture route check is
+            # still required by the existing hybrid readiness policy.
+            if nodes[n].get("backend")!="xray" and last and 0<=time.time()-last["t"]<probe_backoff(last):continue
+            if nodes[n].get("backend")=="xray" or not self._healthy_tun(g,n):jobs.append((g,n))
         jobs=jobs[:20]
         if not jobs:return
         session=self._hot_session;attempt=self.tun["connect_attempt"]
-        self.tun["connect_routes"]={"total":len(jobs),"done":0,"ok":0,"failed":0,"skipped":0}
+        self.tun["connect_routes"]={"total":len(jobs),"done":0,"ok":0,"failed":0,"limited":0,"service_error":0,"skipped":0}
         self._connect_probe_cancel.clear()
         conf=self.active["settings"];parallel=max(1,min(4,int(conf["parallel"])));timeout=max(2,min(8,int(conf["timeout"])));deadline=time.monotonic()+35
         failed=[]
@@ -666,8 +673,14 @@ class Service:
                 ok=detail["status"]=="ok"
                 self.store.record(g,node,detail["status"],detail["delay"],detail["reason"],detail["http_code"])
                 self.store.diagnostic("tun_connect_repair_probe" if repair else "tun_connect_probe",detail["status"],group=g,node=node,reason=detail["reason"],http_code=detail["http_code"])
-                progress=self.tun["connect_routes"];progress["done"]+=1;progress["ok" if ok else "failed"]+=1
-                if not repair and detail["status"] in ("fail","uncertain"):failed.append((g,node))
+                evidence=probe_evidence(detail)
+                progress=self.tun["connect_routes"];progress["done"]+=1
+                bucket="ok" if ok else "limited" if evidence["service_status"]=="restricted" else "service_error" if evidence["reachability"]=="responded" else "failed"
+                progress[bucket]+=1
+                # Never auto-repair solely because an origin restricted the
+                # probe or returned a service HTTP error. Transport failures
+                # may still trigger the existing guarded protected repair.
+                if not repair and transport_probe_failed(detail):failed.append((g,node))
                 return ok
         def alternatives(g,old):
             # Fixed/manual pins, explicit DIRECT/block, and any edited draft
@@ -1235,7 +1248,7 @@ class Service:
             self.matrix_job=True
             if not force:self.cancel_check.clear()
             snap=copy.deepcopy(self.active)
-            self.progress={"status":"running","done":0,"total":0,"ok":0,"fail":0,"uncertain":0,"error":0,"selected":0,"group":only}
+            self.progress={"status":"running","done":0,"total":0,"ok":0,"fail":0,"uncertain":0,"error":0,"limited":0,"service_error":0,"responded":0,"transport_failed":0,"other_errors":0,"ambiguous":0,"selected":0,"group":only}
         try:
             groups=[only] if only else list(META);nodes=all_nodes(snap);cfg=snap["settings"];routes=self.routes();now=time.time();jobs=[]
             if not routes:raise UserError("Не удалось получить активные маршруты от ядра")
@@ -1244,6 +1257,8 @@ class Service:
             for g in groups:
                 group=snap["groups"][g];opts=allowed(group,nodes,g);cur=routes.get(g,"REJECT")
                 if group["mode"]=="block":continue
+                current_hist=self.store.hist(g,cur)
+                if not force and current_hist and 0<=now-current_hist[0]["t"]<probe_backoff(current_hist[0]):continue
                 vpn=[n for n in opts if n not in ("DIRECT","REJECT","") and n!=cur]
                 vpn.sort(key=lambda n:score(self.store.hist(g,n),group["mode"]),reverse=True)
                 pos=self.rotate.get(g,0)%max(1,len(vpn));self.rotate[g]=pos+1
@@ -1253,7 +1268,7 @@ class Service:
                 for n in chosen:
                     if n not in opts:continue
                     last=self.store.hist(g,n);interval=cfg["active"] if n==cur else cfg["recover"] if n=="DIRECT" else cfg["reserve"] if n in vpn[:1] else cfg["inactive"]
-                    if last and last[0]["status"]=="uncertain":interval=max(600,interval)
+                    if last:interval=max(interval,600 if last[0]["status"]=="uncertain" else 0,probe_backoff(last[0]))
                     if force or not last or now-last[0]["t"]>=interval:jobs.append((g,n))
             with self.guard:self.progress["total"]=len(jobs)
             tested={}
@@ -1269,6 +1284,13 @@ class Service:
                 with self.guard:
                     tested[(g,n)]=detail
                     self.progress["done"]+=1;self.progress[status]+=1
+                    evidence=probe_evidence(detail)
+                    if evidence["reachability"]=="responded":self.progress["responded"]+=1
+                    if evidence["service_status"]=="restricted":self.progress["limited"]+=1
+                    elif evidence["reachability"]=="responded" and status!="ok":self.progress["service_error"]+=1
+                    elif status!="ok":
+                        category="transport_failed" if evidence["reachability"]=="transport_failed" else "ambiguous" if status=="uncertain" else "other_errors"
+                        self.progress[category]+=1
                 # Save failures, changes and explicit manual probes only; keep log bounded.
                 if force or (status!="ok" and (not previous or previous[0]["status"]!=status or previous[0].get("reason")!=detail["reason"])):
                     self.store.diagnostic("route_probe",status,group=g,node=n,reason=detail["reason"],http_code=detail["http_code"],delay=detail["delay"])
@@ -1292,7 +1314,7 @@ class Service:
                             try:self.set_route(g,new);self.progress["selected"]+=1
                             except Exception:self.event(META[g][1]+": выбор не подтверждён ядром")
                 self.progress["status"]="cancelled" if cancelled else "done"
-                summary={k:self.progress[k] for k in ("done","total","ok","fail","uncertain","error","selected")}
+                summary={k:self.progress[k] for k in ("done","total","ok","fail","uncertain","error","limited","service_error","responded","transport_failed","other_errors","ambiguous","selected")}
                 if force:
                     self.store.diagnostic("route_check","cancelled" if cancelled else "completed",**summary)
                     self.event("Ручная проверка: "+str(summary["done"])+" запросов, успешных "+str(summary["ok"])+", выбрано "+str(summary["selected"]))
@@ -1301,7 +1323,7 @@ class Service:
                     self.result_status="warning" if cancelled or summary["ok"]==0 or summary["error"] else "ok"
                 if not jobs:
                     return prefix+("Нет разрешённых узлов для проверки; примените подписку или измените политику." if force else "Нет новых проверок.")
-                return prefix+f'Проверено {summary["done"]} из {summary["total"]}: успешно {summary["ok"]}, ошибки {summary["fail"]+summary["error"]}, неоднозначно {summary["uncertain"]}, выбрано маршрутов {summary["selected"]}. DIRECT — маршрут ядра, а не доказанный обход действующего VPN-клиента.'
+                return prefix+f'Проверено {summary["done"]} из {summary["total"]}: ожидаемый HTTP-ответ {summary["ok"]}, ограничение сервиса {summary["limited"]}, другие HTTP-ответы {summary["service_error"]}, ошибки транспорта {summary["transport_failed"]}, прочие ошибки {summary["other_errors"]}, неопределённые {summary["ambiguous"]}, выбрано маршрутов {summary["selected"]}. HTTP-ответ не подтверждает загрузку всей страницы. DIRECT — маршрут ядра, а не доказанный обход действующего VPN-клиента.'
         except Exception:
             with self.guard:self.progress["status"]="done"
             raise
@@ -1532,12 +1554,15 @@ class Service:
             elif current=="REJECT":route_status="no_route"
             elif applied_nodes.get(current,{}).get("backend")=="xray" and not xray["running"]:route_status="error"
             elif not cell:route_status="unverified"
-            else:route_status={"ok":"healthy","uncertain":"uncertain","fail":"failed","error":"error"}.get(cell["status"],"unverified")
+            else:
+                evidence=probe_evidence(cell)
+                route_status="limited" if evidence["service_status"]=="restricted" else "service_error" if evidence["reachability"]=="responded" and evidence["service_status"]!="expected_response" else {"ok":"healthy","uncertain":"uncertain","fail":"failed","error":"error"}.get(cell["status"],"unverified")
+            evidence=probe_evidence(cell) if running and current not in ("","REJECT") and route_status not in ("error","api_error","blocked") else probe_evidence(None)
             pool=self._hot_pool(g,active,st) if hot_available else []
             original_group=original["groups"][g] if original else None
             draft_group=st["groups"][g]
             policy_pending=bool(original_group and (any(draft_group.get(k)!=original_group.get(k) for k in ("mode","region","allow_direct")) or draft_group.get("mode")=="fixed" and draft_group.get("pin")!=original_group.get("pin")))
-            rows.append(dict(id=g,title=title,group=st["groups"][g],options=opts,applied_group=applied_group,applied_options=applied_opts,current=current,cells=cells,url=url,expected=expected,pending=is_pending,route_status=route_status,hot_options=pool,hot_available=hot_available and "REJECT" in pool,hot_policy_pending=policy_pending,hot_reason="inactive" if not self.tun["active"] else "uncertain" if self.tun["cleanup"]=="uncertain" else "busy" if task or checking else "no_pool" if "REJECT" not in pool else None))
+            rows.append(dict(id=g,title=title,group=st["groups"][g],options=opts,applied_group=applied_group,applied_options=applied_opts,current=current,cells=cells,url=url,expected=expected,pending=is_pending,route_status=route_status,route_reachability=evidence["reachability"],service_status=evidence["service_status"],hot_options=pool,hot_available=hot_available and "REJECT" in pool,hot_policy_pending=policy_pending,hot_reason="inactive" if not self.tun["active"] else "uncertain" if self.tun["cleanup"]=="uncertain" else "busy" if task or checking else "no_pool" if "REJECT" not in pool else None))
         traffic=None
         if running:
             try:
@@ -1556,11 +1581,12 @@ class Service:
             count=sum(not n.get("excluded") for n in all_nodes(self.st).values())
         running=self.core.running
         routes=self.routes() if running else {}
-        groups={}
+        groups={};applied_nodes=all_nodes(self.active) if self.active else {}
         for g,n in routes.items():
             if n not in ("DIRECT","REJECT") and not re.fullmatch(r"N-[0-9a-f]{20}",n):continue
             hist=self.store.hist(g,n)
-            groups[g]={"route":n,"last_probe":hist[0] if hist else None}
+            selectable=n!="REJECT" and (applied_nodes.get(n,{}).get("backend")!="xray" or self.core.bridge.running)
+            groups[g]={"route":n,"last_probe":hist[0] if hist else None,**(probe_evidence(hist[0]) if hist and selectable else probe_evidence(None))}
         return {"schema":1,"version":APP_VERSION,"backend_version":APP_VERSION,"ui_version":self.ui_version,
                 "live_ui":self._live_ui_state(),"created_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),"platform":{"os":platform.system(),"release":platform.release(),"arch":platform.machine()},"core":{"installed":self.core.installed,"running":running,"api_responding":bool(routes),"version":VERSION if running else None,"isolated":not self.tun["active"],"error":self.core_error},"tun":{**{k:copy.deepcopy(v) for k,v in self.tun.items() if k not in ("soft_conflicts","hard_conflicts","ignored_adapters")},"ignored_adapter_count":len(self.tun["ignored_adapters"]),"soft_conflict_count":len(self.tun["soft_conflicts"]),"hard_conflict_count":len(self.tun["hard_conflicts"]),"hard_conflict_kinds":sorted({x["kind"] for x in self.tun["hard_conflicts"]})},"xray":self._xray_state(),"subscriptions":subs,"configured_nodes":count,"groups":groups,"progress":self.progress,"diagnostic_events":self.store.diagnostic_rows()}
     def _update_result(self,action,version=None):

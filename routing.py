@@ -999,8 +999,30 @@ def compile_config(state,mixed,controller,secret,probe_ports=None,*,tun_dns=None
             sniffer={"enable":True,"force-dns-mapping":True,"parse-pure-ip":True,
                 "override-destination":False,"sniff":{"HTTP":{"ports":[80,"8080-8880"]},"TLS":{"ports":[443,"8443"]},"QUIC":{"ports":[443,8443]}}})
     return cfg
+# An HTTP status from the origin after a verified HTTPS tunnel is evidence
+# of a response, not proof the requested page/content is usable. CONNECT
+# failures, TLS errors and local proxy auth never count as origin response.
+HTTP_RESTRICTED_CODES={401,403,405,429,451}
+TRANSPORT_FAILURE_REASONS={"tls_certificate","tls_handshake","network_timeout","proxy_connect_failed","connection_reset","network_error","invalid_http_response"}
+def probe_evidence(row):
+    row=row if isinstance(row,dict) else {}
+    status,reason,code=row.get("status"),row.get("reason"),row.get("http_code")
+    http=type(code) is int and 100<=code<=599 and code!=407
+    if http and status=="ok" and reason=="expected_http_status" and code<500 and code not in (403,429,451):return {"reachability":"responded","service_status":"expected_response"}
+    if http and status=="uncertain" and reason=="http_access_or_rate_limit" and code in HTTP_RESTRICTED_CODES:
+        return {"reachability":"responded","service_status":"restricted"}
+    if http and status=="fail" and reason=="unexpected_http_status":
+        return {"reachability":"responded","service_status":"restricted" if code in HTTP_RESTRICTED_CODES else "service_error" if code>=500 else "unexpected_response"}
+    if status=="fail" and reason in TRANSPORT_FAILURE_REASONS:return {"reachability":"transport_failed","service_status":"unknown"}
+    return {"reachability":"unknown","service_status":"unknown"}
+def transport_probe_failed(row):return probe_evidence(row)["reachability"]=="transport_failed"
+def probe_backoff(row):
+    evidence=probe_evidence(row)
+    if evidence["service_status"]=="restricted":return 900 if row.get("http_code")==429 else 600
+    return 0
+
 def score(history,mode):
-    known=[h for h in history if h["status"] in ("ok","fail")]
+    known=[h for h in history if h["status"]=="ok" or h["status"]=="fail" and probe_evidence(h)["reachability"]!="responded"]
     if not known or known[0]["status"]!="ok":return -1
     ratio=sum(h["status"]=="ok" for h in known)/len(known)
     lag=sum(h["delay"] for h in known if h["status"]=="ok")/sum(h["status"]=="ok" for h in known)
@@ -1016,7 +1038,11 @@ def choose(g,group,current,opts,hist,settings,last_change,now):
     if group["mode"]=="vpn_first" and current=="DIRECT":
         recovered=[n for n in opts if n not in ("DIRECT","REJECT") and streak(hist.get(n,[]),"ok",successes)]
         if recovered:return max(recovered,key=lambda n:score(hist[n],group["mode"]))
-    if current not in ("REJECT","") and not streak(hist.get(current,[]),"fail",failures):return None
+    if current not in ("REJECT",""):
+        recent=hist.get(current,[])[:failures]
+        # Preserve explicitly configured preference branches above, but an
+        # origin response can never establish a transport outage streak.
+        if len(recent)<failures or any(h["status"]!="fail" or probe_evidence(h)["reachability"]=="responded" for h in recent):return None
     available=[n for n in opts if n not in ("REJECT","DIRECT") and score(hist.get(n,[]),group["mode"])>=0]
     if available:return max(available,key=lambda n:score(hist[n],group["mode"]))
     if current!="DIRECT" and "DIRECT" in opts and streak(hist.get("DIRECT",[]),"ok",successes):return "DIRECT"
