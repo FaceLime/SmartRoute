@@ -31,7 +31,7 @@ def main():
    assert secret not in json.dumps(s)
    node=next(iter(s["nodes"]))
    req("api/action",{"action":"start"})
-   s=wait(lambda s:s["running"])
+   s=wait(lambda s:s["running"] and not s["task"])
    req("api/action",{"action":"pin","group":"community","node":node})
    rows={r["id"]:r for r in req("api/state")["groups"]}
    assert rows["community"]["current"]==node and rows["store"]["current"]=="DIRECT" and rows["opencode"]["current"]=="REJECT"
