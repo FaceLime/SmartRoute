@@ -37,3 +37,5 @@ button.app-shortcut{color:var(--text);text-align:left;font:inherit}.app-shortcut
 .logo{background:#102738;border:1px solid #2e596c;box-shadow:0 6px 20px #00000028}.logo svg{width:34px;height:34px}
 
 .tun-conflict-section{margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}.tun-conflict-section>b{display:block;margin-bottom:6px}.tun-conflict{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid var(--line)}.tun-conflict>div{min-width:0}.tun-conflict b,.tun-conflict small{display:block;margin:5px 0;overflow-wrap:anywhere}.tun-hybrid{display:flex;gap:9px;align-items:flex-start;padding:12px;border:1px solid var(--line);border-radius:8px;margin:12px 0}.tun-hybrid small{display:block;color:var(--muted);margin-top:4px}
+
+.tun-elevation{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0;padding:12px;border:1px solid var(--line);border-radius:8px}.tun-elevation small{flex:1 0 100%;color:var(--muted);line-height:1.5}.tun-elevation p{margin:0;flex:1 0 100%}

@@ -21,6 +21,7 @@ import time
 from app import Handler, Server, Service, free_port, APP_VERSION, ROOT
 from portable import PortableError, legacy_root, resolve_data_root, prepare_data_root, migration_message, validate_data_root
 from updater import current_launcher, open_launcher, UpdateError
+from elevation import ParentHandoff,await_parent,ElevationError,admin as current_admin
 
 RUNTIME_URL = "https://developer.microsoft.com/microsoft-edge/webview2/#download-section"
 RUNTIME_CLIENT = r"Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
@@ -103,6 +104,7 @@ class LocalRuntime:
         self.server = None
         self.thread = None
         self.last_close_result = None
+        self.elevation_handoff = None
 
     @property
     def url(self) -> str:
@@ -125,6 +127,10 @@ class LocalRuntime:
         try:
             report=prepare_data_root(self.root,self.legacy,self.dev) if self.portable else None
             self.service = Service(self.root, self.dev, self.core)
+            if os.name=="nt" and self.portable and not self.dev and getattr(sys,"frozen",False):
+                elevated=current_admin()
+                self.service.elevation={"available":not elevated,"admin":elevated,"status":"idle","reason":""}
+                self.service.elevation_request=self.request_elevation
             if report:
                 self.service.migration=report
                 notice=migration_message(report)
@@ -139,6 +145,39 @@ class LocalRuntime:
         except BaseException:
             self.close()
             raise
+
+    def request_elevation(self):
+        service=self.service
+        if not service or service.shutdown.is_set():raise StartupError("SmartRoute завершает работу.")
+        service.elevation.update(status="requesting",reason="")
+        handoff=None
+        try:
+            # UAC happens first; cancellation leaves existing processes alone.
+            handoff=ParentHandoff(self.root)
+            with service.guard:
+                if service.shutdown.is_set() or service.stop_requested.is_set() or service.tun["active"] or service._tun_before is not None or service.tun["cleanup"]=="uncertain":
+                    raise ElevationError("failed","Перезапуск отменён: приложение завершает работу или TUN не остановлен.")
+                if not service._stop_owned():
+                    raise ElevationError("failed","Не удалось подтвердить остановку собственных ядер. Перезапуск отменён.")
+                self.elevation_handoff=handoff;handoff=None
+                service.elevation.update(status="restarting",reason="")
+                service.result="Права подтверждены. SmartRoute перезапускается; TUN не включится автоматически."
+                service.result_status="ok"
+                service.shutdown.set()
+                return service.result
+        except ElevationError as e:
+            service.elevation.update(status="cancelled" if e.reason=="cancelled" else "failed",reason=str(e))
+            service.result=str(e);service.result_status="warning" if e.reason=="cancelled" else "error"
+            return str(e)
+        except Exception:
+            message="Не удалось безопасно перезапустить SmartRoute. Проверьте состояние собственных ядер."
+            service.elevation.update(status="failed",reason=message)
+            service.result=message;service.result_status="error"
+            return message
+        finally:
+            if handoff:
+                try:handoff.finish(False)
+                except Exception:pass
 
     def close(self):
         try:
@@ -158,7 +197,14 @@ class LocalRuntime:
                 self.thread = self.server = self.service = self.lock = None
 
     def __exit__(self, exc_type, exc_value, traceback):
-        self.close()
+        failed=exc_type is not None
+        try:self.close()
+        except BaseException:
+            failed=True;raise
+        finally:
+            if failed and self.elevation_handoff:
+                try:self.elevation_handoff.finish(False)
+                finally:self.elevation_handoff=None
 
 
 def confirm_native_exit(window, service) -> bool:
@@ -341,7 +387,11 @@ def main() -> int:
         legacy=legacy_root()
         frozen=bool(getattr(sys,"frozen",False))
         root=resolve_data_root(sys.executable if frozen else __file__,frozen,legacy)
-        if "--rollback" not in sys.argv[1:]:
+        elevation_child="--elevated-restart" in sys.argv[1:]
+        if elevation_child:
+            if not frozen or len(sys.argv)!=5 or sys.argv[1]!="--elevated-restart":raise StartupError("Некорректный перезапуск SmartRoute.")
+            await_parent(root,sys.argv[2:])
+        if not elevation_child and "--rollback" not in sys.argv[1:]:
             try:
                 redirect=current_launcher(root,APP_VERSION)
                 if redirect:
@@ -360,7 +410,13 @@ def main() -> int:
         # Normal native close has now performed graceful owned-core cleanup.
         # If cleanup could not be verified, do not claim a restored network
         # or launch an update over an uncertain prior system session.
-        if (runtime.last_close_result and not runtime.last_close_result.get("stopped")) or closed_service.tun.get("cleanup")=="uncertain" or closed_service.core.running or closed_service.core.bridge.running:
+        cleanup_ok=bool(runtime.last_close_result and runtime.last_close_result.get("stopped")) and closed_service.tun.get("cleanup")!="uncertain" and not closed_service.core.running and not closed_service.core.bridge.running
+        if runtime.elevation_handoff:
+            try:runtime.elevation_handoff.finish(cleanup_ok)
+            except Exception:
+                cleanup_ok=False
+            runtime.elevation_handoff=None
+        if not cleanup_ok:
             show_error("SmartRoute закрывается, но не удалось подтвердить остановку собственных ядер или восстановление сети. Проверьте подключения Windows; перед новым TUN при необходимости перезагрузите компьютер.")
             return 1
         # The previous LocalRuntime (including the instance lock and own Mihomo
@@ -373,7 +429,7 @@ def main() -> int:
             except Exception:
                 raise StartupError("Новая версия подготовлена, но её запуск не удался. Открой SmartRoute снова или запусти прежний SmartRoute.exe с параметром --rollback (Rollback.cmd в исходной сборке).") from None
         return 0
-    except (StartupError,PortableError) as exc:
+    except (StartupError,PortableError,ElevationError) as exc:
         show_error(str(exc))
     except Exception:
         # No tracebacks containing subscription endpoints, credentials or paths.

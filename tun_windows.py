@@ -100,6 +100,35 @@ def _private_or_local(prefix):
     network=ipaddress.ip_network(prefix,strict=False)
     local=("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","127.0.0.0/8","224.0.0.0/4","255.255.255.255/32","fc00::/7","fe80::/10","ff00::/8","::1/128")
     return any(network.version==n.version and network.subnet_of(n) for n in map(ipaddress.ip_network,local))
+def _disabled(value):return value=="Disabled" or type(value) is int and value==0
+_VBOX_DESCRIPTION=re.compile(r"VirtualBox Host-Only (?:Ethernet|Network) Adapter(?: #\d+)?",re.I)
+_LEGACY_DNS={ipaddress.ip_address(f"fec0:0:0:ffff::{n}") for n in (1,2,3)}
+def _host_only_evidence(snap,a):
+    """Exact adapter identity plus strictly local topology, never a name-only bypass."""
+    try:
+        if a["HardwareInterface"] is not False or not _VBOX_DESCRIPTION.fullmatch(a.get("InterfaceDescription","")):return False,"identity"
+        i=int(a["InterfaceIndex"])
+        if not re.fullmatch(r"\{?[0-9a-fA-F-]{36}\}?",str(a["InterfaceGuid"])):return False,"identity"
+        rows=[r for r in snap["interfaces"] if int(r["InterfaceIndex"])==i]
+        families={str(r["AddressFamily"]) for r in rows}
+        if not rows or not families.intersection({"IPv4","2"}) or any(not _disabled(r["Forwarding"]) for r in rows):return False,"forwarding"
+        routes=[r for r in snap["routes"] if int(r["InterfaceIndex"])==i]
+        if not routes or any(not _private_or_local(r["DestinationPrefix"]) or str(r["NextHop"]) not in ("0.0.0.0","::") for r in routes):return False,"route"
+        addr=[ipaddress.ip_address(r["IPAddress"]) for r in snap["addresses"] if int(r["InterfaceIndex"])==i]
+        if not addr or any(not _private_or_local(f"{ip}/{ip.max_prefixlen}") for ip in addr):return False,"address"
+        dns=[r for r in snap["dns"] if int(r["InterfaceIndex"])==i and r["ServerAddresses"]]
+        for row in dns:
+            # Microsoft documents these three legacy well-known IPv6 DNS
+            # defaults. They can be real DNS if routed; only ignore the exact
+            # trio when no interface route covers any of these addresses.
+            addresses={ipaddress.ip_address(str(v).split("%",1)[0]) for v in row["ServerAddresses"]}
+            if str(row["AddressFamily"]) not in ("IPv6","23") or addresses!=_LEGACY_DNS or any(ip.version==6 and ip in ipaddress.ip_network(r["DestinationPrefix"],strict=False) for ip in addresses for r in routes):return False,"dns"
+        return True,"host_only"
+    except (KeyError,ValueError,TypeError):return False,"unknown"
+def ignored_adapters(snap):
+    try:return [_adapter_row(a) for a in snap["adapters"] if a["Status"]=="Up" and _host_only_evidence(snap,a)[0]]
+    except (KeyError,ValueError,TypeError):return []
+
 def conflict_details(snap):
     """Fixed hard categories + local-only soft evidence. Unknown fails closed."""
     hard=[];soft=[];physical_alias=None;physical_index=None
@@ -108,7 +137,7 @@ def conflict_details(snap):
     try:
         checks["admin"]=snap["admin"] is True;checks["proxy_clear"]=snap["proxy"] is False
         active=[a for a in snap["adapters"] if a["Status"]=="Up"]
-        physical={int(a["InterfaceIndex"]):a for a in active if a["HardwareInterface"] is True}
+        physical={int(a["InterfaceIndex"]):a for a in active if a["HardwareInterface"] is True and not _VBOX_DESCRIPTION.fullmatch(str(a.get("InterfaceDescription","")))}
         defaults=[r for r in snap["routes"] if r["DestinationPrefix"] in ("0.0.0.0/0","::/0")]
         ipv4={int(r["InterfaceIndex"]) for r in defaults if r["DestinationPrefix"]=="0.0.0.0/0"}
         all_defaults={int(r["InterfaceIndex"]) for r in defaults}
@@ -122,14 +151,19 @@ def conflict_details(snap):
         split={int(r["InterfaceIndex"]) for r in snap["routes"] if r["DestinationPrefix"] in ("0.0.0.0/1","128.0.0.0/1","::/1","8000::/1")}
         for i in sorted(split):hard.append({"kind":"split_route","index":i})
         for a in active:
-            if a["HardwareInterface"] is True:continue
+            if a["HardwareInterface"] is True and not _VBOX_DESCRIPTION.fullmatch(str(a.get("InterfaceDescription",""))):continue
             i=int(a["InterfaceIndex"])
             routes=[r for r in snap["routes"] if int(r["InterfaceIndex"])==i]
             dns=any(int(r["InterfaceIndex"])==i and r["ServerAddresses"] for r in snap["dns"])
+            benign,why=_host_only_evidence(snap,a)
+            if benign:continue
             # No public route, split, or DNS server allowed on a nonphysical
             # active adapter; those indicate actual interference.
             if i in all_defaults or i in split or dns or any(not _private_or_local(r["DestinationPrefix"]) for r in routes):
-                hard.append({**_adapter_row(a),"kind":"adapter_route"})
+                cause="default_route" if i in all_defaults else "split_route" if i in split else "dns" if dns else "public_route"
+                hard.append({**_adapter_row(a),"kind":"adapter_route","reason":cause})
+            elif _VBOX_DESCRIPTION.fullmatch(str(a.get("InterfaceDescription",""))) and why in ("identity","forwarding","unknown","route","address"):
+                hard.append({**_adapter_row(a),"kind":"adapter_route","reason":why})
             elif routes or not str(a.get("InterfaceDescription","")).casefold().startswith("wan miniport"):
                 row=_adapter_row(a)
                 if not re.fullmatch(r"\{?[0-9a-fA-F-]{36}\}?",row["guid"]):hard.append({**row,"kind":"adapter_unknown"})
@@ -164,25 +198,30 @@ def assess(snap):
 def soft_identity(soft):
     return tuple(sorted((x["kind"],str(x.get("pid",x.get("index"))),x.get("name",x.get("alias","")),x.get("started",""),x.get("description",""),x.get("guid","")) for x in soft))
 
-def physical_binding(snap):
+def physical_binding_details(snap):
     """Only one proven physical egress and strong-host mode in both families."""
     checks,_,hard,_,alias,index=conflict_details(snap)
-    if hard or not alias or not isinstance(alias,str) or len(alias)>120 or any(ord(c)<32 or ord(c)==127 for c in alias):return None
+    if hard or not alias:return None,"network_conflict"
+    if not isinstance(alias,str) or len(alias)>120 or any(ord(c)<32 or ord(c)==127 for c in alias):return None,"alias"
     try:
         entries=[r for r in snap["interfaces"] if int(r["InterfaceIndex"])==index]
-        # PowerShell enum values may serialize as numeric (Disabled=0);
-        # accept only explicit Disabled, not missing/default truthiness.
-        def disabled(value):return value=="Disabled" or type(value) is int and value==0
         families={str(r["AddressFamily"]):r for r in entries}
         v4=families.get("IPv4") or families.get("2");v6=families.get("IPv6") or families.get("23")
-        if not v4 or not v6 or any(not disabled(r["WeakHostSend"]) or not disabled(r["Forwarding"]) or r["InterfaceAlias"]!=alias for r in (v4,v6)):return None
+        if not v4:return None,"ipv4_missing"
+        if not v6:return None,"ipv6_missing"
+        if any(r["InterfaceAlias"]!=alias for r in (v4,v6)):return None,"alias"
+        for label,row in (("ipv4",v4),("ipv6",v6)):
+            if not _disabled(row["WeakHostSend"]):return None,label+"_weak_host_send"
+            if not _disabled(row["Forwarding"]):return None,label+"_forwarding"
         adapter=next(a for a in snap["adapters"] if int(a["InterfaceIndex"])==index)
         guid=str(adapter["InterfaceGuid"])
-        if not re.fullmatch(r"\{?[0-9a-fA-F-]{36}\}?",guid):return None
+        if not re.fullmatch(r"\{?[0-9a-fA-F-]{36}\}?",guid):return None,"adapter_identity"
         addresses=tuple(sorted((str(ipaddress.ip_address(a["IPAddress"])),int(a["PrefixLength"])) for a in snap["addresses"] if int(a["InterfaceIndex"])==index and a.get("AddressState") in ("Preferred",4)))
-        if not any(":" not in addr for addr,_ in addresses):return None
-        return {"alias":alias,"index":index,"guid":guid,"addresses":addresses,"ipv6":any(r["DestinationPrefix"]=="::/0" and int(r["InterfaceIndex"])==index for r in snap["routes"])}
-    except (KeyError,ValueError,TypeError):return None
+        if not any(":" not in addr for addr,_ in addresses):return None,"ipv4_address"
+        return {"alias":alias,"index":index,"guid":guid,"addresses":addresses,"ipv6":any(r["DestinationPrefix"]=="::/0" and int(r["InterfaceIndex"])==index for r in snap["routes"])},"ready"
+    except (KeyError,ValueError,TypeError,StopIteration):return None,"unknown"
+
+def physical_binding(snap):return physical_binding_details(snap)[0]
 
 def close_gui_conflict(pid,name,started,owned_pids=()):
     """Request WM_CLOSE only for a matching, revalidated interactive VPN GUI."""
