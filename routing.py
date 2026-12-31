@@ -817,8 +817,61 @@ def validate_rule(r):
     try:priority=max(-9999,min(9999,int(r.get("priority",100))))
     except Exception:raise UserError("Приоритет должен быть числом")
     return {"id":str(r.get("id") or uuid.uuid4().hex),"type":typ,"value":value,"group":target,"priority":priority,"enabled":bool(r.get("enabled",True))}
-def compile_config(state,mixed,controller,secret,probe_ports=None):
-    nodes={k:n for k,n in all_nodes(state).items() if not n.get("excluded")}; rules=list(LAN); policies=[]
+# Fixed public DNS-over-HTTPS endpoints. No plaintext fallback, arbitrary
+# provider URL, certificate bypass, fake-IP persistence or OS DNS setter.
+TUN_DNS={
+    "cloudflare":["https://1.1.1.1/dns-query","https://1.0.0.1/dns-query"],
+    "quad9":["https://9.9.9.9/dns-query","https://149.112.112.112/dns-query"],
+}
+def encrypted_node(node):
+    """Conservative explicit transport allowlist for system capture."""
+    if not isinstance(node,dict):return False
+    c=node.get("config",{});typ=c.get("type")
+    if c.get("skip-cert-verify") not in (None,False):return False
+    if c.get("xhttp-opts",{}).get("download-settings",{}).get("skip-cert-verify") not in (None,False):return False
+    if typ in ("vless","vmess","http","socks5"):
+        return c.get("tls") is True and c.get("xhttp-opts",{}).get("download-settings",{}).get("tls") is not False
+    if typ in ("trojan","hysteria2","tuic","anytls"):
+        return c.get("tls") is not False
+    if typ=="ss":
+        return c.get("cipher") in {"aes-128-gcm","aes-192-gcm","aes-256-gcm","chacha20-ietf-poly1305","xchacha20-ietf-poly1305","2022-blake3-aes-128-gcm","2022-blake3-aes-256-gcm","2022-blake3-chacha20-poly1305"} and not c.get("plugin-opts",{}).get("skip-cert-verify")
+    return False
+
+def tun_snapshot(snapshot,routes,healthy):
+    """Exclude unsecured candidates, including probe or automatic selection.
+    Critical/default groups must use recently verified encryption or explicit
+    DIRECT/block. Other unavailable groups remain REJECT until a later check.
+    """
+    snap=deepcopy(snapshot)
+    for sub in snap["subs"]:
+        for node in sub["nodes"]:
+            if not encrypted_node(node):node["excluded"]=True
+    nodes=all_nodes(snap)
+    blocked=[];degraded=[]
+    for g,group in snap["groups"].items():
+        opts=allowed(group,nodes,g);cur=routes.get(g,"REJECT")
+        direct_ok=cur=="DIRECT" and "DIRECT" in opts and (group["mode"]=="direct" or group["mode"] in ("direct_first","vpn_first")) and (g not in SENSITIVE|{"default"} or group.get("allow_direct"))
+        # Explicit direct rule for sensitive/default must be enabled in policy;
+        # non-sensitive default DIRECT presets are user-visible split policies.
+        if group["mode"]=="block":selected="REJECT"
+        elif direct_ok:selected="DIRECT"
+        elif cur in nodes and cur in opts and encrypted_node(nodes[cur]) and not nodes[cur].get("excluded") and healthy(g,cur):
+            selected=cur
+        else:
+            selected="REJECT"
+            if g in SENSITIVE|{"default"}:blocked.append(g)
+            else:degraded.append(g)
+        # Keep fixed policies fail-closed if unusable. Compiler must not use a
+        # stale pin to override the selected REJECT.
+        if selected=="REJECT" and group.get("pin") and group["mode"]!="fixed":group["pin"]=""
+        if selected!="REJECT" and group.get("pin") and group["pin"]!=selected:group["pin"]=""
+        group["selected"]=selected
+    return snap,blocked,degraded
+
+def compile_config(state,mixed,controller,secret,probe_ports=None,*,tun_dns=None,tun_device=None):
+    if tun_dns is not None and (tun_dns not in TUN_DNS or not isinstance(tun_device,str) or not re.fullmatch(r"SmartRoute-[0-9a-f]{8}",tun_device)):
+        raise UserError("Некорректный профиль TUN.")
+    nodes={k:n for k,n in all_nodes(state).items() if not n.get("excluded") and (tun_dns is None or encrypted_node(n))}; rules=list(LAN); policies=[]
     for r in sorted(state["rules"],key=lambda x:x["priority"]):
         if not r["enabled"]:continue
         if r["type"] in ("GEOIP","GEOSITE") and not state["settings"]["geo"]:continue
@@ -834,9 +887,10 @@ def compile_config(state,mixed,controller,secret,probe_ports=None):
     rules.append("MATCH,SR-default")
     for g in META:
         group=state["groups"][g]; opts=allowed(group,nodes,g)
-        selected=group.get("pin") or group.get("selected")
+        selected=(group.get("selected") if tun_dns is not None else group.get("pin") or group.get("selected"))
         # No untested VPN when starting: reject until verified or manually selected.
-        default=selected if selected in opts else ("DIRECT" if opts[0]=="DIRECT" else "REJECT")
+        default=selected if selected in opts else ("DIRECT" if opts[0]=="DIRECT" and tun_dns is None else "REJECT")
+        if tun_dns is not None and default=="REJECT" and "REJECT" not in opts:opts.append("REJECT")
         policies.append({"name":group_name(g),"type":"select","proxies":opts,"default-selected":default})
     probe_ports=probe_ports or [controller+101+i for i in range(4)]
     listeners=[]
@@ -844,7 +898,20 @@ def compile_config(state,mixed,controller,secret,probe_ports=None):
         group=f"SR-probe-{i}"
         policies.append({"name":group,"type":"select","proxies":["REJECT","DIRECT"]+list(nodes),"default-selected":"REJECT"})
         listeners.append({"name":group,"type":"mixed","port":port,"listen":"127.0.0.1","udp":False,"proxy":group,"users":[{"username":"smartroute","password":secret}]})
-    return {"listeners":listeners,"mixed-port":mixed,"bind-address":"127.0.0.1","allow-lan":False,"mode":"rule","log-level":"silent","external-controller":f"127.0.0.1:{controller}","secret":secret,"tun":{"enable":False},"dns":{"enable":False},"profile":{"store-selected":False,"store-fake-ip":False},"find-process-mode":"strict","geodata-mode":True,"proxies":[n["config"] for n in nodes.values()],"proxy-groups":policies,"rules":rules}
+    cfg={"listeners":listeners,"mixed-port":mixed,"bind-address":"127.0.0.1","allow-lan":False,"mode":"rule","log-level":"silent","external-controller":f"127.0.0.1:{controller}","secret":secret,"tun":{"enable":False},"dns":{"enable":False},"profile":{"store-selected":False,"store-fake-ip":False},"find-process-mode":"strict","geodata-mode":True,"proxies":[n["config"] for n in nodes.values()],"proxy-groups":policies,"rules":rules}
+    if tun_dns is not None:
+        doh=TUN_DNS[tun_dns]
+        cfg.update(ipv6=True,tun={"enable":True,"device":tun_device,"stack":"mixed",
+            "auto-route":True,"auto-detect-interface":True,"strict-route":True,
+            "dns-mode":"hijack","dns-hijack":["any:53","tcp://any:53"],
+            "inet6-address":["fdfe:dcba:9876::1/126"],
+            "route-address":["0.0.0.0/1","128.0.0.0/1","::/1","8000::/1"]},
+            dns={"enable":True,"ipv6":True,"enhanced-mode":"redir-host","respect-rules":False,
+                "use-hosts":True,"use-system-hosts":True,"prefer-h3":False,
+                "default-nameserver":list(doh),"nameserver":list(doh),"proxy-server-nameserver":list(doh)},
+            sniffer={"enable":True,"force-dns-mapping":True,"parse-pure-ip":True,
+                "override-destination":False,"sniff":{"HTTP":{"ports":[80,"8080-8880"]},"TLS":{"ports":[443,"8443"]},"QUIC":{"ports":[443,8443]}}})
+    return cfg
 def score(history,mode):
     known=[h for h in history if h["status"] in ("ok","fail")]
     if not known or known[0]["status"]!="ok":return -1

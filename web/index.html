@@ -11,16 +11,16 @@
   <aside class="sidebar">
     <div class="brand"><div class="logo" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M7 25 25 7M7 8h7l-4 4M18 25h7v-7" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="7" cy="25" r="3" fill="currentColor"/><circle cx="25" cy="7" r="3" fill="currentColor"/></svg></div><div>SmartRoute<small>МАРШРУТИЗАЦИЯ</small></div></div>
     <nav id="nav" aria-label="Разделы SmartRoute"></nav>
-    <div class="sidefoot"><div class="isolation-label"><span class="dot amber"></span><div><b>Изолированный режим</b><small>Windows · Mihomo</small></div></div><button id="theme" class="ghost" type="button">☀ Светлая тема</button><button id="exit" class="ghost" type="button">⏻ Выход</button></div>
+    <div class="sidefoot"><div class="isolation-label"><span id="mode-dot" class="dot amber"></span><div><b id="mode-label">Изолированный режим</b><small>Windows · Mihomo</small></div></div><button id="theme" class="ghost" type="button">☀ Светлая тема</button><button id="exit" class="ghost" type="button">⏻ Выход</button></div>
   </aside>
   <main>
     <header class="topbar"><div><div class="eyebrow">РАБОЧЕЕ ПРОСТРАНСТВО / SMARTROUTE</div><h1 id="page-title">Обзор</h1></div><div id="pill" class="pill" role="status">Подключение…</div></header>
     <div id="notice" role="status" aria-live="polite"></div>
-    <section class="isolation-banner"><span class="isolation-icon" aria-hidden="true">⌁</span><div><b>Тестовая среда — действующий VPN-клиент продолжает работать</b><span>SmartRoute не меняет TUN, DNS, системный прокси и текущие приложения. DIRECT в этом ядре не гарантирует обход действующего VPN-клиента с TUN.</span></div></section>
+    <section id="mode-banner" class="isolation-banner"><span class="isolation-icon" aria-hidden="true">⌁</span><div><b id="mode-heading">Изолированный режим</b><span id="mode-description">SmartRoute не меняет TUN, DNS или системный прокси. DIRECT в этом режиме не гарантирует обход действующего VPN-клиента с TUN.</span></div></section>
     <section id="update-banner" class="update-banner" aria-live="polite" hidden></section>
     <section id="operation" class="operation" aria-live="polite" hidden></section>
     <div id="view"><div class="empty">Загружаем настройки…</div></div>
-    <footer><span id="version">SmartRoute 0.1.6</span> · Только локальный backend · <span id="clock"></span></footer>
+    <footer><span id="version">SmartRoute 0.2.0</span> · Только локальный backend · <span id="clock"></span></footer>
   </main>
   <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
     <h2 id="confirm-title">Подтверждение</h2>

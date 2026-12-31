@@ -1,7 +1,7 @@
-"""Isolated Mihomo process: no TUN, registry, DNS or system-proxy writes."""
+"""Owned Mihomo process: isolated by default; optional explicit Windows TUN."""
 import base64, contextlib, ctypes, hashlib, http.client, io, json, os, platform, queue, re, secrets, socket, ssl, subprocess, tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile
 from pathlib import Path
-from routing import UserError
+from routing import UserError,TUN_DNS,encrypted_node
 
 VERSION="v1.19.36"
 ASSETS={
@@ -67,6 +67,11 @@ def prepare_exe(root):
     exe=root/"mihomo.exe"
     if not exe.exists() or hashlib.sha256(exe.read_bytes()).digest()!=hashlib.sha256(data).digest():atom(exe,data)
     return exe
+def core_env():
+    # Upstream supports CLASH_OVERRIDE_*, CLASH_CONFIG_STRING and post-up/down
+    # script environment variables. Never inherit those into an owned core,
+    # particularly an administrator process.
+    return {k:v for k,v in os.environ.items() if not k.upper().startswith(("CLASH_","MIHOMO_","SKIP_SYSTEM_IPV6_CHECK"))}
 def free_port(preferred):
     for port in range(preferred,preferred+100):
         if port==8766:continue
@@ -98,7 +103,7 @@ class Core:
     def __init__(self,root,exe_override=None):
         self.root=Path(root);self.root.mkdir(parents=True,exist_ok=True);self.runtime=self.root/"runtime";self.runtime.mkdir(exist_ok=True)
         for filename in ("live.json","candidate.json"):(self.runtime/filename).unlink(missing_ok=True)
-        self.exe_override=exe_override; self.proc=None;self.job=None;self.config=None;self.mixed=None;self.controller=None;self.secret=None;self.probe_slots=queue.Queue();self.last_error=None
+        self.exe_override=exe_override; self.proc=None;self.job=None;self.config=None;self.mixed=None;self.controller=None;self.secret=None;self.probe_slots=queue.Queue();self.last_error=None;self.tun_attempted=False;self.tun_cleanup_ack=None
         self.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
     @property
     def running(self):return self.proc is not None and self.proc.poll() is None
@@ -120,7 +125,7 @@ class Core:
         self.last_error=None
         try:
             exe=self.executable();atom(p,json.dumps(config,ensure_ascii=False).encode())
-            result=subprocess.run([str(exe),"-t","-d",str(self.runtime),"-f",str(p)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=30,creationflags=0x08000000 if os.name=="nt" else 0)
+            result=subprocess.run([str(exe),"-t","-d",str(self.runtime),"-f",str(p)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=30,env=core_env(),creationflags=0x08000000 if os.name=="nt" else 0)
             if result.returncode:
                 # Official core's raw error can include server addresses/passwords. Keep only
                 # known opaque IDs and a small set of static categories; never return stdout.
@@ -143,15 +148,38 @@ class Core:
             raise UserError("Не удалось проверить конфигурацию Mihomo")
         finally:p.unlink(missing_ok=True)
     def start(self,config):
+        self._start(config,False)
+    def start_tun(self,config):
+        if os.name!="nt" or self.exe_override is not None:raise UserError("TUN требует официального ядра Windows.")
+        tun=config.get("tun",{});dns=config.get("dns",{})
+        if not (tun.get("enable") is True and tun.get("auto-route") is True and tun.get("strict-route") is True
+                and tun.get("auto-detect-interface") is True and tun.get("dns-mode")=="hijack"
+                and set(tun.get("dns-hijack",[]))=={"any:53","tcp://any:53"}
+                and re.fullmatch(r"SmartRoute-[0-9a-f]{8}",tun.get("device",""))
+                and config.get("ipv6") is True and dns.get("ipv6") is True and dns.get("enable") is True
+                and dns.get("enhanced-mode")=="redir-host" and not dns.get("listen")
+                and any(all(dns.get(k)==urls for k in ("nameserver","default-nameserver","proxy-server-nameserver")) for urls in TUN_DNS.values())
+                and not dns.get("fallback") and not dns.get("nameserver-policy")
+                and all(encrypted_node({"config":n}) for n in config.get("proxies",[]))):
+            raise UserError("Безопасный профиль TUN не подтверждён.")
+        self._start(config,True)
+    def _start(self,config,system):
         if self.running:raise UserError("Ядро уже работает")
-        # Double-lock isolation independently of the compiler.
-        if config.get("tun",{}).get("enable") is not False or config.get("allow-lan") is not False or config.get("bind-address")!="127.0.0.1" or not config["external-controller"].startswith("127.0.0.1:") or config.get("dns",{}).get("enable") is not False:raise UserError("Изоляция не подтверждена")
+        if config.get("allow-lan") is not False or config.get("bind-address")!="127.0.0.1" or not config["external-controller"].startswith("127.0.0.1:"):
+            raise UserError("Изоляция локальных портов не подтверждена")
+        if not system and (config.get("tun",{}).get("enable") is not False or config.get("dns",{}).get("enable") is not False):
+            raise UserError("Изоляция не подтверждена")
+        self.tun_attempted=False;self.tun_cleanup_ack=None
         if any(l.get("listen")!="127.0.0.1" or l.get("type")!="mixed" or l.get("udp") is not False for l in config.get("listeners",[])):raise UserError("Небезопасный тестовый listener")
         self.validate(config)
         self.mixed=config["mixed-port"];self.controller=int(config["external-controller"].split(":")[-1]);self.secret=config["secret"]
-        exe=self.executable();p=self.runtime/"live.json";atom(p,json.dumps(config,ensure_ascii=False).encode())
+        # Register Job Object before any OS routes/firewall can be installed:
+        # bootstrap controller/listeners/internal DNS with TUN disabled, then
+        # explicitly activate via authenticated PATCH /configs.
+        boot={**config,"tun":{**config["tun"],"enable":False}} if system else config
+        exe=self.executable();p=self.runtime/"live.json";atom(p,json.dumps(boot,ensure_ascii=False).encode())
         try:
-            self.proc=subprocess.Popen([str(exe),"-d",str(self.runtime),"-f",str(p)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=0x08000000 if os.name=="nt" else 0)
+            self.proc=subprocess.Popen([str(exe),"-d",str(self.runtime),"-f",str(p)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=core_env(),creationflags=0x08000000 if os.name=="nt" else 0)
             self.job=win_job(self.proc)
             if os.name=="nt" and not self.job:
                 self._error("startup","job_object_failed");raise UserError("Не удалось создать защищённый Job Object")
@@ -166,9 +194,18 @@ class Core:
                             with socket.create_connection(("127.0.0.1",port),timeout=.3):pass
                         self.config=config;self.probe_slots=queue.Queue()
                         for i,l in enumerate(config.get("listeners",[])):self.probe_slots.put((i,l["port"]))
+                        if system:
+                            self.tun_attempted=True
+                            self.api("/configs","PATCH",{"tun":config["tun"]},timeout=12)
+                            actual=self.api("/configs",timeout=3).get("tun") or {}
+                            if actual.get("enable") is not True or actual.get("device")!=config["tun"]["device"]:
+                                self._error("startup","tun_not_confirmed")
+                                raise UserError("Mihomo не подтвердил запуск TUN.")
                         self.last_error=None
                         return
-                except Exception:time.sleep(.2)
+                except Exception:
+                    if self.tun_attempted:raise
+                    time.sleep(.2)
             exit_code=self.proc.poll() if self.proc else None
             self._error("startup","core_exited" if exit_code is not None else "local_listener_unavailable",exit_code)
             raise UserError("Изолированное ядро не запустилось или порты заняты")
@@ -177,14 +214,26 @@ class Core:
             self.stop();raise
         finally:p.unlink(missing_ok=True)
     def stop(self):
+        # PATCH re-creates/closes the core-managed TUN listener synchronously.
+        # Windows terminate() is not graceful; first ask core to remove its
+        # routes/DNS/firewall, then verify the controller flag before killing.
+        if self.tun_attempted:
+            self.tun_cleanup_ack=False
+            if self.running:
+                try:
+                    self.api("/configs","PATCH",{"tun":{"enable":False}},timeout=10)
+                    self.tun_cleanup_ack=(self.api("/configs",timeout=3).get("tun") or {}).get("enable") is False
+                except Exception:pass
         if self.running:
             self.proc.terminate()
             try:self.proc.wait(4)
             except subprocess.TimeoutExpired:self.proc.kill();self.proc.wait()
         if self.job:
             ctypes.windll.kernel32.CloseHandle(self.job);self.job=None
+        self.tun_attempted=False
         self.proc=None;self.config=None
         for f in ("live.json","candidate.json"):(self.runtime/f).unlink(missing_ok=True)
+        return self.tun_cleanup_ack
     def select(self,g,node):
         path="/proxies/"+urllib.parse.quote("SR-"+g,safe="")
         self.api(path,"PUT",{"name":node})

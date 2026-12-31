@@ -21,7 +21,7 @@ def make_manifest(out, version=None):
         if expected!=[digest,name]:raise RuntimeError("Release digest mismatch: "+name)
         assets.append({"name":name,"state":"uploaded","size":path.stat().st_size,"digest":"sha256:"+digest,
                        "browser_download_url":f"https://github.com/{REPO}/releases/download/{tag}/{name}"})
-    body="SmartRoute "+version+" — Windows x64 portable. Проверка обновлений использует официальный файл релиза с SHA-256 без обязательных REST API запросов. См. CHANGELOG.md."
+    body="SmartRoute "+version+" — Windows x64 portable. Экспериментальный системный TUN/DNS доступен отдельно после проверки готовности; по умолчанию изолированный режим. Не является kill switch. См. CHANGELOG.md."
     published=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     doc={"schema":1,"repo":REPO,"tag_name":tag,"draft":False,"prerelease":False,
          "published_at":published,"body":body,"assets":assets}
