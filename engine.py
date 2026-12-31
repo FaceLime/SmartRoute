@@ -1,9 +1,45 @@
 """Owned Mihomo process: isolated by default; optional explicit Windows TUN."""
 import base64, contextlib, ctypes, hashlib, http.client, io, json, os, platform, queue, re, secrets, socket, ssl, subprocess, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, zipfile
 from pathlib import Path
+from html.parser import HTMLParser
 from routing import UserError,TUN_DNS,encrypted_node,HTTP_RESTRICTED_CODES,probe_evidence
 from xray_convert import XRAY_VERSION,XRAY_ASSETS,validate_xray_node
 from hybrid_tun import bound_bridge,guard_rules
+
+# Cloudflare documents error 1009 as an explicit country/region denial.
+# Only an authenticated HTTPS origin 403 and a precise visible marker qualify.
+# No body/headers are retained or logged, and redirects are never followed.
+# https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1009/
+_REGION_BODY_LIMIT=16*1024
+class _RegionText(HTMLParser):
+    def __init__(self):super().__init__(convert_charrefs=True);self.hidden=0;self.parts=[];self.marker=False
+    def handle_starttag(self,tag,attrs):
+        if tag in ("script","style","template","noscript"):self.hidden+=1
+        if not self.hidden:
+            for k,v in attrs:
+                if k in ("id","class") and v and set(v.split()) & {"cf-error-code","cf-error-details","cf-error-type"}:self.marker=True
+    def handle_endtag(self,tag):
+        if tag in ("script","style","template","noscript") and self.hidden:self.hidden-=1
+    def handle_data(self,data):
+        if not self.hidden:self.parts.append(data)
+def _cloudflare_region_denial(resp,target,timeout):
+    if target.scheme!="https" or resp.status!=403:return False
+    try:
+        if (resp.getheader("Server","").strip().casefold()!="cloudflare" or resp.getheader("Content-Type","").split(";",1)[0].strip().casefold()!="text/html" or resp.getheader("Content-Encoding","identity").strip().casefold() not in ("","identity")):return False
+        size=resp.getheader("Content-Length")
+        if size is not None and (not size.isdigit() or int(size)>_REGION_BODY_LIMIT):return False
+        deadline=time.monotonic()+min(2,max(.1,timeout));body=bytearray()
+        while len(body)<=_REGION_BODY_LIMIT:
+            if time.monotonic()>deadline:return False
+            chunk=resp.read1(min(4096,_REGION_BODY_LIMIT+1-len(body)))
+            if not chunk:break
+            body.extend(chunk)
+        if len(body)>_REGION_BODY_LIMIT or size is not None and len(body)!=int(size) or time.monotonic()>deadline:return False
+        parser=_RegionText();parser.feed(body.decode("utf-8","strict"));parser.close()
+        visible=" ".join(" ".join(parser.parts).casefold().split())
+        if not parser.marker or not re.search(r"\berror\s+1009\b",visible):return False
+        return bool(re.search(r"\baccess denied\s*[:–—-]?\s*country or region banned\b",visible) or re.search(r"\bhas banned the country or region your ip address is in\b.{0,220}\bfrom accessing this website\b",visible))
+    except (OSError,ValueError,TypeError,AttributeError,http.client.HTTPException):return False
 
 VERSION="v1.19.36"
 ASSETS={
@@ -636,7 +672,9 @@ class Core:
             resp=conn.getresponse();delay=max(1,round((time.monotonic()-start)*1000))
             code=resp.status
             if code==407:return outcome("error","local_proxy_auth",delay,code)
-            if code in (403,429,451):return outcome("uncertain","http_access_or_rate_limit",delay,code)
+            if code==451:return outcome("uncertain","http_legal_restriction",delay,code)
+            if code==403 and _cloudflare_region_denial(resp,target,timeout):return outcome("uncertain","http_region_denied",delay,code)
+            if code in (403,429):return outcome("uncertain","http_access_or_rate_limit",delay,code)
             if code>=500:return outcome("fail","unexpected_http_status",delay,code)
             for part in expected.split("/"):
                 bounds=part.split("-")

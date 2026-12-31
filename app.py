@@ -31,13 +31,13 @@ class Store:
     def event(self,msg):
         with self.lock:
             self.db.execute("INSERT INTO events VALUES(?,?)",(time.time(),msg));self.db.execute("DELETE FROM events WHERE rowid NOT IN (SELECT rowid FROM events ORDER BY t DESC LIMIT 1000)");self.db.commit()
-    def record(self,g,n,status,delay,reason=None,http_code=None):
+    def record(self,g,n,status,delay,reason=None,http_code=None,revision=None):
         with self.lock:
-            self.db.execute("INSERT INTO probes(t,g,n,status,delay,reason,http_code,probe_revision) VALUES(?,?,?,?,?,?,?,?)",(time.time(),g,n,status,delay,reason,http_code,PROBE_REVISIONS.get(g,0)))
+            self.db.execute("INSERT INTO probes(t,g,n,status,delay,reason,http_code,probe_revision) VALUES(?,?,?,?,?,?,?,?)",(time.time(),g,n,status,delay,reason,http_code,PROBE_REVISIONS.get(g,0) if revision is None else revision))
             self.db.execute("DELETE FROM probes WHERE t < ?",(time.time()-7*86400,));self.db.commit()
-    def hist(self,g,n):
+    def hist(self,g,n,revision=None):
         with self.lock:
-            return [dict(t=t,status=s,delay=d,reason=r,http_code=c,**probe_evidence({"status":s,"reason":r,"http_code":c})) for t,s,d,r,c in self.db.execute("SELECT t,status,delay,reason,http_code FROM probes WHERE g=? AND n=? AND probe_revision=? ORDER BY t DESC LIMIT 12",(g,n,PROBE_REVISIONS.get(g,0)))]
+            return [dict(t=t,status=s,delay=d,reason=r,http_code=c,**probe_evidence({"status":s,"reason":r,"http_code":c})) for t,s,d,r,c in self.db.execute("SELECT t,status,delay,reason,http_code FROM probes WHERE g=? AND n=? AND probe_revision=? ORDER BY t DESC LIMIT 12",(g,n,PROBE_REVISIONS.get(g,0) if revision is None else revision))]
     def diagnostic(self,action,outcome,**payload):
         # Only program-generated categories/IDs enter this table. Never arbitrary
         # exception messages, user labels, addresses, subscription URLs or config.
@@ -121,7 +121,7 @@ class Service:
         self.diag=None;self.result_status="";self.core_error=None;self.apply_status="none";self.apply_reason="";self.progress=None;self.cancel_check=threading.Event();self.worker=None;self.stop_requested=threading.Event();self.stop_gate=threading.Lock();self.stop_worker=None
         self.tun={"supported":os.name=="nt" and not dev and exe is None,"active":False,"status":"idle","reasons":[],"checks":{},"blocked_groups":[],"degraded_groups":[],"dns":None,"cleanup":"not_run","soft_conflicts":[],"hard_conflicts":[],"can_override":False,"hybrid_requested":False,"hybrid_active":False,"hybrid_ready":False,"binding_reason":"not_checked","binding_family":"not_checked","ipv6_capture":None,"ignored_adapters":[],"xray_schema_count":0,"xray_eligible_count":0,"xray_excluded_count":0,"xray_address_status":"not_checked","xray_address_dns":None,"xray_resolved_count":None,"xray_address_failures":{},"xray_address_blocked_groups":[],"start_phase":"not_started","start_error":None,"route_override_available":False,"conflict_override_available":False,"unverified_groups":[],"rejected_groups":[],"policy_guarded_groups":[],"route_override_active":False,"connect_phase":"idle","connect_attempt":0,"connect_warning":False,"connect_cold_review":False,"connect_dns":None,"connect_hybrid":None,"connect_allow_local_adapter_changes":False,"local_adapter_changes_allowed":False,"local_adapter_warning":False,"local_adapter_warning_count":0,"connect_routes":{"total":0,"done":0,"ok":0,"failed":0,"skipped":0}}
         self.elevation={"available":False,"admin":False,"status":"idle","reason":""};self.elevation_request=None
-        self._tun_review=None;self._tun_review_dns=None;self._tun_route_review=None;self._tun_base_scope=None;self._tun_final_scope=None;self._connect_pins=None;self._connect_cold=None;self._connect_probe_thread=None;self._connect_probe_cancel=threading.Event();self._connect_timing={}
+        self._tun_review=None;self._tun_review_dns=None;self._tun_route_review=None;self._tun_base_scope=None;self._tun_final_scope=None;self._connect_pins=None;self._connect_cold=None;self._connect_probe_thread=None;self._connect_probe_cancel=threading.Event();self._connect_timing={};self.selected_route_check=self._selected_check_state("idle")
         self._tun_preferences=self._load_tun_preferences()
         self._tun_before=None;self._tun_device=None;self._tun_original=None;self._tun_binding=None;self._tun_last_observation=0;self._tun_monitor=None;self._hot_session=None;self._hot_review=None
         self._tun_marker=self.store.path/"tun-recovery.json"
@@ -648,7 +648,7 @@ class Service:
         jobs=jobs[:20]
         if not jobs:return
         session=self._hot_session;attempt=self.tun["connect_attempt"]
-        self.tun["connect_routes"]={"total":len(jobs),"done":0,"ok":0,"failed":0,"limited":0,"service_error":0,"skipped":0}
+        self.tun["connect_routes"]={"total":len(jobs),"done":0,"ok":0,"failed":0,"limited":0,"regional":0,"legal":0,"service_error":0,"skipped":0}
         self._connect_probe_cancel.clear()
         conf=self.active["settings"];parallel=max(1,min(4,int(conf["parallel"])));timeout=max(2,min(8,int(conf["timeout"])));deadline=time.monotonic()+35
         failed=[]
@@ -663,7 +663,7 @@ class Service:
             _,_,url,expect,_,_=META[g]
             try:
                 detail=self.core.probe_detail(node,url,expect,timeout)
-                known={"xray_not_running","probe_slot_unavailable","probe_selector_failed","invalid_target","expected_http_status","http_access_or_rate_limit","local_proxy_auth","unexpected_http_status","tls_certificate","tls_handshake","network_timeout","local_listener_unavailable","proxy_connect_failed","connection_reset","network_error","invalid_http_response","probe_internal_error"}
+                known={"xray_not_running","probe_slot_unavailable","probe_selector_failed","invalid_target","expected_http_status","http_access_or_rate_limit","http_region_denied","http_legal_restriction","local_proxy_auth","unexpected_http_status","tls_certificate","tls_handshake","network_timeout","local_listener_unavailable","proxy_connect_failed","connection_reset","network_error","invalid_http_response","probe_internal_error"}
                 if detail["status"] not in ("ok","fail","uncertain","error") or detail["reason"] not in known:raise ValueError()
             except Exception:detail={"status":"error","delay":None,"reason":"probe_internal_error","http_code":None}
             with self.guard:
@@ -675,12 +675,12 @@ class Service:
                 self.store.diagnostic("tun_connect_repair_probe" if repair else "tun_connect_probe",detail["status"],group=g,node=node,reason=detail["reason"],http_code=detail["http_code"])
                 evidence=probe_evidence(detail)
                 progress=self.tun["connect_routes"];progress["done"]+=1
-                bucket="ok" if ok else "limited" if evidence["service_status"]=="restricted" else "service_error" if evidence["reachability"]=="responded" else "failed"
+                bucket="ok" if ok else "limited" if evidence["service_status"]=="restricted" else "regional" if evidence["service_status"]=="regional_restriction" else "legal" if evidence["service_status"]=="legal_restriction" else "service_error" if evidence["reachability"]=="responded" else "failed"
                 progress[bucket]+=1
                 # Never auto-repair solely because an origin restricted the
                 # probe or returned a service HTTP error. Transport failures
                 # may still trigger the existing guarded protected repair.
-                if not repair and transport_probe_failed(detail):failed.append((g,node))
+                if not repair and (transport_probe_failed(detail) or regional_probe_denied(detail)):failed.append((g,node,"regional_restriction" if regional_probe_denied(detail) else "transport_failure"))
                 return ok
         def alternatives(g,old):
             # Fixed/manual pins, explicit DIRECT/block, and any edited draft
@@ -699,10 +699,13 @@ class Service:
             choices=[n for n in allowed_nodes if n not in ("DIRECT","REJECT",old) and n in pool]
             return sorted(choices,key=lambda n:(-score(self.store.hist(g,n),applied["mode"]),n))[:max(0,min(2,int(conf["candidates"])))]
         def repair(job):
-            g,old=job
+            g,old,trigger=job
             with self.guard:
                 if not current() or time.monotonic()>=deadline:return
                 if self.routes().get(g)!=old:return
+                history=self.store.hist(g,old)
+                if not history or not (regional_probe_denied(history[0]) if trigger=="regional_restriction" else transport_probe_failed(history[0])):return
+                if trigger=="regional_restriction" and time.time()-self.last_change.get(g,0)<conf["cooldown"]:return
                 choices=alternatives(g,old)
             for candidate in choices:
                 with self.guard:
@@ -711,21 +714,24 @@ class Service:
                 if not probe((g,candidate),True):continue
                 with self.guard:
                     if not current() or self.routes().get(g)!=old or candidate not in alternatives(g,old) or not self._healthy_tun(g,candidate):return
+                    history=self.store.hist(g,old)
+                    if not history or not (regional_probe_denied(history[0]) if trigger=="regional_restriction" else transport_probe_failed(history[0])):return
+                    if trigger=="regional_restriction" and time.time()-self.last_change.get(g,0)<conf["cooldown"]:return
                     try:self.core.select(g,candidate)
                     except Exception:
                         # Both old and candidate are protected eligible nodes;
                         # classify exact controller readback, never silently
                         # assume a successful switch or use unreviewed DIRECT.
                         if self.routes().get(g)!=candidate:
-                            self.store.diagnostic("tun_connect_repair","error",group=g,reason="selection_failed");return
+                            self.store.diagnostic("tun_connect_repair","error",group=g,reason="selection_failed",trigger=trigger);return
                     self.active["groups"][g]["selected"]=candidate
                     self.last_change[g]=time.time()
                     if self._hot_review and self._hot_review["group"]==g:self._hot_review=None
-                    self.store.diagnostic("tun_connect_repair","ok",group=g,node=candidate)
+                    self.store.diagnostic("tun_connect_repair","ok",group=g,node=candidate,trigger=trigger)
                     self.event(META[g][1]+": найден доступный защищённый маршрут без перезапуска TUN.")
                     return
             with self.guard:
-                if current() and choices:self.store.diagnostic("tun_connect_repair","unavailable",group=g,reason="no_confirmed_alternative")
+                if current() and choices:self.store.diagnostic("tun_connect_repair","unavailable",group=g,reason="no_confirmed_alternative",trigger=trigger)
         def run():
             with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:list(pool.map(probe,jobs))
             # At most five groups/two additional probes each. Results update
@@ -1239,6 +1245,84 @@ class Service:
                     self.store.save()
             self.store.diagnostic("route_select","ok",group=g,node=node,manual=bool(manual))
             self.event(META[g][1]+": маршрут изменён ("+("DIRECT" if node=="DIRECT" else "REJECT" if node=="REJECT" else node)+")")
+    def _regional_alternatives(self,g,current,measured):
+        if g in {"chatgpt","openai","default"} or not self.tun["active"] or not self._tun_original or not self.active:return []
+        original=self._tun_original["groups"][g];applied=self.active["groups"][g];draft=self.st["groups"][g]
+        if original.get("pin") or original.get("paused") or applied.get("pin") or applied.get("paused") or original["mode"] not in ("vpn","vpn_first","direct_first","latency","stable","region","auto"):return []
+        if any(original.get(k)!=draft.get(k) for k in ("mode","region","pin","allow_direct","paused")):return []
+        if time.time()-self.last_change.get(g,0)<self.active["settings"]["cooldown"]:return []
+        pool=self._hot_pool(g);opts=allowed(applied,all_nodes(self.active),g)
+        return [n for n in measured if n not in (current,"DIRECT","REJECT") and n in pool and n in opts and self._healthy_tun(g,n)]
+    @staticmethod
+    def _selected_check_state(phase,group=None):
+        return {"phase":phase,"group":group,"total":0,"done":0,"skipped":0,"ok":0,"limited":0,"regional":0,"legal":0,"service_error":0,"transport_failed":0,"other_errors":0}
+    def _selected_check_ready(self):
+        if not self.tun["active"] or self.tun["cleanup"]=="uncertain" or not self.core.running or not self.active or not self._hot_session:raise UserError("Проверка выбранных маршрутов доступна при подтверждённом TUN.")
+        if self.shutdown.is_set() or self.stop_requested.is_set() or self.live_update_pending:raise UserError("Запрошена остановка или обновление интерфейса.")
+    def _accept_selected_check(self,group):
+        self._selected_check_ready();self.cancel_check.clear()
+        # Stop any previous background probe repair before this explicitly
+        # read-only batch. Never stop cores or mutate production selectors.
+        self._connect_probe_cancel.set()
+        self.selected_route_check=self._selected_check_state("running",group)
+    def _check_selected_routes(self,group=None):
+        try:
+            with self.guard:
+                self._selected_check_ready();session=self._hot_session;owned=self.core.proc;actual=self.routes()
+                if set(actual)!=set(META):raise UserError("Не подтверждены действующие маршруты.")
+                groups=[group] if group else list(META);self.selected_route_check["total"]=len(groups)
+                jobs=[];timeout=max(2,min(8,int(self.active["settings"]["timeout"])));parallel=max(1,min(4,int(self.active["settings"]["parallel"])))
+                for g in groups:
+                    node=actual[g];policy=self.active["groups"][g]
+                    if node=="DIRECT":
+                        direct=policy["mode"]=="direct" and (g not in SENSITIVE|{"default"} or policy.get("allow_direct") is True) or policy["mode"] in ("direct_first","vpn_first") and policy.get("allow_direct") is True
+                        eligible=direct and node in allowed(policy,all_nodes(self.active),g)
+                    else:eligible=node not in ("REJECT","") and node in self._hot_pool(g) and node in allowed(policy,all_nodes(self.active),g)
+                    if eligible:jobs.append((g,node))
+                    else:self.selected_route_check["skipped"]+=1
+            def current(g,node):
+                return (not self._connect_cancelled() and self.tun["active"] and self.tun["cleanup"]!="uncertain" and self._hot_session==session and self.core.running and self.core.proc is owned and self.routes().get(g)==node)
+            def detail_for(node,url,expect):
+                try:
+                    detail=self.core.probe_detail(node,url,expect,timeout)
+                    known={"xray_not_running","probe_slot_unavailable","probe_selector_failed","invalid_target","expected_http_status","http_access_or_rate_limit","http_region_denied","http_legal_restriction","local_proxy_auth","unexpected_http_status","tls_certificate","tls_handshake","network_timeout","local_listener_unavailable","proxy_connect_failed","connection_reset","network_error","invalid_http_response","probe_internal_error"}
+                    if detail.get("status") not in ("ok","fail","uncertain","error") or detail.get("reason") not in known or detail.get("http_code") is not None and (type(detail["http_code"]) is not int or not 100<=detail["http_code"]<=599) or detail.get("delay") is not None and (type(detail["delay"]) is not int or not 0<=detail["delay"]<=100000):raise ValueError()
+                    if detail["status"]=="ok" and probe_evidence(detail)["service_status"]!="expected_response":raise ValueError()
+                    return detail
+                except Exception:return {"status":"error","delay":None,"reason":"probe_internal_error","http_code":None}
+            def record(g,node,d,revision=None):
+                self.store.record(g,node,d["status"],d["delay"],d["reason"],d["http_code"],revision=revision)
+                self.store.diagnostic("selected_route_probe",d["status"],group=g,node=node,reason=d["reason"],http_code=d["http_code"],scope="api" if revision==CLAUDE_API_PROBE[2] else "primary",**probe_evidence(d))
+            def probe(job):
+                g,node=job
+                with self.guard:
+                    if not current(g,node):self.selected_route_check["skipped"]+=1;return
+                _,_,url,expect,_,_=META[g];detail=detail_for(node,url,expect)
+                with self.guard:
+                    if not current(g,node):self.selected_route_check["skipped"]+=1;return
+                    record(g,node,detail)
+                if g=="anthropic":
+                    with self.guard:
+                        if not current(g,node):self.selected_route_check["skipped"]+=1;return
+                    api=detail_for(node,*CLAUDE_API_PROBE[:2])
+                    with self.guard:
+                        if not current(g,node):self.selected_route_check["skipped"]+=1;return
+                        record(g,node,api,CLAUDE_API_PROBE[2])
+                with self.guard:
+                    evidence=probe_evidence(detail);service=evidence["service_status"]
+                    bucket="ok" if detail["status"]=="ok" else {"restricted":"limited","regional_restriction":"regional","legal_restriction":"legal","service_error":"service_error","unexpected_response":"service_error"}.get(service,"transport_failed" if transport_probe_failed(detail) else "other_errors")
+                    self.selected_route_check["done"]+=1;self.selected_route_check[bucket]+=1
+            with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:list(pool.map(probe,jobs))
+            with self.guard:
+                cancelled=self._connect_cancelled() or self._hot_session!=session or not self.tun["active"]
+                self.selected_route_check["phase"]="cancelled" if cancelled else "done"
+                summary=copy.deepcopy(self.selected_route_check)
+                self.store.diagnostic("selected_route_check","cancelled" if cancelled else "completed",**summary)
+                self.result_status="warning" if cancelled or summary["done"]!=summary["ok"] else "ok"
+            return f'Проверено выбранных маршрутов: {summary["done"]} из {summary["total"]}; пропущено {summary["skipped"]}. Маршруты не изменены.'
+        except Exception:
+            self.selected_route_check["phase"]="cancelled" if self._connect_cancelled() else "failed"
+            raise
     def check(self,only=None,force=False,activate=False,node=None,all_candidates=False):
         with self.guard:
             if self.shutdown.is_set() or self.stop_requested.is_set():raise UserError("Запрошена остановка ядра.")
@@ -1248,7 +1332,7 @@ class Service:
             self.matrix_job=True
             if not force:self.cancel_check.clear()
             snap=copy.deepcopy(self.active)
-            self.progress={"status":"running","done":0,"total":0,"ok":0,"fail":0,"uncertain":0,"error":0,"limited":0,"service_error":0,"responded":0,"transport_failed":0,"other_errors":0,"ambiguous":0,"selected":0,"group":only}
+            self.progress={"status":"running","done":0,"total":0,"ok":0,"fail":0,"uncertain":0,"error":0,"limited":0,"regional":0,"legal":0,"service_error":0,"responded":0,"transport_failed":0,"other_errors":0,"ambiguous":0,"selected":0,"group":only}
         try:
             groups=[only] if only else list(META);nodes=all_nodes(snap);cfg=snap["settings"];routes=self.routes();now=time.time();jobs=[]
             if not routes:raise UserError("Не удалось получить активные маршруты от ядра")
@@ -1287,6 +1371,8 @@ class Service:
                     evidence=probe_evidence(detail)
                     if evidence["reachability"]=="responded":self.progress["responded"]+=1
                     if evidence["service_status"]=="restricted":self.progress["limited"]+=1
+                    elif evidence["service_status"]=="regional_restriction":self.progress["regional"]+=1
+                    elif evidence["service_status"]=="legal_restriction":self.progress["legal"]+=1
                     elif evidence["reachability"]=="responded" and status!="ok":self.progress["service_error"]+=1
                     elif status!="ok":
                         category="transport_failed" if evidence["reachability"]=="transport_failed" else "ambiguous" if status=="uncertain" else "other_errors"
@@ -1306,15 +1392,28 @@ class Service:
                         hist={n:self.store.hist(g,n) for n in opts if n!="REJECT"}
                         current=observed[g]
                         measured=[n for n in opts if n in ("REJECT",current) or tested.get((g,n),{}).get("status")=="ok"]
-                        new=choose(g,active_group,current,measured,hist,cfg,0 if current=="REJECT" else self.last_change.get(g,0),time.time())
+                        latest=hist.get(current,[])
+                        regional=bool(latest and regional_probe_denied(latest[0]))
+                        if latest and probe_evidence(latest[0])["service_status"]=="legal_restriction":new=None
+                        elif regional:
+                            # Never choose DIRECT, even via direct-first, in
+                            # response to an explicit geographic denial.
+                            # Fresh evidence, exact active policy, protected
+                            # eligible candidate and ordinary cooldown only.
+                            candidates=self._regional_alternatives(g,current,measured) if regional_probe_denied(tested.get((g,current),{})) else []
+                            new=max(candidates,key=lambda n:score(hist.get(n,[]),active_group["mode"])) if candidates else None
+                        else:new=choose(g,active_group,current,measured,hist,cfg,0 if current=="REJECT" else self.last_change.get(g,0),time.time())
                         # Explicit manual selection must use a success from this very
                         # check, never a cached or ambiguous route. Periodic auto
                         # also switches only after a recent successful result.
                         if new and new!=current and not (self.tun["active"] and new=="DIRECT" and not (active_group.get("allow_direct") is True and active_group["mode"] in ("direct_first","vpn_first"))) and tested.get((g,new),{}).get("status")=="ok":
-                            try:self.set_route(g,new);self.progress["selected"]+=1
+                            try:
+                                self.set_route(g,new);self.progress["selected"]+=1
+                                trigger="regional_restriction" if regional else "no_active_route" if current in ("REJECT","") else "explicit_policy_preference" if active_group["mode"] in ("direct_first","vpn_first") and (current=="DIRECT" or new=="DIRECT") else "transport_failure" if latest and transport_probe_failed(latest[0]) else "policy_verified_route"
+                                self.store.diagnostic("route_repair","ok",group=g,node=new,trigger=trigger)
                             except Exception:self.event(META[g][1]+": выбор не подтверждён ядром")
                 self.progress["status"]="cancelled" if cancelled else "done"
-                summary={k:self.progress[k] for k in ("done","total","ok","fail","uncertain","error","limited","service_error","responded","transport_failed","other_errors","ambiguous","selected")}
+                summary={k:self.progress[k] for k in ("done","total","ok","fail","uncertain","error","limited","regional","legal","service_error","responded","transport_failed","other_errors","ambiguous","selected")}
                 if force:
                     self.store.diagnostic("route_check","cancelled" if cancelled else "completed",**summary)
                     self.event("Ручная проверка: "+str(summary["done"])+" запросов, успешных "+str(summary["ok"])+", выбрано "+str(summary["selected"]))
@@ -1323,7 +1422,7 @@ class Service:
                     self.result_status="warning" if cancelled or summary["ok"]==0 or summary["error"] else "ok"
                 if not jobs:
                     return prefix+("Нет разрешённых узлов для проверки; примените подписку или измените политику." if force else "Нет новых проверок.")
-                return prefix+f'Проверено {summary["done"]} из {summary["total"]}: ожидаемый HTTP-ответ {summary["ok"]}, ограничение сервиса {summary["limited"]}, другие HTTP-ответы {summary["service_error"]}, ошибки транспорта {summary["transport_failed"]}, прочие ошибки {summary["other_errors"]}, неопределённые {summary["ambiguous"]}, выбрано маршрутов {summary["selected"]}. HTTP-ответ не подтверждает загрузку всей страницы. DIRECT — маршрут ядра, а не доказанный обход действующего VPN-клиента.'
+                return prefix+f'Проверено {summary["done"]} из {summary["total"]}: ожидаемый HTTP-ответ {summary["ok"]}, ограничение сервиса {summary["limited"]}, региональные {summary["regional"]}, правовые {summary["legal"]}, другие HTTP-ответы {summary["service_error"]}, ошибки транспорта {summary["transport_failed"]}, прочие ошибки {summary["other_errors"]}, неопределённые {summary["ambiguous"]}, выбрано маршрутов {summary["selected"]}. HTTP-ответ не подтверждает загрузку всей страницы. DIRECT — маршрут ядра, а не доказанный обход действующего VPN-клиента.'
         except Exception:
             with self.guard:self.progress["status"]="done"
             raise
@@ -1556,13 +1655,14 @@ class Service:
             elif not cell:route_status="unverified"
             else:
                 evidence=probe_evidence(cell)
-                route_status="limited" if evidence["service_status"]=="restricted" else "service_error" if evidence["reachability"]=="responded" and evidence["service_status"]!="expected_response" else {"ok":"healthy","uncertain":"uncertain","fail":"failed","error":"error"}.get(cell["status"],"unverified")
+                route_status="limited" if evidence["service_status"]=="restricted" else evidence["service_status"] if evidence["service_status"] in ("regional_restriction","legal_restriction") else "service_error" if evidence["reachability"]=="responded" and evidence["service_status"]!="expected_response" else {"ok":"healthy","uncertain":"uncertain","fail":"failed","error":"error"}.get(cell["status"],"unverified")
             evidence=probe_evidence(cell) if running and current not in ("","REJECT") and route_status not in ("error","api_error","blocked") else probe_evidence(None)
             pool=self._hot_pool(g,active,st) if hot_available else []
             original_group=original["groups"][g] if original else None
             draft_group=st["groups"][g]
             policy_pending=bool(original_group and (any(draft_group.get(k)!=original_group.get(k) for k in ("mode","region","allow_direct")) or draft_group.get("mode")=="fixed" and draft_group.get("pin")!=original_group.get("pin")))
-            rows.append(dict(id=g,title=title,group=st["groups"][g],options=opts,applied_group=applied_group,applied_options=applied_opts,current=current,cells=cells,url=url,expected=expected,pending=is_pending,route_status=route_status,route_reachability=evidence["reachability"],service_status=evidence["service_status"],hot_options=pool,hot_available=hot_available and "REJECT" in pool,hot_policy_pending=policy_pending,hot_reason="inactive" if not self.tun["active"] else "uncertain" if self.tun["cleanup"]=="uncertain" else "busy" if task or checking else "no_pool" if "REJECT" not in pool else None))
+            api_history=self.store.hist(g,current,revision=CLAUDE_API_PROBE[2]) if g=="anthropic" and running and current not in ("","REJECT") and route_status not in ("error","api_error","blocked") else []
+            rows.append(dict(id=g,title=title,group=st["groups"][g],options=opts,applied_group=applied_group,applied_options=applied_opts,current=current,cells=cells,url=url,expected=expected,pending=is_pending,route_status=route_status,route_reachability=evidence["reachability"],service_status=evidence["service_status"],api_probe=api_history[0] if api_history else None,hot_options=pool,hot_available=hot_available and "REJECT" in pool,hot_policy_pending=policy_pending,hot_reason="inactive" if not self.tun["active"] else "uncertain" if self.tun["cleanup"]=="uncertain" else "busy" if task or checking else "no_pool" if "REJECT" not in pool else None))
         traffic=None
         if running:
             try:
@@ -1572,7 +1672,7 @@ class Service:
         updates=self.updater.snapshot();hot_review=self._hot_review
         return {"version":APP_VERSION,"backend_version":APP_VERSION,"owner_version":APP_VERSION,"ui_version":self.ui_version,
                 "session_protocol":LIVE_SESSION_PROTOCOL,"owner_api":LIVE_OWNER_API,"ui_role":"active" if callable(self.live_update_request) else "legacy",
-                "ui_candidate":False,"live_ui":self._live_ui_state(updates),"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"elevation":{**copy.deepcopy(self.elevation),"recovery_allowed":self._elevation_recovery_allowed()},"stopping":self.stop_requested.is_set(),"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":pending,"pending_status":pending_status,"pending_reason":pending_reason,"tun":copy.deepcopy(self.tun),"tun_preferences":copy.deepcopy(self._tun_preferences),"xray":xray,"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") and (n.get("backend")!="xray" or xray["running"]) for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good")),"updates":updates,"build_type":"portable" if getattr(__import__("sys"),"frozen",False) else "source","data_layout":"portable","migration":self.migration,"data_location":self._data_location(),"apps_inventory":self._inventory_state(st,active,running),"hot_switch":{"available":hot_available,"session":self._hot_session if hot_available else None,"structural_pending":structural_pending,"review":{k:v for k,v in hot_review.items() if k in ("token","session","group","node","reason")} if hot_available and hot_review and time.monotonic()<=hot_review["expires"] and st["groups"][hot_review["group"]]==hot_review["draft_group"] else None}}
+                "ui_candidate":False,"live_ui":self._live_ui_state(updates),"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"elevation":{**copy.deepcopy(self.elevation),"recovery_allowed":self._elevation_recovery_allowed()},"stopping":self.stop_requested.is_set(),"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":pending,"pending_status":pending_status,"pending_reason":pending_reason,"tun":copy.deepcopy(self.tun),"tun_preferences":copy.deepcopy(self._tun_preferences),"xray":xray,"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") and (n.get("backend")!="xray" or xray["running"]) for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good")),"updates":updates,"build_type":"portable" if getattr(__import__("sys"),"frozen",False) else "source","data_layout":"portable","migration":self.migration,"data_location":self._data_location(),"apps_inventory":self._inventory_state(st,active,running),"selected_route_check_supported":True,"selected_route_check":copy.deepcopy(self.selected_route_check),"hot_switch":{"available":hot_available,"session":self._hot_session if hot_available else None,"structural_pending":structural_pending,"review":{k:v for k,v in hot_review.items() if k in ("token","session","group","node","reason")} if hot_available and hot_review and time.monotonic()<=hot_review["expires"] and st["groups"][hot_review["group"]]==hot_review["draft_group"] else None}}
     def diagnostics(self):
         # This export is shareable: it deliberately includes no labels, URLs,
         # addresses, credentials, configuration, process list or Windows routes.
@@ -1587,6 +1687,8 @@ class Service:
             hist=self.store.hist(g,n)
             selectable=n!="REJECT" and (applied_nodes.get(n,{}).get("backend")!="xray" or self.core.bridge.running)
             groups[g]={"route":n,"last_probe":hist[0] if hist else None,**(probe_evidence(hist[0]) if hist and selectable else probe_evidence(None))}
+            if g=="anthropic" and selectable:
+                api_history=self.store.hist(g,n,revision=CLAUDE_API_PROBE[2]);groups[g]["api_probe"]=api_history[0] if api_history else None
         return {"schema":1,"version":APP_VERSION,"backend_version":APP_VERSION,"ui_version":self.ui_version,
                 "live_ui":self._live_ui_state(),"created_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),"platform":{"os":platform.system(),"release":platform.release(),"arch":platform.machine()},"core":{"installed":self.core.installed,"running":running,"api_responding":bool(routes),"version":VERSION if running else None,"isolated":not self.tun["active"],"error":self.core_error},"tun":{**{k:copy.deepcopy(v) for k,v in self.tun.items() if k not in ("soft_conflicts","hard_conflicts","ignored_adapters")},"ignored_adapter_count":len(self.tun["ignored_adapters"]),"soft_conflict_count":len(self.tun["soft_conflicts"]),"hard_conflict_count":len(self.tun["hard_conflicts"]),"hard_conflict_kinds":sorted({x["kind"] for x in self.tun["hard_conflicts"]})},"xray":self._xray_state(),"subscriptions":subs,"configured_nodes":count,"groups":groups,"progress":self.progress,"diagnostic_events":self.store.diagnostic_rows()}
     def _update_result(self,action,version=None):
@@ -1771,6 +1873,10 @@ class Service:
             if not sub or not sub.get("url"):raise UserError("Нет URL для обновления")
             self.schedule("Обновление подписки",lambda:self.import_sub({},sub,True),"subscription_refresh");return
         if a in ("check","pin","unpin") and self.tun["cleanup"]=="uncertain":raise UserError("Сначала восстановите сетевое состояние.")
+        if a=="check_selected_routes":
+            g=d.get("group")
+            if set(d)-{"action","group"} or g is not None and (not isinstance(g,str) or g not in META):raise UserError("Неизвестная группа проверки.")
+            self.schedule("Проверка выбранных маршрутов",lambda:self._check_selected_routes(g),"selected_route_check",lambda:self._accept_selected_check(g));return
         if a=="check":
             g=d.get("group")
             if g is not None and g not in META:raise UserError("Неизвестная группа")
@@ -1784,7 +1890,7 @@ class Service:
             return
         if a=="cancel_check":
             self._connect_probe_cancel.set()
-            if self.matrix_job or self.task=="Проверка доступности":
+            if self.matrix_job or self.task in ("Проверка доступности","Проверка выбранных маршрутов"):
                 self.cancel_check.set();self.store.diagnostic("route_check","cancel_requested")
             return
         if a in ("hot_route","hot_policy"):return self._hot_action(a,d)

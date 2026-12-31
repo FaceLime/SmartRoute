@@ -10,9 +10,9 @@ from test_one_click_qa_028 import make,connect,continuation,observation,wait
 def row(status,reason,code=None):return {'status':status,'reason':reason,'http_code':code,'delay':10 if code else None}
 class EvidenceTests(unittest.TestCase):
     def test_exact_origin_vs_connect_and_auth_and_legacy(self):
-        for code in (401,403,405,429,451):
+        for code in (401,403,405,429):
             v=row('uncertain','http_access_or_rate_limit',code);self.assertEqual(r.probe_evidence(v),{'reachability':'responded','service_status':'restricted'});self.assertFalse(r.transport_probe_failed(v))
-        self.assertEqual(r.probe_evidence(row('ok','expected_http_status',401))['service_status'],'expected_response')
+        self.assertEqual(r.probe_evidence(row('ok','expected_http_status',401))['service_status'],'expected_response');self.assertEqual(r.probe_evidence(row('uncertain','http_legal_restriction',451))['service_status'],'legal_restriction')
         self.assertEqual(r.probe_evidence(row('fail','unexpected_http_status',503)),{'reachability':'responded','service_status':'service_error'})
         self.assertEqual(r.probe_evidence(row('fail','unexpected_http_status',404)),{'reachability':'responded','service_status':'unexpected_response'})
         self.assertTrue(r.transport_probe_failed(row('fail','proxy_connect_failed',403)))

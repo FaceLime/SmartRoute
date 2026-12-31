@@ -20,7 +20,7 @@ PRESETS = [
 ("opencode","OpenCode","https://opencode.ai/","200-399","stable",["opencode.ai"]),
 ("openai","OpenAI API","https://api.openai.com/v1/models","401","stable",["api.openai.com","openai.com"]),
 ("chatgpt","ChatGPT","https://chatgpt.com/","200-399","stable",["chatgpt.com","oaistatic.com","oaiusercontent.com"]),
-("anthropic","Anthropic","https://api.anthropic.com/v1/models","401/400","stable",["anthropic.com","claude.ai"]),
+("anthropic","Anthropic · Claude Web","https://claude.ai/","200-299","stable",["anthropic.com","claude.ai"]),
 ("gemini","Gemini","https://gemini.google.com/","200-399","stable",["gemini.google.com","generativelanguage.googleapis.com","aistudio.google.com"]),
 ("github","GitHub","https://github.com/","200-399","stable",["github.com","githubusercontent.com","githubassets.com"]),
 ("other_ai","Другие AI","https://openrouter.ai/","200-399","stable",["openrouter.ai","deepseek.com","kimi.com","groq.com"]),
@@ -29,7 +29,9 @@ META={row[0]:row for row in PRESETS}
 # Old results from the CDN root/Steam chat root do not measure the corrected
 # public media object/web-chat endpoint. Preserve old SQLite rows, but never
 # use them as current health evidence. Unchanged probes retain revision zero.
-PROBE_REVISIONS={"steam_chat":1,"discord_media":1}
+PROBE_REVISIONS={"steam_chat":1,"discord_media":1,"anthropic":1}
+# Revision zero is still the separate unauthenticated API endpoint evidence.
+CLAUDE_API_PROBE=("https://api.anthropic.com/v1/models","401/400",0)
 SENSITIVE={"opencode","openai","chatgpt","anthropic","gemini","github","other_ai"}
 MODES={"direct","vpn","direct_first","vpn_first","latency","stable","fixed","region","auto","block"}
 LAN=["IP-CIDR,127.0.0.0/8,DIRECT,no-resolve","IP-CIDR,10.0.0.0/8,DIRECT,no-resolve","IP-CIDR,172.16.0.0/12,DIRECT,no-resolve","IP-CIDR,192.168.0.0/16,DIRECT,no-resolve","IP-CIDR,169.254.0.0/16,DIRECT,no-resolve","IP-CIDR6,::1/128,DIRECT,no-resolve","IP-CIDR6,fc00::/7,DIRECT,no-resolve","IP-CIDR6,fe80::/10,DIRECT,no-resolve","DOMAIN,localhost,DIRECT",*[f"DOMAIN-SUFFIX,{s},DIRECT" for s in ("local","lan","home","home.arpa")]]
@@ -1009,6 +1011,8 @@ def probe_evidence(row):
     status,reason,code=row.get("status"),row.get("reason"),row.get("http_code")
     http=type(code) is int and 100<=code<=599 and code!=407
     if http and status=="ok" and reason=="expected_http_status" and code<500 and code not in (403,429,451):return {"reachability":"responded","service_status":"expected_response"}
+    if http and status=="uncertain" and reason=="http_region_denied" and code==403:return {"reachability":"responded","service_status":"regional_restriction"}
+    if http and code==451 and status in ("uncertain","fail") and reason in ("http_legal_restriction","http_access_or_rate_limit","unexpected_http_status"):return {"reachability":"responded","service_status":"legal_restriction"}
     if http and status=="uncertain" and reason=="http_access_or_rate_limit" and code in HTTP_RESTRICTED_CODES:
         return {"reachability":"responded","service_status":"restricted"}
     if http and status=="fail" and reason=="unexpected_http_status":
@@ -1016,8 +1020,10 @@ def probe_evidence(row):
     if status=="fail" and reason in TRANSPORT_FAILURE_REASONS:return {"reachability":"transport_failed","service_status":"unknown"}
     return {"reachability":"unknown","service_status":"unknown"}
 def transport_probe_failed(row):return probe_evidence(row)["reachability"]=="transport_failed"
+def regional_probe_denied(row):return probe_evidence(row)["service_status"]=="regional_restriction"
 def probe_backoff(row):
     evidence=probe_evidence(row)
+    if evidence["service_status"] in ("regional_restriction","legal_restriction"):return 900
     if evidence["service_status"]=="restricted":return 900 if row.get("http_code")==429 else 600
     return 0
 
