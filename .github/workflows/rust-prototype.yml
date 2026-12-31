@@ -1,0 +1,67 @@
+name: Build offline Rust Slint prototype
+on:
+  push:
+    branches: [experiment/rust-slint]
+    paths:
+      - experiments/rust-slint/**
+      - .github/workflows/rust-prototype.yml
+permissions:
+  contents: read
+concurrency:
+  group: sr-rust-prototype
+  cancel-in-progress: true
+jobs:
+  windows-prototype:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Fetch exact experiment revision
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git init .
+          git remote add origin "https://github.com/${env:GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${env:GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Unexpected revision' }
+      - name: Build and verify Windows x64 demo
+        working-directory: experiments/rust-slint
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup show
+          cargo --version
+          rustc --version
+          if (-not (Test-Path Cargo.lock)) { cargo generate-lockfile }
+          cargo test --release --locked --target x86_64-pc-windows-msvc
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          $executables = Get-ChildItem -LiteralPath 'target/x86_64-pc-windows-msvc/release' -File -Filter '*.exe'
+          if ($executables.Count -ne 1) { throw 'Expected exactly one prototype EXE' }
+          $out = New-Item -ItemType Directory -Force -Path 'dist/SmartRoute-Rust-Prototype'
+          Copy-Item -LiteralPath $executables[0].FullName -Destination (Join-Path $out 'SmartRoute-Rust-Prototype.exe')
+          Copy-Item -LiteralPath 'README.md','Cargo.lock','Measure-UI.ps1' -Destination $out
+          Copy-Item -LiteralPath 'LICENSES' -Recurse -Destination $out
+          & (Join-Path $out 'SmartRoute-Rust-Prototype.exe') --self-test
+          py -3.12 collect_notices.py (Join-Path $out 'LICENSES')
+          $hash = (Get-FileHash -LiteralPath (Join-Path $out 'SmartRoute-Rust-Prototype.exe') -Algorithm SHA256).Hash.ToLower()
+          "$hash  SmartRoute-Rust-Prototype.exe" | Out-File (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
+      - name: Compare isolated UI demos on Windows
+        continue-on-error: true
+        working-directory: experiments/rust-slint
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          py -3.12 -m venv .bench-venv
+          $python = '.bench-venv\Scripts\python.exe'
+          & $python -m pip --isolated install --disable-pip-version-check --index-url https://pypi.org/simple "pywebview==6.2.1" "pythonnet==3.2.1" "psutil==7.0.0"
+          & $python benchmark_windows.py --prototype 'dist/SmartRoute-Rust-Prototype/SmartRoute-Rust-Prototype.exe' --output 'dist/SmartRoute-Rust-Prototype/benchmark.json' --runs 3
+      - name: Upload experiment only
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: SmartRoute-Rust-Prototype-Windows-x64
+          path: experiments/rust-slint/dist/SmartRoute-Rust-Prototype/
+          if-no-files-found: error
+          retention-days: 7

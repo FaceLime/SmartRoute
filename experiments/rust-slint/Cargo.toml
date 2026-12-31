@@ -1,0 +1,22 @@
+[package]
+name = "smartroute-slint-prototype"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+description = "Offline native UI experiment for SmartRoute; no network control"
+publish = false
+# Prototype sources are separate from SmartRoute. Select the applicable Slint
+# license before distributing a combined binary; see README.md.
+
+[dependencies]
+slint = { version = "=1.13.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2"] }
+
+[build-dependencies]
+slint-build = { version = "=1.13.1" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
+codegen-units = 1
+panic = "abort"

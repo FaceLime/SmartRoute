@@ -1,0 +1,225 @@
+import { Button, ScrollView, AboutSlint } from "std-widgets.slint";
+
+export struct ServiceData {
+    name: string,
+    symbol: string,
+    route: string,
+    tint: color,
+    status: string,
+    level: int,
+    http: string,
+    sample-time: string,
+}
+component Metric inherits Rectangle {
+    in property <string> caption;
+    in property <string> value;
+    in property <string> note;
+    in property <color> tint: #84e2c1;
+    min-height: 78px;
+    background: #141f2e;
+    border-width: 1px; border-color: #293d51; border-radius: 11px;
+    VerticalLayout {
+        padding: 11px; spacing: 3px;
+        Text { text: root.caption; color: #a4b7ca; font-size: 12px; overflow: elide; }
+        Text { text: root.value; color: root.tint; font-size: 24px; font-weight: 700; }
+        Text { text: root.note; color: #9fb3c7; font-size: 11px; overflow: elide; }
+    }
+}
+component ServiceCard inherits Rectangle {
+    in property <ServiceData> item;
+    property <color> status-color: item.level == 1 ? #79dfbb : item.level == 2 ? #f3c477 : item.level == 3 ? #fa959f : #9cb1c7;
+    min-height: 110px;
+    background: #101a28;
+    border-width: 1px;
+    border-color: item.level == 1 ? #2f6257 : item.level == 2 ? #5c4a32 : item.level == 3 ? #653c45 : #293d51;
+    border-radius: 10px;
+    VerticalLayout {
+        padding: 10px; spacing: 6px;
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle {
+                width: 33px; height: 33px; border-radius: 9px;
+                background: #1d3043; border-color: root.item.tint; border-width: 1px;
+                Text { text: root.item.symbol; font-size: 13px; font-weight: 700; color: root.item.tint; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            VerticalLayout {
+                spacing: 2px;
+                Text { text: root.item.name; font-size: 13px; color: #e9f1fb; font-weight: 650; overflow: elide; }
+                Text { text: root.item.route; font-size: 11px; color: #9eb4c9; overflow: elide; }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Rectangle { width: 6px; height: 6px; border-radius: 3px; background: root.status-color; }
+            Text { text: root.item.status; font-size: 12px; font-weight: 650; color: root.status-color; overflow: elide; }
+        }
+        Rectangle { height: 1px; background: #293d51; }
+        HorizontalLayout {
+            Text { text: root.item.http; color: #a4b7ca; font-size: 11px; }
+            Text { text: root.item.sample-time; color: #e1edf7; font-size: 11px; horizontal-alignment: right; }
+        }
+    }
+}
+component SummaryPill inherits Rectangle {
+    in property <string> caption;
+    in property <int> count;
+    in property <color> tint: #a4b7ca;
+    min-height: 46px; background: #101a28; border-radius: 8px; border-width: 1px; border-color: #293d51;
+    VerticalLayout { padding: 7px; spacing: 1px;
+        Text { text: root.count; color: root.tint; font-size: 18px; font-weight: 700; }
+        Text { text: root.caption; color: #a4b7ca; font-size: 10px; overflow: elide; }
+    }
+}
+export component AppWindow inherits Window {
+    title: "SmartRoute · Native UI Demo";
+    preferred-width: 1280px;
+    preferred-height: 820px;
+    min-width: 740px;
+    min-height: 520px;
+    background: #0c121d;
+    default-font-family: "Segoe UI";
+    default-font-size: 14px;
+    in property <bool> demo-connected;
+    in property <bool> test-running;
+    in property <int> tested;
+    in property <int> eligible: 11;
+    in property <int> expected;
+    in property <int> regional;
+    in property <int> limited;
+    in property <int> legal;
+    in property <int> failures;
+    in property <string> elapsed: "Симуляция ещё не выполнена";
+    in property <[ServiceData]> services;
+    in-out property <int> active-page: 0;
+    callback toggle-demo();
+    callback run-test();
+    HorizontalLayout {
+        spacing: 0px;
+        Rectangle {
+            width: 184px;
+            background: #111a26;
+            border-width: 1px; border-color: #25364a;
+            VerticalLayout {
+                padding: 13px; spacing: 9px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle { width: 36px; height: 36px; background: #183143; border-width: 1px; border-color: #326271; border-radius: 10px;
+                        Text { text: "↗"; color: #84e2c1; font-size: 27px; font-weight: 750; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                    VerticalLayout {
+                        Text { text: "SmartRoute"; color: #eaf1fa; font-size: 17px; font-weight: 750; }
+                        Text { text: "RUST · SLINT"; color: #9bb0c6; font-size: 10px; }
+                    }
+                }
+                Rectangle { height: 1px; background: #283b50; }
+                Text { text: "ЭКСПЕРИМЕНТ"; color: #9bb0c6; font-size: 10px; }
+                Button { text: "Обзор"; checkable: true; checked: root.active-page == 0; clicked => { root.active-page = 0; } }
+                Button { text: "Тест сервисов"; checkable: true; checked: root.active-page == 1; clicked => { root.active-page = 1; } }
+                Button { text: "О прототипе"; checkable: true; checked: root.active-page == 2; clicked => { root.active-page = 2; } }
+                Rectangle { vertical-stretch: 1; }
+                Rectangle {
+                    height: 80px; background: #172534; border-radius: 9px; border-width: 1px; border-color: #2a4057;
+                    VerticalLayout { padding: 9px; spacing: 3px;
+                        Text { text: "●  Офлайн-демо"; color: #f3c477; font-size: 12px; font-weight: 650; }
+                        Text { text: "Никаких VPN, DNS\nили системных действий"; color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            padding: 20px; spacing: 12px;
+            HorizontalLayout {
+                VerticalLayout {
+                    Text { text: "SMARTROUTE / НАТИВНЫЙ ПРОТОТИП"; color: #8faac1; font-size: 10px; }
+                    Text { text: root.active-page == 0 ? "Обзор" : root.active-page == 1 ? "Тест сервисов" : "О прототипе"; color: #edf5fd; font-size: 26px; font-weight: 750; }
+                }
+                Rectangle { width: 128px; height: 31px; border-radius: 15px; background: #252b2a; border-width: 1px; border-color: #5b4a32;
+                    Text { text: "●  ТОЛЬКО ДЕМО"; color: #f3c477; font-size: 11px; font-weight: 650; horizontal-alignment: center; vertical-alignment: center; }
+                }
+            }
+            if root.active-page != 2 : ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 11px; padding-right: 7px;
+                    if root.active-page == 0 : Rectangle {
+                        min-height: 156px; background: #112734; border-color: #34685e; border-width: 1px; border-radius: 13px;
+                        HorizontalLayout {
+                            padding: 17px; spacing: 15px;
+                            VerticalLayout {
+                                spacing: 6px; alignment: center;
+                                Text { text: "●  ЛОКАЛЬНАЯ СИМУЛЯЦИЯ"; color: #81ddbe; font-size: 11px; font-weight: 650; }
+                                Text { text: root.demo-connected ? "Демо-подключение активно" : "Демо не подключено"; font-size: 24px; color: #e8f2f9; font-weight: 700; wrap: word-wrap; }
+                                Text { text: "Переключатель меняет только состояние интерфейса. Трафик и сеть Windows не изменяются."; color: #a4b7ca; font-size: 13px; wrap: word-wrap; }
+                            }
+                            Rectangle {
+                                width: 236px; background: #101a28; border-color: #2c4155; border-width: 1px; border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 12px; spacing: 7px; alignment: center;
+                                    Text { text: root.demo-connected ? "●  Демо включено" : "○  Демо выключено"; color: root.demo-connected ? #84e2c1 : #a4b7ca; font-size: 12px; }
+                                    Button { text: root.demo-connected ? "Отключить демо-TUN" : "Включить демо-TUN"; enabled: !root.test-running; primary: true; clicked => { root.toggle-demo(); } }
+                                    Text { text: "Rust · Slint · без WebView"; color: #9bb0c6; font-size: 11px; wrap: word-wrap; }
+                                }
+                            }
+                        }
+                    }
+                    if root.active-page == 0 : HorizontalLayout {
+                        spacing: 9px;
+                        Metric { caption: "Сервисы"; value: "12"; note: "Демо-карточки"; }
+                        Metric { caption: "VPN-узлы"; value: "3"; note: "Вымышленные"; }
+                        Metric { caption: "Проверено"; value: root.tested + "/" + root.eligible; note: "Только симуляция"; }
+                        Metric { caption: "Трафик"; value: "—"; note: "Не измеряется"; tint: #9bb0c6; }
+                    }
+                    Rectangle {
+                        min-height: 97px; background: #141f2e; border-color: #293d51; border-width: 1px; border-radius: 11px;
+                        VerticalLayout {
+                            padding: 13px; spacing: 7px;
+                            HorizontalLayout {
+                                VerticalLayout {
+                                    Text { text: "Тест выбранных сервисов"; color: #edf5fd; font-size: 18px; font-weight: 700; }
+                                    Text { text: "Заданные примеры HTTP, не реальные сетевые запросы"; color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
+                                }
+                                Button { text: root.test-running ? "Симуляция…" : "Запустить демо-тест"; enabled: root.demo-connected && !root.test-running; primary: true; clicked => { root.run-test(); } }
+                            }
+                            HorizontalLayout {
+                                Text { text: root.elapsed; color: #a4b7ca; font-size: 11px; overflow: elide; }
+                                Text { text: root.tested + " / " + root.eligible; color: #84e2c1; font-size: 11px; horizontal-alignment: right; }
+                            }
+                            Rectangle { height: 5px; background: #293d51; border-radius: 3px;
+                                Rectangle { width: parent.width * root.tested / root.eligible; height: parent.height; border-radius: 3px; background: #79dfbb; }
+                            }
+                        }
+                    }
+                    HorizontalLayout { spacing: 7px;
+                        SummaryPill { caption: "Ожидаемый HTTP"; count: root.expected; tint: #79dfbb; }
+                        SummaryPill { caption: "Регион"; count: root.regional; tint: #f3c477; }
+                        SummaryPill { caption: "HTTP-ограничение"; count: root.limited; tint: #f3c477; }
+                        SummaryPill { caption: "Правовое"; count: root.legal; tint: #f3c477; }
+                        SummaryPill { caption: "Ошибки"; count: root.failures; tint: #fa959f; }
+                    }
+                    if root.width > 1050px && root.services.length >= 12 : VerticalLayout {
+                        spacing: 8px;
+                        for row in 3 : HorizontalLayout { spacing: 8px; for col in 4 : ServiceCard { item: root.services[row*4+col]; } }
+                    }
+                    if root.width <= 1050px && root.services.length >= 12 : VerticalLayout {
+                        spacing: 8px;
+                        for row in 6 : HorizontalLayout { spacing: 8px; for col in 2 : ServiceCard { item: root.services[row*2+col]; } }
+                    }
+                    Text { text: "Все данные вымышлены. Мс на карточках — примеры HTTPS-ответа, не измеренный ping. Региональный, правовой и обычный HTTP-запреты показаны отдельно. REJECT не тестируется."; color: #9fb3c7; font-size: 11px; wrap: word-wrap; }
+                }
+            }
+            if root.active-page == 2 : Rectangle {
+                vertical-stretch: 1; background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 12px;
+                VerticalLayout { padding: 20px; spacing: 14px; alignment: start;
+                    Text { text: "SmartRoute · Native UI Demo"; font-size: 23px; color: #edf5fd; font-weight: 700; }
+                    Text { text: "Отдельный эксперимент Rust + Slint. Интерфейс не присоединяется к рабочему SmartRoute, не читает подписки и не меняет Windows, DNS или сеть."; font-size: 14px; color: #a4b7ca; wrap: word-wrap; }
+                    AboutSlint { preferred-height: 125px; }
+                    Text { text: "Slint 1.13.1 · Winit · software renderer. Лицензии и воспроизводимая сборка описаны в README.md. #MadeWithSlint"; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+                }
+            }
+            HorizontalLayout {
+                Text { text: "Нативный эксперимент · не производственная версия"; color: #8096aa; font-size: 11px; overflow: elide; }
+                Text { text: "0.1.0 DEMO"; color: #8096aa; font-size: 11px; horizontal-alignment: right; }
+            }
+        }
+    }
+}
