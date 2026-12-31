@@ -111,6 +111,11 @@ async function main(){
   // carries the Windows conflict authorization.
   mock.tun={...mock.tun,status:'warning',checks:{...readyChecks,conflicts_clear:false},conflict_override_available:true,route_override_available:false,can_override:true,soft_conflicts:[softFixture]};
   await overrideStart.waitFor();assert(await overrideStart.isEnabled());assert(await tunStart.isDisabled());let previous=initialCalls();await overrideStart.click();await modal.waitFor({state:'visible'});assert((await modal.textContent()).includes('synthetic-vpn-fixture'));assert(!(await modal.textContent()).includes('Будут заблокированы (REJECT)'));await cancelAndAssertNoAction(previous);await confirmMockStart(overrideStart,startPayload(true,false));
+  // Verified local Hyper-V DNS is a reviewable warning, not a blocking adapter.
+  mock.tun={...mock.tun,soft_conflicts:[{kind:'adapter',alias:'vEthernet (WSL (Hyper-V firewall))',index:45,description:'Hyper-V Virtual Ethernet Adapter',status:'Up',reason:'local_dns'}]};
+  await page.getByText('Локальный DNS виртуальной сети: может отвечать за пределами TUN. Можно продолжить после подтверждения.',{exact:true}).waitFor();assert(await overrideStart.isEnabled());assert(await tunStart.isDisabled());
+  assert.equal(await page.getByText('Блокирующие конфликты',{exact:true}).count(),0);
+  previous=initialCalls();await overrideStart.click();await modal.waitFor({state:'visible'});assert((await modal.textContent()).includes('Шифрование этих запросов не подтверждено'));await cancelAndAssertNoAction(previous);await confirmMockStart(overrideStart,startPayload(true,false));
   // Route-only consent names the untested protected and REJECT groups; it
   // must never claim that a group automatically falls back to DIRECT.
   mock.tun={...mock.tun,status:'warning',checks:{...readyChecks,routes_ready:false},conflict_override_available:false,route_override_available:true,can_override:false,soft_conflicts:[],unverified_groups:['opencode'],rejected_groups:['github'],policy_guarded_groups:['default'],blocked_groups:['opencode','github']};

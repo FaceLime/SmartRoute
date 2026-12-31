@@ -104,32 +104,82 @@ def _private_or_local(prefix):
     return any(network.version==n.version and network.subnet_of(n) for n in map(ipaddress.ip_network,local))
 def _disabled(value):return value=="Disabled" or type(value) is int and value==0
 _VBOX_DESCRIPTION=re.compile(r"VirtualBox Host-Only (?:Ethernet|Network) Adapter(?: #\d+)?",re.I)
+_HYPERV_DESCRIPTION=re.compile(r"Hyper-V Virtual Ethernet Adapter(?: #\d+)?",re.I)
+_HYPERV_ALIAS=re.compile(r"vEthernet \(.+\)",re.I)
 _LEGACY_DNS={ipaddress.ip_address(f"fec0:0:0:ffff::{n}") for n in (1,2,3)}
+def _virtual_type(a):
+    description=str(a.get("InterfaceDescription",""))
+    if _VBOX_DESCRIPTION.fullmatch(description):return "vbox"
+    if _HYPERV_DESCRIPTION.fullmatch(description) and _HYPERV_ALIAS.fullmatch(str(a.get("Name",""))):return "hyperv"
+    return None
+
 def _host_only_evidence(snap,a):
-    """Exact adapter identity plus strictly local topology, never a name-only bypass."""
+    """Prove local-only topology; Hyper-V on-link DNS requires explicit review.
+
+    The name/driver alone is NEVER an exemption. In particular a Hyper-V
+    external switch can carry a default route and is not local-only.
+    """
     try:
-        if a["HardwareInterface"] is not False or not _VBOX_DESCRIPTION.fullmatch(a.get("InterfaceDescription","")):return False,"identity"
-        i=int(a["InterfaceIndex"])
-        if not re.fullmatch(r"\{?[0-9a-fA-F-]{36}\}?",str(a["InterfaceGuid"])):return False,"identity"
+        kind=_virtual_type(a)
+        if a["HardwareInterface"] is not False or kind is None:return False,"identity"
+        i=_index(a["InterfaceIndex"])
+        _normalized_guid(a["InterfaceGuid"])
         rows=[r for r in snap["interfaces"] if int(r["InterfaceIndex"])==i]
         families={str(r["AddressFamily"]) for r in rows}
         if not rows or not families.intersection({"IPv4","2"}) or any(not _disabled(r["Forwarding"]) for r in rows):return False,"forwarding"
         routes=[r for r in snap["routes"] if int(r["InterfaceIndex"])==i]
         if not routes or any(not _private_or_local(r["DestinationPrefix"]) or str(r["NextHop"]) not in ("0.0.0.0","::") for r in routes):return False,"route"
-        addr=[ipaddress.ip_address(r["IPAddress"]) for r in snap["addresses"] if int(r["InterfaceIndex"])==i]
+        addr_rows=[r for r in snap["addresses"] if int(r["InterfaceIndex"])==i]
+        addr=[ipaddress.ip_address(r["IPAddress"]) for r in addr_rows]
         if not addr or any(not _private_or_local(f"{ip}/{ip.max_prefixlen}") for ip in addr):return False,"address"
+        networks=[ipaddress.ip_network(r["DestinationPrefix"],strict=False) for r in routes]
+        if any(ipaddress.ip_address(r["NextHop"]).version!=n.version for r,n in zip(routes,networks)):return False,"route"
+        connected=[]
+        if kind=="hyperv":
+            # Use explicit interface-family state and connected address
+            # prefixes, not just "private IP". An arbitrary broad private
+            # route or a remote DNS gateway is not a local VM subnet.
+            by_family={"IPv4":4,"2":4,"IPv6":6,"23":6}
+            if len({by_family.get(str(r["AddressFamily"])) for r in rows})!=len(rows) or any(
+                str(r["AddressFamily"]) not in by_family or r["InterfaceAlias"]!=a["Name"]
+                or not _disabled(r["WeakHostSend"]) for r in rows):return False,"unknown"
+            connected=[ipaddress.ip_network(f'{r["IPAddress"]}/{r["PrefixLength"]}',strict=False)
+                       for r in addr_rows if r.get("AddressState") in ("Preferred",4)]
+            if not any(n.version==4 for n in connected):return False,"address"
+            if any(not _private_or_local(str(n)) for n in connected):return False,"address"
+            link_local=[ipaddress.ip_network(p) for p in ("169.254.0.0/16","224.0.0.0/4","255.255.255.255/32","fe80::/10","ff00::/8")]
+            for n in networks:
+                if not any(n.version==p.version and n.subnet_of(p) for p in connected+link_local):return False,"route"
+            for ip in addr:
+                if not any(by_family[str(r["AddressFamily"])]==ip.version and r.get("ConnectionState")=="Connected" for r in rows):return False,"unknown"
         dns=[r for r in snap["dns"] if int(r["InterfaceIndex"])==i and r["ServerAddresses"]]
+        local_dns=False
         for row in dns:
             # Microsoft documents these three legacy well-known IPv6 DNS
-            # defaults. They can be real DNS if routed; only ignore the exact
-            # trio when no interface route covers any of these addresses.
+            # defaults. Ignore only the exact trio with no covering route.
             addresses={ipaddress.ip_address(str(v).split("%",1)[0]) for v in row["ServerAddresses"]}
-            if str(row["AddressFamily"]) not in ("IPv6","23") or addresses!=_LEGACY_DNS or any(ip.version==6 and ip in ipaddress.ip_network(r["DestinationPrefix"],strict=False) for ip in addresses for r in routes):return False,"dns"
-        return True,"host_only"
-    except (KeyError,ValueError,TypeError):return False,"unknown"
+            if str(row["AddressFamily"]) in ("IPv6","23") and addresses==_LEGACY_DNS and not any(ip.version==n.version and ip in n for ip in addresses for n in networks):continue
+            if kind!="hyperv":return False,"dns"
+            family={"IPv4":4,"2":4,"IPv6":6,"23":6}.get(str(row["AddressFamily"]))
+            if not any(by_family[str(r["AddressFamily"])]==family and r.get("ConnectionState")=="Connected" for r in rows):return False,"dns"
+            if not addresses or any(
+                ip.version!=family or ip.is_unspecified or ip.is_multicast or ip.is_loopback
+                or not any(ip.version==n.version and ip in n for n in connected)
+                or not any(ip.version==n.version and ip in n for n in networks)
+                for ip in addresses):return False,"dns"
+            # DNS may answer outside the VM even on a private subnet. The
+            # existing per-session warning must be accepted, never silently
+            # assume this DNS is captured or encrypted by SmartRoute.
+            local_dns=True
+        return True,"local_dns" if local_dns else "host_only"
+    except (KeyError,ValueError,TypeError,AttributeError):return False,"unknown"
+
 def ignored_adapters(snap):
-    try:return [_adapter_row(a) for a in snap["adapters"] if a["Status"]=="Up" and _host_only_evidence(snap,a)[0]]
+    try:return [_adapter_row(a) for a in snap["adapters"] if a["Status"]=="Up" and _host_only_evidence(snap,a)==(True,"host_only")]
     except (KeyError,ValueError,TypeError):return []
+
+def _verified_local_indices(snap):
+    return {_index(a["InterfaceIndex"]) for a in snap["adapters"] if a["Status"]=="Up" and _host_only_evidence(snap,a)[0]}
 
 def conflict_details(snap):
     """Fixed hard categories + local-only soft evidence. Unknown fails closed."""
@@ -139,7 +189,7 @@ def conflict_details(snap):
     try:
         checks["admin"]=snap["admin"] is True;checks["proxy_clear"]=snap["proxy"] is False
         active=[a for a in snap["adapters"] if a["Status"]=="Up"]
-        physical={int(a["InterfaceIndex"]):a for a in active if a["HardwareInterface"] is True and not _VBOX_DESCRIPTION.fullmatch(str(a.get("InterfaceDescription","")))}
+        physical={int(a["InterfaceIndex"]):a for a in active if a["HardwareInterface"] is True and _virtual_type(a) is None}
         defaults=[r for r in snap["routes"] if r["DestinationPrefix"] in ("0.0.0.0/0","::/0")]
         ipv4={int(r["InterfaceIndex"]) for r in defaults if r["DestinationPrefix"]=="0.0.0.0/0"}
         all_defaults={int(r["InterfaceIndex"]) for r in defaults}
@@ -153,18 +203,20 @@ def conflict_details(snap):
         split={int(r["InterfaceIndex"]) for r in snap["routes"] if r["DestinationPrefix"] in ("0.0.0.0/1","128.0.0.0/1","::/1","8000::/1")}
         for i in sorted(split):hard.append({"kind":"split_route","index":i})
         for a in active:
-            if a["HardwareInterface"] is True and not _VBOX_DESCRIPTION.fullmatch(str(a.get("InterfaceDescription",""))):continue
+            if a["HardwareInterface"] is True and _virtual_type(a) is None:continue
             i=int(a["InterfaceIndex"])
             routes=[r for r in snap["routes"] if int(r["InterfaceIndex"])==i]
             dns=any(int(r["InterfaceIndex"])==i and r["ServerAddresses"] for r in snap["dns"])
             benign,why=_host_only_evidence(snap,a)
-            if benign:continue
+            if benign:
+                if why=="local_dns":soft.append({**_adapter_row(a),"reason":"local_dns"})
+                continue
             # No public route, split, or DNS server allowed on a nonphysical
             # active adapter; those indicate actual interference.
             if i in all_defaults or i in split or dns or any(not _private_or_local(r["DestinationPrefix"]) for r in routes):
-                cause="default_route" if i in all_defaults else "split_route" if i in split else "dns" if dns else "public_route"
+                cause="default_route" if i in all_defaults else "split_route" if i in split else "public_route" if any(not _private_or_local(r["DestinationPrefix"]) for r in routes) else why if _virtual_type(a) and why in ("identity","forwarding","unknown","route","address") else "dns"
                 hard.append({**_adapter_row(a),"kind":"adapter_route","reason":cause})
-            elif _VBOX_DESCRIPTION.fullmatch(str(a.get("InterfaceDescription",""))) and why in ("identity","forwarding","unknown","route","address"):
+            elif _virtual_type(a) and why in ("identity","forwarding","unknown","route","address"):
                 hard.append({**_adapter_row(a),"kind":"adapter_route","reason":why})
             elif routes or not str(a.get("InterfaceDescription","")).casefold().startswith("wan miniport"):
                 row=_adapter_row(a)
@@ -198,7 +250,7 @@ def assess(snap):
     return checks,reasons
 
 def soft_identity(soft):
-    return tuple(sorted((x["kind"],str(x.get("pid",x.get("index"))),x.get("name",x.get("alias","")),x.get("started",""),x.get("description",""),x.get("guid","")) for x in soft))
+    return tuple(sorted((x["kind"],str(x.get("pid",x.get("index"))),x.get("name",x.get("alias","")),x.get("started",""),x.get("description",""),x.get("guid",""),x.get("reason","")) for x in soft))
 
 def _ipv6_local_only(snap):
     """Prove absence of any external IPv6 egress from the full host snapshot.
@@ -209,7 +261,7 @@ def _ipv6_local_only(snap):
     """
     try:
         if not isinstance(snap["routes"],list) or not isinstance(snap["addresses"],list):return False
-        host_only={r["index"] for r in ignored_adapters(snap)}
+        host_only=_verified_local_indices(snap)
         local=[ipaddress.ip_network(n) for n in ("::1/128","::/128","fe80::/10","ff00::/8")]
         ula=ipaddress.ip_network("fc00::/7")
         def permitted(network,index):
@@ -348,7 +400,7 @@ def _require_active_ip_evidence(snap,rows,own_index=None):
         ip=ipaddress.ip_address(address["IPAddress"])
         if local_only and local(ipaddress.ip_network(f"{ip}/{ip.max_prefixlen}",strict=False)):continue
         require(index,"IPv4" if ip.version==4 else "IPv6")
-    host_only={r["index"] for r in ignored_adapters(filtered)}
+    host_only=_verified_local_indices(filtered)
     for dns in filtered["dns"]:
         index=_index(dns["InterfaceIndex"])
         if index not in active or not dns["ServerAddresses"]:continue
@@ -480,7 +532,7 @@ def observation_report(snap,before,device,binding=None):
         report.update(own_forwarding=own_v4,outside_forwarding=outside_forwarding,own_ipv6_forwarding=own_v6)
         foreign_split=any(int(r["InterfaceIndex"])!=index and r["DestinationPrefix"] in ("0.0.0.0/1","128.0.0.0/1","::/1","8000::/1") for r in snap["routes"])
         def defaults(x,omit=None):return {(int(r["InterfaceIndex"]),r["DestinationPrefix"],r["NextHop"]) for r in x["routes"] if r["DestinationPrefix"] in ("0.0.0.0/0","::/0") and int(r["InterfaceIndex"])!=omit}
-        other_virtual=[a for a in snap["adapters"] if a["Status"]=="Up" and a["HardwareInterface"] is not True and int(a["InterfaceIndex"])!=index and not any(int(b["InterfaceIndex"])==int(a["InterfaceIndex"]) and b["Status"]=="Up" for b in before["adapters"])]
+        other_virtual=[a for a in snap["adapters"] if a["Status"]=="Up" and (a["HardwareInterface"] is not True or _virtual_type(a) is not None) and int(a["InterfaceIndex"])!=index and not any(int(b["InterfaceIndex"])==int(a["InterfaceIndex"]) and b["Status"]=="Up" for b in before["adapters"]) and _host_only_evidence(snap,a)!=(True,"host_only")]
         # Pinned sing-tun v0.4.30 tun_windows.go enables forwarding on its
         # own IPv4 IP interface. That is not external IP forwarding.
         # Project ALL owned rows out, recompute the aggregate, and keep an

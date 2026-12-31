@@ -108,5 +108,5 @@ jobs:
             Write-Host "Version $tag already published; not overwriting it."
             exit 0
           }
-          gh release create "$tag" @assets --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --title "SmartRoute $version" --notes "Windows x64 portable release. Download the Portable-Windows ZIP, launch SmartRoute.exe. Live per-service selector switching and compatible group policy application while TUN stays active; existing unrelated connections remain. Explicit DIRECT and unverified-route consent; structural/config changes still require a normal reconnect. Activate the new network owner once to use the feature. See README."
+          gh release create "$tag" @assets --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --title "SmartRoute $version" --notes "Windows x64 portable release. Download the Portable-Windows ZIP, launch SmartRoute.exe. Improved local Hyper-V/WSL virtual-adapter classification. Verified local-only adapters no longer block TUN; local DNS requires session confirmation, real conflicts still block startup. Activate the new network owner once. See README."
           if ($LASTEXITCODE -ne 0) { throw "GitHub release publication failed" }
