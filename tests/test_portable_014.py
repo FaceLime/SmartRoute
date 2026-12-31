@@ -20,7 +20,7 @@ from routing import initial
 from updater import Updater, UpdateError, GITHUB, safe_extract, current_launcher
 from build_release import build, build_portable
 
-NEXT="0.2.4"
+NEXT="0.2.5"
 
 
 def mock_native(folder,version):
@@ -67,7 +67,9 @@ class LayoutTests(unittest.TestCase):
             legacy=Path(d)/"legacy";legacy.mkdir()
             install=legacy/"versions"/"test";install.parent.mkdir();mock_native(install,NEXT)
             with self.assertRaises(PortableError):resolve_data_root(install/"SmartRoute.exe",True,legacy)
-    def test_copy_only_into_empty_data_and_no_legacy_changes(self):
+    def test_blank_data_never_restores_legacy_and_existing_preserved(self):
+        import shutil
+        from portable import legacy_available
         with tempfile.TemporaryDirectory() as d:
             legacy=Path(d)/"legacy";legacy.mkdir()
             (legacy/"instance.lock").write_bytes(b"0")
@@ -76,14 +78,17 @@ class LayoutTests(unittest.TestCase):
                 db.execute("CREATE TABLE sample(value TEXT)");db.execute("INSERT INTO sample VALUES('fixture')")
             previous={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in legacy.iterdir()}
             base=Path(d)/"chosen";base.mkdir();data=base/"data"
-            with instance_lock(data):report=prepare_data_root(data,legacy,dev=True)
-            self.assertEqual(set(report["copied"]),{"settings","history"})
-            self.assertEqual((data/"settings.dpapi").read_bytes(),(legacy/"settings.dpapi").read_bytes())
-            with sqlite3.connect(data/"history.sqlite3") as db:self.assertEqual(db.execute("SELECT value FROM sample").fetchone(),("fixture",))
-            self.assertEqual(previous,{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in legacy.iterdir()})
-            (data/"settings.dpapi").write_text("existing new data")
+            for _ in range(2):
+                with instance_lock(data):report=prepare_data_root(data,legacy,dev=True)
+                self.assertEqual(report["status"],"new");self.assertFalse(report["copied"])
+                self.assertTrue(legacy_available(legacy,data))
+                self.assertFalse((data/"settings.dpapi").exists())
+                self.assertFalse((data/"history.sqlite3").exists())
+                shutil.rmtree(data)
+            data.mkdir();(data/"settings.dpapi").write_text("existing new data")
             with instance_lock(data):self.assertEqual(prepare_data_root(data,legacy,dev=True)["status"],"existing")
             self.assertEqual((data/"settings.dpapi").read_text(),"existing new data")
+            self.assertEqual(previous,{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in legacy.iterdir()})
     @unittest.skipIf(sys.platform=="win32","symlink test does not require developer-mode privileges")
     def test_reparse_rejected_before_lock(self):
         with tempfile.TemporaryDirectory() as d:

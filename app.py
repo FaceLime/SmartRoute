@@ -7,9 +7,9 @@ from updater import Updater, UpdateError, current_launcher, open_launcher, is_re
 from xray_convert import MASK_TYPE_CLASSES
 import tun_windows
 import hybrid_tun
-from portable import legacy_root, resolve_data_root, prepare_data_root, migration_message, validate_data_root
+from portable import legacy_root, resolve_data_root, prepare_data_root, migration_message, validate_data_root, check_data_access, legacy_available, load_legacy_settings, PortableError
 ROOT=Path(getattr(__import__("sys"),"_MEIPASS",Path(__file__).resolve().parent))
-APP_VERSION="0.2.3"
+APP_VERSION="0.2.4"
 LIMITS={"active":(15,3600),"reserve":(60,86400),"inactive":(120,86400),"recover":(30,3600),"timeout":(2,20),"errors":(2,10),"successes":(2,10),"cooldown":(60,3600),"parallel":(1,4),"candidates":(1,8)}
 class Store:
     def __init__(self,path,dev=False):
@@ -114,13 +114,13 @@ $routes=@(Get-NetRoute | Where-Object {$_.DestinationPrefix -in @('0.0.0.0/0',':
     except Exception:raise UserError("Диагностика Windows не завершилась; настройки не менялись")
 class Service:
     def __init__(self,path,dev=False,exe=None,xray_exe=None):
-        self.dev=dev;self.migration=None;self.store=Store(path,dev);self.core=Core(self.store.path/"core",exe,xray_exe);self.guard=threading.RLock()
+        self.dev=dev;self.migration=None;self.legacy_path=None if dev else legacy_root();self.entry_path=Path(getattr(__import__("sys"),"executable",__file__) if getattr(__import__("sys"),"frozen",False) else __file__).resolve();self.store=Store(path,dev);self.core=Core(self.store.path/"core",exe,xray_exe);self.guard=threading.RLock()
         self.active=None;self.matrix_job=False;self.task="";self.result="";self.shutdown=threading.Event();self.last_change={};self.rotate={}; self.last_update={}
         self.diag=None;self.result_status="";self.core_error=None;self.apply_status="none";self.apply_reason="";self.progress=None;self.cancel_check=threading.Event();self.worker=None;self.stop_requested=threading.Event();self.stop_gate=threading.Lock();self.stop_worker=None
-        self.tun={"supported":os.name=="nt" and not dev and exe is None,"active":False,"status":"idle","reasons":[],"checks":{},"blocked_groups":[],"degraded_groups":[],"dns":None,"cleanup":"not_run","soft_conflicts":[],"hard_conflicts":[],"can_override":False,"hybrid_requested":False,"hybrid_active":False,"hybrid_ready":False,"binding_reason":"not_checked","ignored_adapters":[],"xray_schema_count":0,"xray_eligible_count":0,"xray_excluded_count":0}
+        self.tun={"supported":os.name=="nt" and not dev and exe is None,"active":False,"status":"idle","reasons":[],"checks":{},"blocked_groups":[],"degraded_groups":[],"dns":None,"cleanup":"not_run","soft_conflicts":[],"hard_conflicts":[],"can_override":False,"hybrid_requested":False,"hybrid_active":False,"hybrid_ready":False,"binding_reason":"not_checked","binding_family":"not_checked","ipv6_capture":None,"ignored_adapters":[],"xray_schema_count":0,"xray_eligible_count":0,"xray_excluded_count":0}
         self.elevation={"available":False,"admin":False,"status":"idle","reason":""};self.elevation_request=None
         self._tun_review=None
-        self._tun_before=None;self._tun_device=None;self._tun_original=None;self._tun_binding=None;self._tun_last_observation=0
+        self._tun_before=None;self._tun_device=None;self._tun_original=None;self._tun_binding=None;self._tun_last_observation=0;self._tun_monitor=None
         self._tun_marker=self.store.path/"tun-recovery.json"
         if self._tun_marker.exists() or is_reparse(self._tun_marker):
             self.tun.update(status="uncertain",cleanup="uncertain",reasons=["Предыдущий сеанс TUN не подтверждён. Перезагрузите Windows и выполните проверку снова."])
@@ -207,7 +207,7 @@ class Service:
     def _tun_preflight(self,hybrid=False,allow_conflicts=False,review=None):
         if not self.tun["supported"]:raise UserError("TUN доступен только на Windows с официальным ядром.")
         if self.tun["active"] or self._tun_before is not None:raise UserError("Сначала отключите TUN.")
-        self.tun.update(status="checking",reasons=[],checks={},blocked_groups=[],degraded_groups=[],soft_conflicts=[],hard_conflicts=[],can_override=False,hybrid_requested=hybrid,binding_reason="not_checked",ignored_adapters=[])
+        self.tun.update(status="checking",reasons=[],checks={},blocked_groups=[],degraded_groups=[],soft_conflicts=[],hard_conflicts=[],can_override=False,hybrid_requested=hybrid,binding_reason="not_checked",binding_family="not_checked",ipv6_capture=None,ignored_adapters=[])
         try:
             before=tun_windows.read_snapshot(self._owned_pids())
             checks,reasons,hard,soft,_,_=tun_windows.conflict_details(before)
@@ -242,12 +242,13 @@ class Service:
         if hybrid:
             binding,binding_reason=tun_windows.physical_binding_details(before)
             self.tun["binding_reason"]=binding_reason
+            self.tun["binding_family"]=("dual_stack" if binding["ipv6"] else "ipv4_only") if binding is not None else "not_checked"
             if binding is None:
                 hard.append({"kind":"strong_host","reason":binding_reason});checks["conflicts_clear"]=False
                 reasons.append("Не подтверждён единственный физический интерфейс с отключёнными WeakHostSend/Forwarding для IPv4 и IPv6.")
             elif not self.core.bridge.installed:
                 reasons.append("Сначала установите проверенное ядро Xray.")
-            else:hybrid_ids=schema_ids
+            else:hybrid_ids={ident for ident in schema_ids if hybrid_tun.eligible_for_binding(xnodes[ident],binding)}
             if binding is not None and not hybrid_ids:reasons.append("Нет Xray-узлов с подтверждённой схемой гибридного TUN.")
         self.tun.update(hybrid_ready=bool(hybrid and hybrid_ids),xray_eligible_count=len(hybrid_ids),xray_excluded_count=len(xnodes)-len(hybrid_ids),hard_conflicts=hard)
         if not self.core.running or not self.active:
@@ -303,7 +304,7 @@ class Service:
             try:self._tun_marker.unlink(missing_ok=True)
             except OSError:verified=False
         if not live:self._tun_before=None;self._tun_device=None;self._tun_original=None;self._tun_binding=None
-        self.tun.update(active=live,hybrid_active=live and self.tun["hybrid_active"],status="stopped" if verified else "uncertain",cleanup="verified" if verified else "uncertain",reasons=[] if verified else ["Не удалось подтвердить восстановление маршрутов/DNS. "+("Повторите остановку собственного ядра. " if live else "")+"Не включайте другой VPN или TUN до проверки Windows; при необходимости перезагрузите ПК."])
+        self.tun.update(active=live,hybrid_active=live and self.tun["hybrid_active"],ipv6_capture=self.tun["ipv6_capture"] if live else None,status="stopped" if verified else "uncertain",cleanup="verified" if verified else "uncertain",reasons=[] if verified else ["Не удалось подтвердить восстановление маршрутов/DNS. "+("Повторите остановку собственного ядра. " if live else "")+"Не включайте другой VPN или TUN до проверки Windows; при необходимости перезагрузите ПК."])
         self.store.diagnostic("tun_cleanup","ok" if verified else "uncertain",controller_ack=bool(ack),observed=verified)
         self.event("TUN отключён; маршруты и DNS сверены." if verified else "TUN завершён, но восстановление сетевого состояния не подтверждено.")
         return verified
@@ -324,7 +325,7 @@ class Service:
             if blocked or not available_ids or not any(g.get("selected") in available_ids for g in candidate["groups"].values()):
                 self.tun.update(status="blocked",reasons=["Не удалось подготовить безопасные адреса выбранных Xray-узлов. Проверьте DNS и маршруты или отключите гибридный режим."],blocked_groups=sorted(blocked),hybrid_ready=False)
                 raise UserError("TUN не запущен; адреса Xray не подтверждены.")
-            plan={"alias":binding["alias"],"path":str(self.core.bridge.executable().resolve()),"ips":{k:resolved[k] for k in available_ids}}
+            plan={"alias":binding["alias"],"path":str(self.core.bridge.executable().resolve()),"ipv6":binding["ipv6"],"ips":{k:resolved[k] for k in available_ids}}
         cfg=self.validate_snapshot(candidate,tun_dns=dns,tun_device=device,hybrid_plan=plan)
         self.core.validate(cfg)
         # Re-read after validation to reduce time-of-check/time-of-use gap.
@@ -339,7 +340,7 @@ class Service:
             # Crash marker never stores raw snapshot and can never enable TUN.
             atom(self._tun_marker,json.dumps({"boot":fresh["boot"]}).encode())
             self._tun_before=fresh;self._tun_device=device;self._tun_original=original;self._tun_binding=binding
-            self.tun.update(status="starting",dns=dns,cleanup="not_run",hybrid_active=bool(plan))
+            self.tun.update(status="starting",dns=dns,cleanup="not_run",hybrid_active=bool(plan),ipv6_capture=None)
             if plan:
                 self.tun.update(xray_eligible_count=len(plan["ips"]),xray_excluded_count=sum(n.get("backend")=="xray" and not n.get("excluded") for n in all_nodes(original).values())-len(plan["ips"]),degraded_groups=sorted(degraded))
             try:
@@ -347,7 +348,11 @@ class Service:
                 if self.stop_requested.is_set() or self.shutdown.is_set():raise UserError("Запуск отменён.")
                 self.core.start_tun(cfg)
                 if self.stop_requested.is_set() or self.shutdown.is_set():raise UserError("Запуск отменён.")
-                if not tun_windows.wait_observation(lambda s:tun_windows.observed_hybrid(s,fresh,device,binding) if plan else tun_windows.observed_active(s,fresh,device),self._owned_pids()):
+                def confirm_observation(observed):
+                    okay=tun_windows.observed_hybrid(observed,fresh,device,binding) if plan else tun_windows.observed_active(observed,fresh,device)
+                    if okay:self.tun["ipv6_capture"]=tun_windows.observed_ipv6_capture(observed,device)
+                    return okay
+                if not tun_windows.wait_observation(confirm_observation,self._owned_pids()):
                     raise UserError("Windows не подтвердил ожидаемые маршруты и DNS TUN.")
                 actual=self.routes()
                 expected={p["name"][3:]:p["default-selected"] for p in cfg["proxy-groups"] if p["name"][3:] in META}
@@ -368,12 +373,22 @@ class Service:
                         verified_routes=list(pool.map(post_check,selected))
                     if not all(verified_routes) or not self.core.bridge.running:raise UserError("Выбранные Xray-маршруты не подтверждены после включения TUN.")
                     # Verify physical interface/route observation again after traffic.
-                    if not tun_windows.wait_observation(lambda s:tun_windows.observed_hybrid(s,fresh,device,binding),self._owned_pids(),attempts=2):
+                    if not tun_windows.wait_observation(confirm_observation,self._owned_pids(),attempts=2):
                         raise UserError("Физический интерфейс изменился во время проверки Xray.")
                 if self.stop_requested.is_set() or self.shutdown.is_set():raise UserError("Запуск отменён.")
                 self.active=candidate
                 self.tun.update(active=True,status="active",reasons=[])
                 self._tun_last_observation=time.monotonic()
+                if plan and binding and not binding["ipv6"]:
+                    # Keep IPv4-only change detection independent from a long
+                    # automatic probe batch or updater tick.
+                    def watch_ipv4():
+                        while not self.shutdown.wait(5):
+                            with self.guard:
+                                if self._tun_before is not fresh or not self.tun["active"] or self.tun["status"]=="uncertain":return
+                            self._observe_tun_once()
+                    self._tun_monitor=threading.Thread(target=watch_ipv4,name="SmartRoute IPv4-only TUN monitor",daemon=True)
+                    self._tun_monitor.start()
                 self.store.diagnostic("tun_start","ok",dns=dns,hybrid=bool(plan),blocked_groups=self.tun["degraded_groups"])
                 self.event("TUN запущен для системного трафика. Прямые правила и LAN остаются прямыми.")
             except Exception:
@@ -596,6 +611,25 @@ class Service:
             self.result_status="error"
             self.store.diagnostic("xray_runtime","error",reason="xray_exited")
             self.event("Xray неожиданно завершился; собственное ядро остановлено.")
+    def _observe_tun_once(self):
+        # Shared timer/guard prevents duplicate reads by scheduler and the
+        # independent IPv4-only monitor. Stop on newly usable IPv6 egress.
+        with self.guard:
+            if not self.tun["active"] or self.tun["status"]=="uncertain" or self.stop_requested.is_set() or self.shutdown.is_set():return False
+            interval=10 if self.tun["hybrid_active"] and self._tun_binding and not self._tun_binding["ipv6"] else 30
+            if time.monotonic()-self._tun_last_observation<interval:return True
+            self._tun_last_observation=time.monotonic()
+            try:
+                observed=tun_windows.read_snapshot(self._owned_pids())
+                okay=(observed["proxy"] is False and observed["forwarding"] is False and (tun_windows.observed_hybrid(observed,self._tun_before,self._tun_device,self._tun_binding) if self.tun["hybrid_active"] else tun_windows.observed_active(observed,self._tun_before,self._tun_device)))
+            except Exception:okay=False
+            if okay:
+                self.tun["ipv6_capture"]=tun_windows.observed_ipv6_capture(observed,self._tun_device)
+                return True
+            self.cancel_check.set()
+            verified=self._stop_owned();self.tun["reasons"].append("Состояние TUN или сети изменилось; ядро остановлено." if verified else "Состояние TUN или сети изменилось; выполнена попытка остановки, восстановление не подтверждено.")
+            self.store.diagnostic("tun_observation","error")
+            return False
     def loop(self):
         while not self.shutdown.wait(10):
             if not self.dev:self.updater.tick()
@@ -613,18 +647,7 @@ class Service:
                 with self.guard:self._stop_owned()
                 continue
             elif self.tun["status"]=="uncertain":continue
-            elif self.tun["active"] and time.monotonic()-self._tun_last_observation>=30:
-                self._tun_last_observation=time.monotonic()
-                with self.guard:
-                    try:
-                        observed=tun_windows.read_snapshot(self._owned_pids())
-                        okay=(observed["proxy"] is False and observed["forwarding"] is False and (tun_windows.observed_hybrid(observed,self._tun_before,self._tun_device,self._tun_binding) if self.tun["hybrid_active"] else tun_windows.observed_active(observed,self._tun_before,self._tun_device)))
-                    except Exception:okay=False
-                    if not okay:
-                        self.cancel_check.set()
-                        verified=self._stop_owned();self.tun["reasons"].append("Состояние TUN или сети изменилось; ядро остановлено." if verified else "Состояние TUN или сети изменилось; выполнена попытка остановки, восстановление не подтверждено.")
-                        self.store.diagnostic("tun_observation","error")
-                        continue
+            elif self.tun["active"] and not self._observe_tun_once():continue
             if self.task or self.matrix_job:continue
             if self.core.running and self.st["settings"]["auto"]:
                 try:self.check()
@@ -652,6 +675,73 @@ class Service:
             return {"supported":False,"installed":False,"running":False,"version":XRAY_VERSION,"configured_count":count,"active_count":0,"invalid_nodes":[],"error":None,"tun_supported":False}
         running=bridge.running
         return {"supported":os.name=="nt" or bridge.exe_override is not None,"installed":bridge.installed,"running":running,"version":XRAY_VERSION,"configured_count":count,"active_count":bridge.count if running else 0,"invalid_nodes":list(bridge.invalid_nodes),"error":bridge.last_error or ("xray_exited" if bridge.count and not running else None),"tun_supported":bool(self.tun["supported"])}
+    def _legacy_destination_empty(self):
+        default=initial()
+        with self.store.lock:
+            if self.core.running or self.core.bridge.running or self.tun["active"] or self.tun["cleanup"]=="uncertain":return False
+            if any(self.st.get(k)!=default[k] for k in ("subs","groups","rules","settings")):return False
+            last=self.st.get("last_good")
+            return last is None or isinstance(last,dict) and all(last.get(k)==default[k] for k in ("subs","groups","rules","settings"))
+    def _import_legacy(self):
+        if not self._legacy_destination_empty():raise UserError("Импорт старых подписок доступен только в пустой конфигурации с остановленными ядрами.")
+        try:old=load_legacy_settings(self.legacy_path,self.store.path,self.dev)
+        except PortableError as e:raise UserError(str(e)) from None
+        from xray_convert import validate_xray_node
+        subs=[];accepted=0;rejected=0;duplicates=0
+        if len(old["subs"])>100:raise UserError("Старое хранилище превышает допустимый размер.")
+        total=0
+        for source in old["subs"]:
+            if not isinstance(source,dict) or not isinstance(source.get("nodes"),list):raise UserError("Старое хранилище имеет неизвестный формат.")
+            rows=source["nodes"];total+=len(rows)
+            if len(rows)>500 or total>2000:raise UserError("Старое хранилище превышает допустимый размер.")
+            unique={};bad=0;dupe=0;protocols={};backends={"mihomo":0,"xray":0}
+            for previous in rows:
+                try:
+                    if not isinstance(previous,dict):raise ValueError()
+                    if previous.get("backend")=="xray":
+                        outbound=validate_xray_node(previous);ident=previous["id"];proto=previous["protocol"]
+                        node={"id":ident,"backend":"xray","protocol":proto,"outbound":outbound,"config":{"name":ident,"type":proto,"udp":True}}
+                    else:
+                        node=normalize(previous["config"])
+                    node["label"]=safe_label(previous.get("label"),node["id"])
+                    node["excluded"]=previous.get("excluded") is True
+                    if node["id"] in unique:dupe+=1;continue
+                    unique[node["id"]]=node
+                    proto=node["config"]["type"];protocols[proto]=protocols.get(proto,0)+1
+                    backends["xray" if node.get("backend")=="xray" else "mihomo"]+=1
+                except Exception:bad+=1
+            accepted+=len(unique);rejected+=bad;duplicates+=dupe
+            if not unique:continue
+            url=source.get("url","")
+            if not isinstance(url,str) or len(url)>8192: url=""
+            try:
+                parsed=urllib.parse.urlsplit(url)
+                if parsed.scheme!="https" or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:url=""
+            except ValueError:url=""
+            ident=uuid.uuid4().hex
+            report={"format":"JSON","total":len(rows),"accepted":len(unique),"rejected":bad,"duplicates":dupe,
+                    "invalid":bad,"unsupported":0,"insecure":0,"reasons":{"не удалось проверить сохранённый узел":bad} if bad else {},"protocols":protocols,"backends":backends}
+            subs.append({"id":ident,"name":safe_label(source.get("name"),"Старая подписка"),"url":url,"nodes":list(unique.values()),"report":report,"expiry":None,"updated":time.time(),"auto":False})
+        if not subs:raise UserError("В старом хранилище не найдено совместимых подписок. Старые данные сохранены.")
+        with self.store.lock:
+            if self.shutdown.is_set() or self.stop_requested.is_set() or not self._legacy_destination_empty():raise UserError("Конфигурация изменилась. Импорт отменён.")
+            backup=self.st["subs"];self.st["subs"]=subs
+            try:self.store.save()
+            except Exception:self.st["subs"]=backup;raise
+        self.migration={"status":"migrated","copied":["subscriptions"],"skipped":[]}
+        self.apply_status="draft";self.apply_reason=""
+        self.store.diagnostic("legacy_import","ok",accepted=accepted,rejected=rejected,duplicates=duplicates)
+        return f"Из старого хранилища импортировано узлов: {accepted}; отклонено: {rejected}; дубликатов: {duplicates}. Старые данные сохранены. Автозагрузка и ядра не включены."
+    def _data_location(self):
+        # Local authenticated UI only. Diagnostics never calls this method.
+        root=self.store.path.resolve()
+        settings=root/"settings.dpapi"
+        found=legacy_available(self.legacy_path,root)
+        return {"root":str(root),"settings":str(settings),"executable":str(self.entry_path),
+                "portable":not self.dev,"settings_exists":settings.is_file(),
+                "legacy_migration":(self.migration or {}).get("status","not_checked"),
+                "legacy_available":found,"can_import_legacy":bool(found and self._legacy_destination_empty()),
+                "can_open":os.name=="nt" and not self.dev}
     def state(self):
         # Keep UI polling responsive during guarded start/stop/verification.
         # Snapshots are captured under the short store lock, never the long
@@ -694,7 +784,7 @@ class Service:
                 c=self.core.api("/connections",timeout=1)
                 traffic={"up":c.get("uploadTotal",0),"down":c.get("downloadTotal",0),"connections":len(c.get("connections",[]))}
             except Exception:pass
-        return {"version":APP_VERSION,"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"elevation":copy.deepcopy(self.elevation),"stopping":self.stop_requested.is_set(),"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":pending,"pending_status":pending_status,"pending_reason":pending_reason,"tun":copy.deepcopy(self.tun),"xray":xray,"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") and (n.get("backend")!="xray" or xray["running"]) for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good")),"updates":self.updater.snapshot(),"build_type":"portable" if getattr(__import__("sys"),"frozen",False) else "source","data_layout":"portable","migration":self.migration}
+        return {"version":APP_VERSION,"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"elevation":copy.deepcopy(self.elevation),"stopping":self.stop_requested.is_set(),"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":pending,"pending_status":pending_status,"pending_reason":pending_reason,"tun":copy.deepcopy(self.tun),"xray":xray,"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") and (n.get("backend")!="xray" or xray["running"]) for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good")),"updates":self.updater.snapshot(),"build_type":"portable" if getattr(__import__("sys"),"frozen",False) else "source","data_layout":"portable","migration":self.migration,"data_location":self._data_location()}
     def diagnostics(self):
         # This export is shareable: it deliberately includes no labels, URLs,
         # addresses, credentials, configuration, process list or Windows routes.
@@ -744,6 +834,19 @@ class Service:
         if a!="exit" and self.shutdown.is_set():raise UserError("Приложение завершает работу")
         if a in ("stop","tun_stop"):return self._request_stop()
         if a not in ("exit","cancel_check") and self.stop_requested.is_set():raise UserError("Дождитесь окончания остановки ядра.")
+        if a=="open_data_folder":
+            if set(d)-{"action"} or os.name!="nt" or self.dev:raise UserError("Открытие папки данных доступно только в SmartRoute Windows.")
+            root=self.store.path
+            try:
+                validate_data_root(root)
+                os.startfile(str(root.resolve()),"open")
+            except Exception:
+                raise UserError("Не удалось открыть выбранную папку data. Проверьте доступ Windows.") from None
+            return
+        if a=="import_legacy":
+            if d.get("confirm") is not True or set(d)-{"action","confirm"}:raise UserError("Подтвердите импорт подписок из прежней установки.")
+            if not self._legacy_destination_empty() or not legacy_available(self.legacy_path,self.store.path):raise UserError("Старая папка недоступна или текущая конфигурация не пуста.")
+            self.schedule("Импорт старых подписок",self._import_legacy,"legacy_import");return
         if a=="elevate":
             if d.get("confirm") is not True:raise UserError("Явно подтвердите перезапуск с правами администратора.")
             if not self.elevation.get("available") or self.elevation.get("admin") or not self.elevation_request:
@@ -916,7 +1019,7 @@ class Service:
         # synchronize with any in-flight vault write before releasing instance lock.
         with self.store.lock:pass
         current=threading.current_thread()
-        for worker in (self.worker,self.scheduler,self.stop_worker):
+        for worker in (self.worker,self.scheduler,self.stop_worker,self._tun_monitor):
             if worker and worker is not current and worker.is_alive():worker.join(timeout=35)
         # Late subscription/download work cannot modify files after shutdown
         # (both paths re-check shutdown under the respective write locks).
@@ -996,7 +1099,9 @@ def main():
             import fcntl
             fcntl.flock(lf,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except OSError:raise SystemExit("SmartRoute уже запущен.")
+    check_data_access(root)
     report=prepare_data_root(root,legacy_root()) if not args.dev else None
+    if report and report.get("copied"):check_data_access(root)
     service=Service(root,args.dev,args.core)
     if report:
         service.migration=report

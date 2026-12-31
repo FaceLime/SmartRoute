@@ -198,8 +198,31 @@ def assess(snap):
 def soft_identity(soft):
     return tuple(sorted((x["kind"],str(x.get("pid",x.get("index"))),x.get("name",x.get("alias","")),x.get("started",""),x.get("description",""),x.get("guid","")) for x in soft))
 
+def _ipv6_local_only(snap):
+    """Prove absence of any external IPv6 egress from the full host snapshot.
+
+    Local IPv6 discovery, loopback and on-link multicast are not external.
+    Unique-local prefixes are accepted only on verified host-only adapters.
+    Unrecognized/missing route/address evidence fails closed.
+    """
+    try:
+        if not isinstance(snap["routes"],list) or not isinstance(snap["addresses"],list):return False
+        host_only={r["index"] for r in ignored_adapters(snap)}
+        local=[ipaddress.ip_network(n) for n in ("::1/128","::/128","fe80::/10","ff00::/8")]
+        ula=ipaddress.ip_network("fc00::/7")
+        def permitted(network,index):
+            return any(network.subnet_of(n) for n in local) or index in host_only and network.subnet_of(ula)
+        for row in snap["routes"]:
+            network=ipaddress.ip_network(row["DestinationPrefix"],strict=False)
+            if network.version==6 and (ipaddress.ip_address(row["NextHop"])!=ipaddress.IPv6Address("::") or not permitted(network,int(row["InterfaceIndex"]))):return False
+        for row in snap["addresses"]:
+            ip=ipaddress.ip_address(row["IPAddress"])
+            if ip.version==6 and not permitted(ipaddress.ip_network(f"{ip}/{ip.max_prefixlen}",strict=False),int(row["InterfaceIndex"])):return False
+        return True
+    except (KeyError,ValueError,TypeError):return False
+
 def physical_binding_details(snap):
-    """Only one proven physical egress and strong-host mode in both families."""
+    """One proven physical egress; IPv4-only requires no external IPv6."""
     checks,_,hard,_,alias,index=conflict_details(snap)
     if hard or not alias:return None,"network_conflict"
     if not isinstance(alias,str) or len(alias)>120 or any(ord(c)<32 or ord(c)==127 for c in alias):return None,"alias"
@@ -208,17 +231,20 @@ def physical_binding_details(snap):
         families={str(r["AddressFamily"]):r for r in entries}
         v4=families.get("IPv4") or families.get("2");v6=families.get("IPv6") or families.get("23")
         if not v4:return None,"ipv4_missing"
-        if not v6:return None,"ipv6_missing"
-        if any(r["InterfaceAlias"]!=alias for r in (v4,v6)):return None,"alias"
-        for label,row in (("ipv4",v4),("ipv6",v6)):
-            if not _disabled(row["WeakHostSend"]):return None,label+"_weak_host_send"
-            if not _disabled(row["Forwarding"]):return None,label+"_forwarding"
+        dual=any(r["DestinationPrefix"]=="::/0" and int(r["InterfaceIndex"])==index for r in snap["routes"])
+        if not v6 and (dual or not _ipv6_local_only(snap)):return None,"ipv6_missing"
+        if not dual and not _ipv6_local_only(snap):return None,"ipv6_egress_unconfirmed"
+        rows=[("ipv4",v4)]+([("ipv6",v6)] if v6 else [])
+        if any(r["InterfaceAlias"]!=alias for _,r in rows):return None,"alias"
+        for label,row in rows:
+            if not _disabled(row.get("WeakHostSend")):return None,label+"_weak_host_send"
+            if not _disabled(row.get("Forwarding")):return None,label+"_forwarding"
         adapter=next(a for a in snap["adapters"] if int(a["InterfaceIndex"])==index)
         guid=str(adapter["InterfaceGuid"])
         if not re.fullmatch(r"\{?[0-9a-fA-F-]{36}\}?",guid):return None,"adapter_identity"
         addresses=tuple(sorted((str(ipaddress.ip_address(a["IPAddress"])),int(a["PrefixLength"])) for a in snap["addresses"] if int(a["InterfaceIndex"])==index and a.get("AddressState") in ("Preferred",4)))
         if not any(":" not in addr for addr,_ in addresses):return None,"ipv4_address"
-        return {"alias":alias,"index":index,"guid":guid,"addresses":addresses,"ipv6":any(r["DestinationPrefix"]=="::/0" and int(r["InterfaceIndex"])==index for r in snap["routes"])},"ready"
+        return {"alias":alias,"index":index,"guid":guid,"addresses":addresses,"ipv6":dual},("ready" if dual else "ready_ipv4_only")
     except (KeyError,ValueError,TypeError,StopIteration):return None,"unknown"
 
 def physical_binding(snap):return physical_binding_details(snap)[0]
@@ -302,10 +328,23 @@ def wait_observation(predicate,owned_pid=0,attempts=4):
         if i+1<attempts:time.sleep(.4)
     return False
 
+def observed_ipv6_capture(snap,device):
+    try:
+        index=next(int(a["InterfaceIndex"]) for a in snap["adapters"] if a["Name"]==device and a["Status"]=="Up")
+        routes={prefix for i,prefix,_,_ in _route_set(snap) if i==index}
+        dns_servers={s for r in snap["dns"] if int(r["InterfaceIndex"])==index for s in r["ServerAddresses"] or []}
+        return {"::/1","8000::/1"}<=routes and "fdfe:dcba:9876::2" in dns_servers
+    except (KeyError,ValueError,TypeError,StopIteration):return False
+
 def observed_hybrid(snap,before,device,binding):
     if not observed_active(snap,before,device):return False
     try:
         index=next(int(a["InterfaceIndex"]) for a in snap["adapters"] if a["Name"]==device and a["Status"]=="Up")
-        outside={**snap,"adapters":[a for a in snap["adapters"] if int(a["InterfaceIndex"])!=index],"routes":[r for r in snap["routes"] if int(r["InterfaceIndex"])!=index],"dns":[r for r in snap["dns"] if int(r["InterfaceIndex"])!=index]}
-        return physical_binding(outside)==binding
+        outside={**snap,"adapters":[a for a in snap["adapters"] if int(a["InterfaceIndex"])!=index],"routes":[r for r in snap["routes"] if int(r["InterfaceIndex"])!=index],"dns":[r for r in snap["dns"] if int(r["InterfaceIndex"])!=index],"interfaces":[r for r in snap["interfaces"] if int(r["InterfaceIndex"])!=index],"addresses":[r for r in snap["addresses"] if int(r["InterfaceIndex"])!=index]}
+        # A truly IPv4-only Windows host may not create IPv6 TUN routes.
+        # Allow only while a fresh complete snapshot proves no outside
+        # IPv6 egress. Never assume a kill switch: monitor rechecks and
+        # stops on any newly usable external IPv6 path.
+        if physical_binding(outside)!=binding:return False
+        return observed_ipv6_capture(snap,device) or binding.get("ipv6") is False and _ipv6_local_only(outside)
     except (KeyError,ValueError,TypeError,StopIteration):return False

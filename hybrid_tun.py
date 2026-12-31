@@ -119,8 +119,14 @@ def doh_resolve(host,dns,qtype):
         finally:conn.close()
     return None
 
+def eligible_for_binding(node,binding):
+    if not eligible(node) or type(binding.get("ipv6")) is not bool:return False
+    ip=public_ip(node["outbound"]["settings"]["address"])
+    return not ip or ":" not in ip or binding["ipv6"]
+
 def resolve_nodes(nodes,binding,dns,cancel):
     """Return only provably public endpoint IPs; failed nodes stay excluded."""
+    if type(binding.get("ipv6")) is not bool:raise UserError("Не подтверждён режим физического интерфейса Xray.")
     byhost={};out={}
     for ident,node in nodes.items():
         if node.get("excluded") or node.get("backend")!="xray" or not eligible(node):continue
@@ -133,7 +139,9 @@ def resolve_nodes(nodes,binding,dns,cancel):
         if cancel.is_set():return host,None
         ip=doh_resolve(host,dns,1)
         if not ip and binding["ipv6"] and not cancel.is_set():ip=doh_resolve(host,dns,28)
-        return host,ip
+        ip=public_ip(ip)
+        if ip and (":" not in ip or binding["ipv6"]):return host,ip
+        return host,None
     with ThreadPoolExecutor(max_workers=8) as pool:
         for host,ip in pool.map(run,list(byhost)[:64]):
             if ip:
@@ -142,7 +150,7 @@ def resolve_nodes(nodes,binding,dns,cancel):
 
 def bound_bridge(config,plan):
     """Create runtime-only bound bridge from separately validated originals."""
-    if not isinstance(plan,dict) or set(plan)!={"alias","path","ips"}:raise UserError("Некорректный план Xray TUN.")
+    if not isinstance(plan,dict) or set(plan)!={"alias","path","ips","ipv6"} or type(plan.get("ipv6")) is not bool:raise UserError("Некорректный план Xray TUN.")
     alias=plan["alias"];path=plan["path"];ips=plan["ips"]
     if not isinstance(alias,str) or not alias or len(alias)>120 or any(ord(c)<32 or ord(c)==127 for c in alias) or not isinstance(path,str) or not isinstance(ips,dict):raise UserError("Некорректный план Xray TUN.")
     result=copy.deepcopy(config);ids={o["tag"] for o in result["outbounds"][1:]}
@@ -151,17 +159,18 @@ def bound_bridge(config,plan):
         ident=outbound["tag"];node={"id":ident,"backend":"xray","protocol":"vless" if outbound["protocol"]=="vless" else "hysteria2","outbound":outbound}
         if not eligible(node):raise UserError("Неподдерживаемый профиль Xray TUN.")
         ip=public_ip(ips[ident]);old=public_ip(outbound["settings"]["address"])
-        if not ip or old and old!=ip:raise UserError("Некорректный закреплённый адрес Xray TUN.")
+        if not ip or ":" in ip and not plan["ipv6"] or old and old!=ip:raise UserError("Некорректный закреплённый адрес Xray TUN.")
         outbound["settings"]["address"]=ip
         outbound["streamSettings"]["sockopt"]={"interface":alias}
     return result
 
 def guard_rules(plan):
+    if not isinstance(plan,dict) or set(plan)!={"alias","path","ips","ipv6"} or type(plan.get("ipv6")) is not bool or not isinstance(plan["ips"],dict):raise UserError("Некорректный план Xray TUN.")
     path=plan["path"]
     if not isinstance(path,str) or not path or len(path)>1024 or any(c in path for c in ",\r\n\x00"):raise UserError("Путь собственного Xray не поддерживает точное правило TUN.")
     rules=["PROCESS-PATH,"+path+",REJECT"]
     for ip in sorted(set(plan["ips"].values())):
         ip=public_ip(ip)
-        if not ip:raise UserError("Некорректный адрес Xray TUN.")
+        if not ip or ":" in ip and not plan["ipv6"]:raise UserError("Некорректный адрес Xray TUN.")
         rules.append(("IP-CIDR6,"+ip+"/128" if ":" in ip else "IP-CIDR,"+ip+"/32")+",REJECT,no-resolve")
     return rules

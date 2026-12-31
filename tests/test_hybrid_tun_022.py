@@ -94,7 +94,7 @@ class HybridTests(unittest.TestCase):
         routes={g:n["id"] for g in META};routes["ru"]="DIRECT"
         candidate,blocked,_=tun_snapshot(snap,routes,lambda *_:True,{n["id"]})
         self.assertFalse(blocked)
-        plan={"alias":"fixture-ethernet","path":r"C:\\SmartRoute\\data\\core\\xray\\xray.exe","ips":{n["id"]:"8.8.8.8"}}
+        plan={"alias":"fixture-ethernet","path":r"C:\\SmartRoute\\data\\core\\xray\\xray.exe","ips":{n["id"]:"8.8.8.8"},"ipv6":False}
         cfg=compile_config(candidate,19000,19100,"fixture-private-secret-01234",tun_dns="quad9",tun_device=DEVICE,bridge_ports={n["id"]:22200},hybrid_plan=plan)
         self.assertEqual(cfg["rules"][:2],["PROCESS-PATH,"+plan["path"]+",REJECT","IP-CIDR,8.8.8.8/32,REJECT,no-resolve"])
         self.assertEqual(cfg["_xray"]["outbounds"][1],n["outbound"])

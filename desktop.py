@@ -19,7 +19,7 @@ import threading
 import time
 
 from app import Handler, Server, Service, free_port, APP_VERSION, ROOT
-from portable import PortableError, legacy_root, resolve_data_root, prepare_data_root, migration_message, validate_data_root
+from portable import PortableError, legacy_root, resolve_data_root, prepare_data_root, migration_message, validate_data_root, check_data_access, create_webview_session, cleanup_webview_session
 from updater import current_launcher, open_launcher, UpdateError
 from elevation import ParentHandoff,await_parent,ElevationError,admin as current_admin
 
@@ -61,8 +61,11 @@ def webview2_available(registry=None) -> bool:
 def instance_lock(root: Path, wait_seconds: float = 0):
     """Use the same OS byte-lock and never remove a live instance lock."""
     validate_data_root(root)
-    root.mkdir(parents=True, exist_ok=True)
-    file=(root/"instance.lock").open("a+b")
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        file=(root/"instance.lock").open("a+b")
+    except OSError:
+        raise StartupError("Нет доступа к корню папки data или блокировке SmartRoute. Проверьте права выбранной папки; данные не изменены.") from None
     try:
         deadline=time.monotonic()+max(0,min(float(wait_seconds),5))
         while True:
@@ -105,6 +108,8 @@ class LocalRuntime:
         self.thread = None
         self.last_close_result = None
         self.elevation_handoff = None
+        self.cache_session = None
+        self.cache_identity = None
 
     @property
     def url(self) -> str:
@@ -125,8 +130,12 @@ class LocalRuntime:
         lock.__enter__()
         self.lock = lock
         try:
+            check_data_access(self.root)
             report=prepare_data_root(self.root,self.legacy,self.dev) if self.portable else None
+            if report and report.get("copied"):check_data_access(self.root)
             self.service = Service(self.root, self.dev, self.core)
+            self.service.entry_path=Path(sys.executable if getattr(sys,"frozen",False) else __file__).resolve()
+            self.service.legacy_path=self.legacy
             if os.name=="nt" and self.portable and not self.dev and getattr(sys,"frozen",False):
                 elevated=current_admin()
                 self.service.elevation={"available":not elevated,"admin":elevated,"status":"idle","reason":""}
@@ -192,8 +201,16 @@ class LocalRuntime:
                 if self.service is not None:
                     self.last_close_result = self.service.close()
             finally:
-                if self.lock is not None:
-                    self.lock.__exit__(None, None, None)
+                try:
+                    if self.cache_session is not None:
+                        # Browser subprocess ACLs/locks must never postpone
+                        # instance-lock release. Preserve the cache on failure.
+                        try:cleanup_webview_session(self.root,self.cache_session,self.cache_identity)
+                        except Exception:pass
+                        self.cache_session=None;self.cache_identity=None
+                finally:
+                    if self.lock is not None:
+                        self.lock.__exit__(None, None, None)
                 self.thread = self.server = self.service = self.lock = None
 
     def __exit__(self, exc_type, exc_value, traceback):
@@ -313,7 +330,9 @@ def run_window(runtime: LocalRuntime, webview):
         threading.Thread(target=close_on_exit, name="SmartRoute UI exit", daemon=True).start()
 
     window.events.shown += on_shown
-    webview.start(gui="edgechromium", debug=False, http_server=False, private_mode=True, storage_path=str(runtime.root/"webview"))
+    runtime.cache_session=create_webview_session(runtime.root)
+    info=runtime.cache_session.lstat();runtime.cache_identity=(info.st_dev,info.st_ino)
+    webview.start(gui="edgechromium", debug=False, http_server=False, private_mode=True, storage_path=str(runtime.cache_session))
     if selected["renderer"] != "edgechromium":
         raise StartupError(
             "Не удалось запустить современный WebView2. Проверь Microsoft Edge WebView2 Runtime и .NET Framework 4.6.2 или новее, "
@@ -391,6 +410,7 @@ def main() -> int:
         if elevation_child:
             if not frozen or len(sys.argv)!=5 or sys.argv[1]!="--elevated-restart":raise StartupError("Некорректный перезапуск SmartRoute.")
             await_parent(root,sys.argv[2:])
+        validate_data_root(root)
         if not elevation_child and "--rollback" not in sys.argv[1:]:
             try:
                 redirect=current_launcher(root,APP_VERSION)

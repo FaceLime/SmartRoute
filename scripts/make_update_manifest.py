@@ -21,7 +21,7 @@ def make_manifest(out, version=None):
         if expected!=[digest,name]:raise RuntimeError("Release digest mismatch: "+name)
         assets.append({"name":name,"state":"uploaded","size":path.stat().st_size,"digest":"sha256:"+digest,
                        "browser_download_url":f"https://github.com/{REPO}/releases/download/{tag}/{name}"})
-    body="SmartRoute "+version+" — Windows x64 portable. Встроенное повышение прав через UAC, исправление проверки VirtualBox Host-Only и уточнение диагностики TUN/Xray. См. CHANGELOG.md."
+    body="SmartRoute "+version+" — Windows x64 portable. Обычный запуск с отдельным профилем WebView2, проверяемое portable-хранилище, явный импорт старых подписок и поддержка доказанной IPv4-only сети. См. CHANGELOG.md."
     published=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     doc={"schema":1,"repo":REPO,"tag_name":tag,"draft":False,"prerelease":False,
          "published_at":published,"body":body,"assets":assets}
