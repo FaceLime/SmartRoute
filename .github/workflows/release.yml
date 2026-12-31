@@ -36,7 +36,9 @@ jobs:
           .ci-venv/bin/python -m pip install --disable-pip-version-check --only-binary=:all: "PyYAML==6.0.5" "h2==4.4.1" "hpack==4.2.0" "hyperframe==6.2.1"
           .ci-venv/bin/python scripts/get_test_core.py "$RUNNER_TEMP/mihomo-test"
           .ci-venv/bin/python scripts/get_test_xray.py "$RUNNER_TEMP/xray-test"
-      - name: Run unit and actual-core integration tests
+          npm install --prefix "$RUNNER_TEMP/sr-playwright" --no-save --ignore-scripts playwright@1.62.1
+          "$RUNNER_TEMP/sr-playwright/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Run unit, actual-core and all Chromium integration tests
         env:
           SMARTROUTE_TEST_CORE: ${{ runner.temp }}/mihomo-test
           SMARTROUTE_TEST_XRAY: ${{ runner.temp }}/xray-test
@@ -44,6 +46,10 @@ jobs:
           .ci-venv/bin/python -m unittest discover -s tests -v
           .ci-venv/bin/python tests/http_smoke.py
           node --check web/app.js
+          PYTHON="$PWD/.ci-venv/bin/python" NODE_PATH="$RUNNER_TEMP/sr-playwright/node_modules" node tests/test_ui_011.cjs
+          PYTHON="$PWD/.ci-venv/bin/python" NODE_PATH="$RUNNER_TEMP/sr-playwright/node_modules" node tests/test_live_ui_029.cjs
+          PYTHON="$PWD/.ci-venv/bin/python" NODE_PATH="$RUNNER_TEMP/sr-playwright/node_modules" node tests/test_apps_ui_029.cjs
+          PYTHON="$PWD/.ci-venv/bin/python" NODE_PATH="$RUNNER_TEMP/sr-playwright/node_modules" node tests/test_hot_ui_030.cjs
   release:
     needs: verify
     runs-on: windows-2025
