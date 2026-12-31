@@ -50,6 +50,8 @@ class RouteOverrideIndependentQA(unittest.TestCase):
     def observe(predicate,*a,**kw):
      if not c.running:return predicate(b)
      snap=captured(b);snap['adapters'][-1]['Name']=s._tun_device
+     for row in snap['interfaces']:
+      if row['InterfaceIndex']==9:row['InterfaceAlias']=s._tun_device
      if missing=='adapter':snap['adapters'].pop()
      else:snap['dns'][-1]['ServerAddresses']=['fdfe:dcba:9876::2']
      return predicate(snap)

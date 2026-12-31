@@ -59,7 +59,7 @@ class ElevationTests(unittest.TestCase):
 def virtualbox():
     snap=hybrid.baseline();i=20
     snap["adapters"].append({"Name":"VirtualBox Host-Only Network","Status":"Up","HardwareInterface":False,"InterfaceIndex":i,"InterfaceDescription":"VirtualBox Host-Only Ethernet Adapter","InterfaceGuid":"12345678-0000-4000-8000-000000000022"})
-    for family in ("IPv4","IPv6"):snap["interfaces"].append({"InterfaceIndex":i,"InterfaceAlias":"VirtualBox Host-Only Network","AddressFamily":family,"Forwarding":"Disabled","WeakHostSend":"Disabled"})
+    for family in ("IPv4","IPv6"):snap["interfaces"].append({"InterfaceIndex":i,"InterfaceAlias":"VirtualBox Host-Only Network","AddressFamily":family,"Forwarding":"Disabled","WeakHostSend":"Disabled","ConnectionState":"Connected"})
     snap["addresses"].append({"InterfaceIndex":i,"IPAddress":"192.168.56.1","PrefixLength":24,"AddressState":"Preferred"})
     snap["routes"].append({"InterfaceIndex":i,"DestinationPrefix":"192.168.56.0/24","NextHop":"0.0.0.0","RouteMetric":256})
     return snap

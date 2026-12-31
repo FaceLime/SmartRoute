@@ -15,13 +15,19 @@ import tun_windows
 
 def baseline():
     return {"admin":True,"network":True,"proxy":False,"vpn":False,"forwarding":False,"boot":100,
-            "adapters":[{"Name":"fixture-ethernet","Status":"Up","HardwareInterface":True,"InterfaceIndex":1}],
+            "adapters":[{"Name":"fixture-ethernet","Status":"Up","HardwareInterface":True,"InterfaceIndex":1,"InterfaceGuid":"12345678-0000-4000-8000-000000000001"}],
             "routes":[{"InterfaceIndex":1,"DestinationPrefix":"0.0.0.0/0","NextHop":"192.0.2.1","RouteMetric":10},{"InterfaceIndex":1,"DestinationPrefix":"::/0","NextHop":"fe80::1","RouteMetric":10}],
-            "dns":[{"InterfaceIndex":1,"AddressFamily":2,"ServerAddresses":["192.0.2.2"]}]}
+            "dns":[{"InterfaceIndex":1,"AddressFamily":2,"ServerAddresses":["192.0.2.2"]}],
+            "interfaces":[{"InterfaceIndex":1,"InterfaceAlias":"fixture-ethernet","AddressFamily":af,"WeakHostSend":"Disabled","Forwarding":"Disabled","ConnectionState":"Connected"} for af in ("IPv4","IPv6")],
+            "addresses":[{"InterfaceIndex":1,"IPAddress":"192.168.1.3","PrefixLength":24,"AddressState":"Preferred"}]}
 DEVICE="SmartRoute-deadbeef"
 def captured(before):
     s=copy.deepcopy(before)
-    s["adapters"].append({"Name":DEVICE,"Status":"Up","HardwareInterface":False,"InterfaceIndex":9})
+    s["adapters"].append({"Name":DEVICE,"Status":"Up","HardwareInterface":False,"InterfaceIndex":9,"InterfaceGuid":"12345678-0000-4000-8000-000000000009"})
+    # Pinned Windows sing-tun enables its own IPv4 forwarding.
+    s["interfaces"] += [{"InterfaceIndex":9,"InterfaceAlias":DEVICE,"AddressFamily":af,"WeakHostSend":"Disabled","Forwarding":"Enabled" if af=="IPv4" else "Disabled","ConnectionState":"Connected"} for af in ("IPv4","IPv6")]
+    s["addresses"] += [{"InterfaceIndex":9,"IPAddress":"198.18.0.1","PrefixLength":30,"AddressState":"Preferred"},{"InterfaceIndex":9,"IPAddress":"fdfe:dcba:9876::1","PrefixLength":126,"AddressState":"Preferred"}]
+    s["forwarding"]=True
     for prefix in ("0.0.0.0/1","128.0.0.0/1","::/1","8000::/1"):
         s["routes"].append({"InterfaceIndex":9,"DestinationPrefix":prefix,"NextHop":"::" if ":" in prefix else "0.0.0.0","RouteMetric":0})
     s["dns"].append({"InterfaceIndex":9,"AddressFamily":2,"ServerAddresses":["198.18.0.2","fdfe:dcba:9876::2"]})

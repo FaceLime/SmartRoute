@@ -30,7 +30,7 @@ class IPv4OnlyTests(unittest.TestCase):
         self.assertEqual(reason,"ready_ipv4_only");self.assertFalse(binding["ipv6"])
         self.assertEqual(binding["alias"],"fixture-ethernet")
         # A present IPv6 row still requires explicit strong-host semantics.
-        snap["interfaces"].append({"InterfaceIndex":1,"InterfaceAlias":"fixture-ethernet","AddressFamily":"IPv6","WeakHostSend":"Enabled","Forwarding":"Disabled"})
+        snap["interfaces"].append({"InterfaceIndex":1,"InterfaceAlias":"fixture-ethernet","AddressFamily":"IPv6","WeakHostSend":"Enabled","Forwarding":"Disabled","ConnectionState":"Connected"})
         self.assertEqual(tun_windows.physical_binding_details(snap),(None,"ipv6_weak_host_send"))
         snap["interfaces"][-1]["WeakHostSend"]="Disabled"
         self.assertEqual(tun_windows.physical_binding_details(snap)[1],"ready_ipv4_only")

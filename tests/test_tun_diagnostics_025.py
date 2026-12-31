@@ -34,7 +34,10 @@ class TunDiagnosticsTests(unittest.TestCase):
             c.start_tun.side_effect=launch;c.start.side_effect=launch
             def observe(predicate,*args,**kwargs):
                 if s.tun["start_phase"]=="adapter_observation":
-                    after=legacy.captured(before);after["adapters"][-1]["Name"]=s._tun_device;after["dns"][-1]["ServerAddresses"]=["fdfe:dcba:9876::2"]
+                    after=legacy.captured(before);after["adapters"][-1]["Name"]=s._tun_device
+                    for row in after["interfaces"]:
+                        if row["InterfaceIndex"]==9:row["InterfaceAlias"]=s._tun_device
+                    after["dns"][-1]["ServerAddresses"]=["fdfe:dcba:9876::2"]
                     return predicate(after)
                 return True
             try:
@@ -52,7 +55,12 @@ class TunDiagnosticsTests(unittest.TestCase):
         self.assertTrue(tun_windows.observation_report(after,before,legacy.DEVICE,binding)["ok"])
         after["addresses"].append({"InterfaceIndex":1,"IPAddress":"2001:4860::1","PrefixLength":64,"AddressState":"Preferred"})
         report=tun_windows.observation_report(after,before,legacy.DEVICE,binding)
+        # New global IPv6 with no corresponding row is incomplete evidence.
+        self.assertFalse(report["ok"]);self.assertEqual(report["reason"],"forwarding_evidence_invalid")
+        self.assertNotIn("2001:4860",json.dumps(report))
+        after["interfaces"].append({"InterfaceIndex":1,"InterfaceAlias":"fixture-ethernet","AddressFamily":"IPv6","WeakHostSend":"Disabled","Forwarding":"Disabled","ConnectionState":"Connected"})
+        report=tun_windows.observation_report(after,before,legacy.DEVICE,binding)
         self.assertFalse(report["ok"]);self.assertEqual(report["reason"],"binding_changed")
-        self.assertEqual(report["binding_reason"],"ipv6_missing");self.assertFalse(report["external_ipv6_absent"])
+        self.assertEqual(report["binding_reason"],"ipv6_egress_unconfirmed");self.assertFalse(report["external_ipv6_absent"])
         self.assertNotIn("2001:4860",json.dumps(report))
 if __name__=="__main__":unittest.main()

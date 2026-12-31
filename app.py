@@ -801,17 +801,21 @@ class Service:
                 if self.tun["hybrid_active"] and not isinstance(self._tun_binding,dict):
                     observation={"ok":False,"reason":"binding_missing"}
                 else:observation=tun_windows.observation_report(observed,self._tun_before,self._tun_device,self._tun_binding if self.tun["hybrid_active"] else None)
-                okay=observed["proxy"] is False and observed["forwarding"] is False and observation["ok"]
+                okay=observation["ok"]
             except Exception:okay=False
             if okay:
                 self.tun["ipv6_capture"]=tun_windows.observed_ipv6_capture(observed,self._tun_device)
                 return True
             self.cancel_check.set()
-            verified=self._stop_owned();self.tun["reasons"].append("Состояние TUN или сети изменилось; ядро остановлено." if verified else "Состояние TUN или сети изменилось; выполнена попытка остановки, восстановление не подтверждено.")
+            try:verified=self._stop_owned()
+            except Exception:
+                verified=False;self.tun.update(status="uncertain",cleanup="uncertain",reasons=["Остановка или восстановление сети не подтверждены."])
+            self.tun["reasons"].append("Состояние TUN или сети изменилось; ядро остановлено." if verified else "Состояние TUN или сети изменилось; выполнена попытка остановки, восстановление не подтверждено.")
             reason=observation["reason"] if observation else "windows_snapshot_unavailable"
             details=self._tun_error_details("runtime_observation",reason,observation)
+            details["cleanup_verified"]=bool(verified)
             self.tun.update(start_phase="failed",start_error=details)
-            self.store.diagnostic("tun_observation","error",**details)
+            self.store.diagnostic("tun_observation","error",cleanup=self.tun["cleanup"],**details)
             return False
     def loop(self):
         while not self.shutdown.wait(10):

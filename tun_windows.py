@@ -13,6 +13,8 @@ from pathlib import Path
 import subprocess
 import time
 import urllib.request
+import uuid
+from collections import Counter
 
 from routing import UserError
 
@@ -281,62 +283,252 @@ def same_network(a,b):
         return all(a[k]==b[k] for k in ("admin","proxy","vpn","forwarding","boot")) and soft_identity(conflict_details(a)[3])==soft_identity(conflict_details(b)[3]) and _route_set(a)==_route_set(b) and _dns_set(a)==_dns_set(b) and {(x["Name"],x["InterfaceIndex"],x["Status"],x["HardwareInterface"],str(x.get("InterfaceGuid",""))) for x in a["adapters"]}=={(x["Name"],x["InterfaceIndex"],x["Status"],x["HardwareInterface"],str(x.get("InterfaceGuid",""))) for x in b["adapters"]}
     except (KeyError,ValueError,TypeError):return False
 
+_HARD_KINDS={"admin","system_proxy","default_route","forwarding","split_route","adapter_route","adapter_unknown","unknown_process","process_unknown","unknown",
+             "adapter_identity_invalid","forwarding_evidence_invalid","own_ipv6_forwarding"}
+_HARD_REASONS={"identity","forwarding","unknown","route","address","dns","default_route","split_route","public_route"}
+
+def _normalized_guid(value):
+    if not isinstance(value,str):raise ValueError()
+    parsed=uuid.UUID(value)
+    if not parsed.int:raise ValueError()
+    return str(parsed)
+
+def _index(value):
+    if type(value) is not int or value<=0:raise ValueError()
+    return value
+
+def _forwarding_rows(snap):
+    """Match the exact PowerShell aggregate from complete, explicit IP rows.
+
+    The same $interfaces array is used by read_snapshot to compute $f.
+    Unknown/missing/duplicate evidence or an inconsistent aggregate is not
+    eligible for the narrowly scoped own-IPv4 forwarding exemption.
+    """
+    if type(snap.get("forwarding")) is not bool or not isinstance(snap.get("interfaces"),list) or not snap["interfaces"]:raise ValueError()
+    rows={}
+    for row in snap["interfaces"]:
+        index=_index(row["InterfaceIndex"]);family=row["AddressFamily"]
+        flag=row["Forwarding"];connection=row.get("ConnectionState")
+        if family not in ("IPv4","IPv6") or flag not in ("Enabled","Disabled") or flag=="Enabled" and connection not in ("Connected","Disconnected"):raise ValueError()
+        if not isinstance(row["InterfaceAlias"],str) or not row["InterfaceAlias"]:raise ValueError()
+        key=(index,family)
+        if key in rows:raise ValueError()
+        rows[key]=row
+    def enabled(row):return row["Forwarding"]=="Enabled" and row.get("ConnectionState")=="Connected"
+    forwarding={key for key,row in rows.items() if enabled(row)}
+    if bool(forwarding)!=snap["forwarding"]:raise ValueError()
+    return rows,forwarding
+
+def _require_active_ip_evidence(snap,rows,own_index=None):
+    """Relevant IP families need corresponding explicit interface rows.
+
+    Ignore genuinely local-only IPv6 artifacts on IPv4-only Windows only
+    when the entire external snapshot proves that no IPv6 egress exists.
+    Unreachable legacy DNS defaults on a separately verified host-only adapter
+    are not real DNS capture. No requirement for L2-only/dormant adapters.
+    """
+    active={_index(a["InterfaceIndex"]):a["Name"] for a in snap["adapters"] if a["Status"]=="Up" and _index(a["InterfaceIndex"])!=own_index}
+    filtered={**snap,**{key:[r for r in snap[key] if _index(r["InterfaceIndex"])!=own_index] for key in ("adapters","routes","dns","interfaces","addresses")}}
+    local_only=_ipv6_local_only(filtered)
+    local_v6=[ipaddress.ip_network(n) for n in ("::1/128","::/128","fe80::/10","ff00::/8")]
+    def local(network):return network.version==6 and any(network.subnet_of(n) for n in local_v6)
+    def require(index,family,connected=False):
+        if index not in active:return
+        row=rows.get((index,family))
+        if row is None or row["InterfaceAlias"]!=active[index] or connected and row.get("ConnectionState")!="Connected":raise ValueError()
+    for route in filtered["routes"]:
+        index=_index(route["InterfaceIndex"])
+        if index not in active:continue
+        network=ipaddress.ip_network(route["DestinationPrefix"],strict=False)
+        if local_only and local(network) and ipaddress.ip_address(route["NextHop"])==ipaddress.IPv6Address("::"):continue
+        require(index,"IPv4" if network.version==4 else "IPv6",network.prefixlen==0 or not _private_or_local(str(network)))
+    for address in filtered["addresses"]:
+        index=_index(address["InterfaceIndex"])
+        if index not in active:continue
+        ip=ipaddress.ip_address(address["IPAddress"])
+        if local_only and local(ipaddress.ip_network(f"{ip}/{ip.max_prefixlen}",strict=False)):continue
+        require(index,"IPv4" if ip.version==4 else "IPv6")
+    host_only={r["index"] for r in ignored_adapters(filtered)}
+    for dns in filtered["dns"]:
+        index=_index(dns["InterfaceIndex"])
+        if index not in active or not dns["ServerAddresses"]:continue
+        addresses={ipaddress.ip_address(str(v).split("%",1)[0]) for v in dns["ServerAddresses"]}
+        if addresses==_LEGACY_DNS and str(dns["AddressFamily"]) in ("IPv6","23"):
+            if index in host_only:continue
+            # The documented legacy IPv6 DNS trio is also possible on an
+            # IPv4-only physical adapter. Only the exact unreachable trio is
+            # inert; a real DNS address, partial trio, or covering route is
+            # still actual family evidence.
+            if local_only and not any(ip in network for ip in addresses for network in
+                                     (ipaddress.ip_network(r["DestinationPrefix"],strict=False) for r in filtered["routes"])
+                                     if network.version==6):continue
+        for ip in addresses:require(index,"IPv4" if ip.version==4 else "IPv6")
+
+def _external_forwarding_complete(snap,before,rows,before_rows,own_index=None):
+    """Missing external IP-family rows cannot prove forwarding is disabled.
+
+    Preserve known IP-family evidence for still-active prior adapters; require
+    a connected matching row for every external default route. Dormant/hidden
+    adapters without IP rows need not be invented to prove the aggregate.
+    """
+    _require_active_ip_evidence(before,before_rows)
+    _require_active_ip_evidence(snap,rows,own_index)
+    active={}
+    for adapter in snap["adapters"]:
+        if adapter["Status"]!="Up":continue
+        i=_index(adapter["InterfaceIndex"])
+        if i==own_index:continue
+        if i in active:raise ValueError()
+        active[i]=adapter["Name"]
+    before_active={_index(a["InterfaceIndex"]) for a in before["adapters"] if a["Status"]=="Up"}
+    for (index,family),row in rows.items():
+        if index in active and row["InterfaceAlias"]!=active[index]:raise ValueError()
+    for (index,family),previous in before_rows.items():
+        if index in active and index in before_active:
+            row=rows.get((index,family))
+            if row is None or row["InterfaceAlias"]!=active[index] or row["InterfaceAlias"]!=previous["InterfaceAlias"]:raise ValueError()
+    for route in snap["routes"]:
+        index=_index(route["InterfaceIndex"]);prefix=route["DestinationPrefix"]
+        if index==own_index or prefix not in ("0.0.0.0/0","::/0"):continue
+        family="IPv4" if prefix=="0.0.0.0/0" else "IPv6"
+        row=rows.get((index,family))
+        if index not in active or row is None or row["InterfaceAlias"]!=active[index] or row.get("ConnectionState")!="Connected":raise ValueError()
+
+_DORMANT_STATUS={"disconnected","disabled","not present","notpresent","lower layer down","lowerlayerdown","dormant","down"}
+
+def _own_adapter_identity(snap,before,device,require_up=True):
+    """Prove a newly created virtual interface, never omit a preexisting one."""
+    if not isinstance(device,str) or not re.fullmatch(r"SmartRoute-[0-9a-f]{8}",device):raise ValueError()
+    if not isinstance(snap["adapters"],list) or not isinstance(before["adapters"],list):raise ValueError()
+    same=[a for a in snap["adapters"] if str(a["Name"]).casefold()==device.casefold()]
+    if len(same)!=1:return None
+    own=same[0];index=_index(own["InterfaceIndex"]);guid=_normalized_guid(own["InterfaceGuid"])
+    if own["Name"]!=device or own["HardwareInterface"] is not False or (own["Status"]!="Up" if require_up else str(own["Status"]).casefold() not in _DORMANT_STATUS):raise ValueError()
+    # Windows GUID/name/index are all independent evidence. Reject duplicates
+    # or any preflight record with the requested identity (even down).
+    def identity(a):
+        if not isinstance(a["Name"],str) or not a["Name"]:raise ValueError()
+        name=a["Name"].casefold();i=_index(a["InterfaceIndex"])
+        try:g=_normalized_guid(a.get("InterfaceGuid"))
+        except (ValueError,TypeError,AttributeError):
+            # Unrelated dormant hidden adapters can lack a GUID. They may
+            # never match the own name/index and are not omitted from any
+            # external interface/route/forwarding checks.
+            if str(a.get("Status","")).casefold() not in _DORMANT_STATUS or name==device.casefold() or i==index:raise ValueError()
+            g=None
+        return name,i,g
+    current=[identity(a) for a in snap["adapters"]]
+    if sum(name==device.casefold() or i==index or g==guid for name,i,g in current)!=1:raise ValueError()
+    if any(name==device.casefold() or i==index or g==guid for name,i,g in map(identity,before["adapters"])):raise ValueError()
+    # An index reused from preflight IP/route/DNS data is not proven fresh.
+    for key in ("interfaces","addresses","routes","dns"):
+        if not isinstance(before[key],list) or any(_index(row["InterfaceIndex"])==index for row in before[key]):raise ValueError()
+    return index
+
+def _hard_counts(hard):
+    kinds=Counter();reasons=Counter()
+    for row in hard:
+        kind=row.get("kind");kinds[kind if isinstance(kind,str) and kind in _HARD_KINDS else "unknown"]+=1
+        reason=row.get("reason")
+        if reason is not None:reasons[reason if isinstance(reason,str) and reason in _HARD_REASONS else "unknown"]+=1
+    return dict(sorted(kinds.items())),dict(sorted(reasons.items()))
+
 def observation_report(snap,before,device,binding=None):
     """Fixed local network facts only; never return route/IP/adapter identities."""
     report={"ok":False,"reason":"snapshot_invalid","adapter_up":False,"ipv4_split_routes":False,"ipv6_split_routes":False,
             "ipv4_dns":False,"ipv6_dns":False,"ipv6_required":False,"foreign_split_clear":False,"new_virtual_clear":False,
             "hard_conflicts_clear":False,"soft_conflicts_unchanged":False,"physical_defaults_unchanged":False,
-            "binding_unchanged":None,"binding_reason":None,"external_ipv6_absent":None}
+            "binding_unchanged":None,"binding_reason":None,"external_ipv6_absent":None,"own_identity_confirmed":False,
+            "forwarding_evidence_valid":False,"own_forwarding":None,"outside_forwarding":None,"own_ipv6_forwarding":None,
+            "hard_conflict_counts":{},"hard_conflict_reason_counts":{}}
+    def failed(reason,kind=None):
+        report["reason"]=reason
+        if kind:report["hard_conflict_counts"]={kind:1}
+        return report
     try:
         adapters=[a for a in snap["adapters"] if a["Name"]==device and a["Status"]=="Up"]
-        if len(adapters)!=1:report["reason"]="adapter_not_observed";return report
-        report["adapter_up"]=True;index=int(adapters[0]["InterfaceIndex"])
+        if len(adapters)!=1:return failed("adapter_not_observed")
+        report["adapter_up"]=True
+        try:index=_own_adapter_identity(snap,before,device)
+        except (KeyError,ValueError,TypeError,AttributeError):return failed("adapter_identity_invalid","adapter_identity_invalid")
+        if index is None:return failed("adapter_identity_invalid","adapter_identity_invalid")
         routes={prefix for i,prefix,_,_ in _route_set(snap) if i==index}
         v4={"0.0.0.0/1","128.0.0.0/1"}<=routes
         old_v6=any(r["DestinationPrefix"]=="::/0" for r in before["routes"]) or any(r["DestinationPrefix"]=="::/0" and int(r["InterfaceIndex"])!=index for r in snap["routes"])
         v6={"::/1","8000::/1"}<=routes
         dns_servers={s for r in snap["dns"] if int(r["InterfaceIndex"])==index for s in r["ServerAddresses"] or []}
+        report.update(ipv4_split_routes=v4,ipv6_split_routes=v6,ipv4_dns="198.18.0.2" in dns_servers,ipv6_dns="fdfe:dcba:9876::2" in dns_servers,ipv6_required=old_v6)
+        # Exact identity plus actual generated capture and DNS is required
+        # before ANY row is omitted from conflict checking.
+        for okay,reason in ((v4,"ipv4_capture_missing"),(not old_v6 or v6,"ipv6_capture_missing"),
+                           (report["ipv4_dns"],"ipv4_dns_missing"),(not old_v6 or report["ipv6_dns"],"ipv6_dns_missing")):
+            if not okay:return failed(reason)
+        report["own_identity_confirmed"]=True
+        try:
+            rows,forwarding=_forwarding_rows(snap)
+            before_rows,before_forwarding=_forwarding_rows(before)
+            if before_forwarding:raise ValueError()
+            _external_forwarding_complete(snap,before,rows,before_rows,index)
+            own_rows={family:row for (i,family),row in rows.items() if i==index}
+            if "IPv4" not in own_rows or any(row["InterfaceAlias"]!=device for row in own_rows.values()):raise ValueError()
+            if own_rows["IPv4"].get("ConnectionState")!="Connected":raise ValueError()
+            if (v6 or report["ipv6_dns"]) and ("IPv6" not in own_rows or own_rows["IPv6"].get("ConnectionState")!="Connected"):raise ValueError()
+        except (KeyError,ValueError,TypeError,AttributeError):return failed("forwarding_evidence_invalid","forwarding_evidence_invalid")
+        report["forwarding_evidence_valid"]=True
+        outside_forwarding=any(i!=index for i,_ in forwarding)
+        own_v4=(index,"IPv4") in forwarding;own_v6=(index,"IPv6") in forwarding
+        report.update(own_forwarding=own_v4,outside_forwarding=outside_forwarding,own_ipv6_forwarding=own_v6)
         foreign_split=any(int(r["InterfaceIndex"])!=index and r["DestinationPrefix"] in ("0.0.0.0/1","128.0.0.0/1","::/1","8000::/1") for r in snap["routes"])
         def defaults(x,omit=None):return {(int(r["InterfaceIndex"]),r["DestinationPrefix"],r["NextHop"]) for r in x["routes"] if r["DestinationPrefix"] in ("0.0.0.0/0","::/0") and int(r["InterfaceIndex"])!=omit}
         other_virtual=[a for a in snap["adapters"] if a["Status"]=="Up" and a["HardwareInterface"] is not True and int(a["InterfaceIndex"])!=index and not any(int(b["InterfaceIndex"])==int(a["InterfaceIndex"]) and b["Status"]=="Up" for b in before["adapters"])]
-        outside={**snap,"adapters":[a for a in snap["adapters"] if int(a["InterfaceIndex"])!=index],"routes":[r for r in snap["routes"] if int(r["InterfaceIndex"])!=index],"dns":[r for r in snap["dns"] if int(r["InterfaceIndex"])!=index]}
+        # Pinned sing-tun v0.4.30 tun_windows.go enables forwarding on its
+        # own IPv4 IP interface. That is not external IP forwarding.
+        # Project ALL owned rows out, recompute the aggregate, and keep an
+        # unexpected connected own IPv6 forwarding setting a hard blocker.
+        outside={**snap,"forwarding":outside_forwarding,
+                 **{key:[r for r in snap[key] if int(r["InterfaceIndex"])!=index] for key in ("adapters","routes","dns","interfaces","addresses")}}
         _,_,hard,soft,_,_=conflict_details(outside)
+        if own_v6:hard.append({"kind":"own_ipv6_forwarding"})
+        counts,reason_counts=_hard_counts(hard)
         before_soft=soft_identity(conflict_details(before)[3])
-        report.update(ipv4_split_routes=v4,ipv6_split_routes=v6,ipv4_dns="198.18.0.2" in dns_servers,ipv6_dns="fdfe:dcba:9876::2" in dns_servers,
-                      ipv6_required=old_v6,foreign_split_clear=not foreign_split,new_virtual_clear=not other_virtual,hard_conflicts_clear=not hard,
-                      soft_conflicts_unchanged=set(soft_identity(soft))<=set(before_soft),physical_defaults_unchanged=defaults(snap,index)==defaults(before))
-        for okay,reason in ((v4,"ipv4_capture_missing"),(not old_v6 or v6,"ipv6_capture_missing"),
-                           (report["ipv4_dns"],"ipv4_dns_missing"),(not old_v6 or report["ipv6_dns"],"ipv6_dns_missing"),
-                           (report["foreign_split_clear"],"foreign_split_route"),(report["new_virtual_clear"],"new_virtual_adapter"),
-                           (report["hard_conflicts_clear"],"network_conflict"),(report["soft_conflicts_unchanged"],"new_soft_conflict"),
-                           (report["physical_defaults_unchanged"],"physical_default_changed")):
-            if not okay:report["reason"]=reason;return report
+        report.update(foreign_split_clear=not foreign_split,new_virtual_clear=not other_virtual,hard_conflicts_clear=not hard,
+                      soft_conflicts_unchanged=set(soft_identity(soft))<=set(before_soft),physical_defaults_unchanged=defaults(snap,index)==defaults(before),
+                      hard_conflict_counts=counts,hard_conflict_reason_counts=reason_counts)
+        for okay,reason in ((report["foreign_split_clear"],"foreign_split_route"),(report["new_virtual_clear"],"new_virtual_adapter"),
+                           (not own_v6,"own_ipv6_forwarding"),(report["hard_conflicts_clear"],"network_conflict"),
+                           (report["soft_conflicts_unchanged"],"new_soft_conflict"),(report["physical_defaults_unchanged"],"physical_default_changed")):
+            if not okay:return failed(reason)
         if binding is not None:
-            outside["interfaces"]=[r for r in snap["interfaces"] if int(r["InterfaceIndex"])!=index]
-            outside["addresses"]=[r for r in snap["addresses"] if int(r["InterfaceIndex"])!=index]
             fresh,failure=physical_binding_details(outside)
             report["binding_reason"]=failure;report["binding_unchanged"]=fresh==binding
             report["external_ipv6_absent"]=_ipv6_local_only(outside)
-            if not report["binding_unchanged"]:report["reason"]="binding_changed";return report
-            if not (v6 and report["ipv6_dns"]) and not (binding.get("ipv6") is False and report["external_ipv6_absent"]):
-                report["reason"]="ipv6_capture_missing";return report
+            if not report["binding_unchanged"]:return failed("binding_changed")
+            if not (v6 and report["ipv6_dns"]) and not (binding.get("ipv6") is False and report["external_ipv6_absent"]):return failed("ipv6_capture_missing")
         report.update(ok=True,reason="ok");return report
-    except (KeyError,ValueError,TypeError,StopIteration):return report
+    except (KeyError,ValueError,TypeError,StopIteration,AttributeError):return report
 
 def observed_active(snap,before,device):
     return observation_report(snap,before,device)["ok"]
 
 def observed_restored(snap,before,device):
     try:
-        own=[a for a in snap["adapters"] if a["Name"]==device]
+        own=[a for a in snap["adapters"] if str(a["Name"]).casefold()==device.casefold()]
         if any(a["Status"]=="Up" for a in own):return False
-        own_ids={int(a["InterfaceIndex"]) for a in own}
+        own_ids=set()
+        if own:
+            index=_own_adapter_identity(snap,before,device,require_up=False)
+            if index is None:return False
+            own_ids.add(index)
         if any(int(r["InterfaceIndex"]) in own_ids for r in snap["routes"]):return False
         # Strict comparison: no claim of cleanup if network changed concurrently.
         # Windows may retain a down adapter's empty DNS row; ignore only that row.
         dns={r for r in _dns_set(snap) if not(r[0] in own_ids and not r[2])}
-        return _route_set(snap)==_route_set(before) and dns==_dns_set(before) and snap["proxy"]==before["proxy"]
-    except (KeyError,ValueError,TypeError):return False
+        # No connected forwarding may remain after cleanup. The same full
+        # interface evidence must agree with the raw aggregate on both sides.
+        rows,forwarding=_forwarding_rows(snap);before_rows,old_forwarding=_forwarding_rows(before)
+        _external_forwarding_complete(snap,before,rows,before_rows,next(iter(own_ids),None))
+        return not forwarding and not old_forwarding and _route_set(snap)==_route_set(before) and dns==_dns_set(before) and snap["proxy"]==before["proxy"]
+    except (KeyError,ValueError,TypeError,AttributeError):return False
 
 def wait_observation(predicate,owned_pid=0,attempts=4):
     for i in range(attempts):

@@ -13,7 +13,7 @@ def baseline():
     s=legacy.baseline()
     s["processes"]=[]
     s["adapters"][0]["InterfaceGuid"]=GUID
-    s["interfaces"]=[{"InterfaceIndex":1,"InterfaceAlias":"fixture-ethernet","AddressFamily":af,"WeakHostSend":"Disabled","Forwarding":"Disabled"} for af in ("IPv4","IPv6")]
+    s["interfaces"]=[{"InterfaceIndex":1,"InterfaceAlias":"fixture-ethernet","AddressFamily":af,"WeakHostSend":"Disabled","Forwarding":"Disabled","ConnectionState":"Connected"} for af in ("IPv4","IPv6")]
     s["addresses"]=[{"InterfaceIndex":1,"IPAddress":"192.168.1.3","PrefixLength":24,"AddressState":"Preferred"}]
     return s
 def warning():
