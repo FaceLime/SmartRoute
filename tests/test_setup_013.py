@@ -11,13 +11,14 @@ from unittest.mock import patch
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 
-from setup_deps import Setup, PYYAML, PYWEBVIEW
+from setup_deps import Setup, PYYAML, PYWEBVIEW, DOH_PINS
 from routing import parse, UserError
 
 
 class FakePip:
     def __init__(self, webview=False, yaml=False, yaml_wheel=False, pip=True, fatal=False):
         self.webview=webview
+        self.doh=webview
         self.yaml=yaml
         self.yaml_wheel=yaml_wheel
         self.pip=pip
@@ -27,7 +28,7 @@ class FakePip:
         self.calls.append(args)
         if args[1]=="-c":
             text=args[2]
-            status=self.webview if "pywebview" in text else self.yaml
+            status=self.webview if "pywebview" in text else self.yaml if "PyYAML" in text else self.doh
             return type("Result",(),{"returncode":0 if status else 1})()
         if args[1:]==["-m","pip","--version"]:
             return type("Result",(),{"returncode":0 if self.pip else 1})()
@@ -39,6 +40,7 @@ class FakePip:
                 self.yaml=self.yaml_wheel
                 return type("Result",(),{"returncode":0 if self.yaml else 1})()
             self.webview=not self.fatal
+            self.doh=not self.fatal
             return type("Result",(),{"returncode":0 if self.webview else 1})()
         raise AssertionError(f"unrecognized command: {args}")
     def optional_installs(self):
@@ -93,15 +95,22 @@ class SetupTests(unittest.TestCase):
             self.assertTrue(runner.yaml)
             self.assertEqual(len(runner.optional_installs()),2)
 
+    def test_existing_webview_repairs_missing_doh(self):
+        with tempfile.TemporaryDirectory() as d:
+            runner=FakePip(webview=True,yaml=True);runner.doh=False
+            self.assertEqual(self.make(d,runner).execute(quiet=True),0)
+            self.assertTrue(runner.doh)
+            self.assertEqual(len(runner.required_installs()),1)
+
     def test_required_dependency_failure_is_fatal(self):
         with tempfile.TemporaryDirectory() as d:
             runner=FakePip(fatal=True)
             self.assertEqual(self.make(d,runner).execute(quiet=True),1)
             self.assertFalse(runner.optional_installs())
 
-    def test_requirements_only_mandatory_pywebview(self):
+    def test_requirements_mandatory_native_window_and_doh(self):
         root=Path(__file__).resolve().parents[1]
-        self.assertEqual((root/"requirements-desktop.txt").read_text().split(),[f"pywebview=={PYWEBVIEW}"])
+        self.assertEqual((root/"requirements-desktop.txt").read_text().split(),[f"pywebview=={PYWEBVIEW}",*(f"{key}=={value}" for key,value in DOH_PINS.items())])
         setup=(root/"Setup.cmd").read_text()
         self.assertIn('if exist ".venv\\Scripts\\python.exe" goto check',setup)
         self.assertIn("3.12 3.13 3.14",setup)

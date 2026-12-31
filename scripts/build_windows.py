@@ -21,7 +21,7 @@ from build_release import ROOT, app_version, build, build_portable
 from make_icon import make_icon, verify_embedded
 from packaging.requirements import Requirement
 
-PINS={"pywebview":"6.2.1","PyYAML":"6.0.5","PyInstaller":"6.22.3","pythonnet":"3.2.1"}
+PINS={"pywebview":"6.2.1","PyYAML":"6.0.5","PyInstaller":"6.22.3","pythonnet":"3.2.1","h2":"4.4.1","hpack":"4.2.0","hyperframe":"6.2.1"}
 
 
 def validate_environment():
@@ -127,6 +127,7 @@ def build_windows(out):
             "--collect-all","pythonnet","--collect-all","clr_loader",
             "--copy-metadata","pywebview","--copy-metadata","PyYAML",
             "--copy-metadata","pythonnet","--copy-metadata","clr-loader",
+            "--copy-metadata","h2","--copy-metadata","hpack","--copy-metadata","hyperframe",
         ]
         for module in ("PyQt5","PyQt6","PySide2","PySide6","gi","cefpython3","objc","tkinter"):
             command.extend(("--exclude-module",module))

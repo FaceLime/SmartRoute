@@ -383,6 +383,13 @@ def frozen_self_test():
         for arch in ("win-x64","win-x86","win-arm64"):
             if not (Path(interop_dll_path(arch))/"WebView2Loader.dll").is_file():return 25
     except Exception:return 26
+    try:
+        from h2.connection import H2Connection
+        for name,pin in {"h2":"4.4.1","hpack":"4.2.0","hyperframe":"6.2.1"}.items():
+            if importlib.metadata.version(name)!=pin:return 27
+        h2=H2Connection();h2.initiate_connection()
+        if not h2.data_to_send().startswith(b"PRI * HTTP/2.0"):return 28
+    except Exception:return 29
     return 0
 
 

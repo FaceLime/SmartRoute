@@ -117,9 +117,9 @@ class Service:
         self.dev=dev;self.migration=None;self.legacy_path=None if dev else legacy_root();self.entry_path=Path(getattr(__import__("sys"),"executable",__file__) if getattr(__import__("sys"),"frozen",False) else __file__).resolve();self.store=Store(path,dev);self.core=Core(self.store.path/"core",exe,xray_exe);self.guard=threading.RLock()
         self.active=None;self.matrix_job=False;self.task="";self.result="";self.shutdown=threading.Event();self.last_change={};self.rotate={}; self.last_update={}
         self.diag=None;self.result_status="";self.core_error=None;self.apply_status="none";self.apply_reason="";self.progress=None;self.cancel_check=threading.Event();self.worker=None;self.stop_requested=threading.Event();self.stop_gate=threading.Lock();self.stop_worker=None
-        self.tun={"supported":os.name=="nt" and not dev and exe is None,"active":False,"status":"idle","reasons":[],"checks":{},"blocked_groups":[],"degraded_groups":[],"dns":None,"cleanup":"not_run","soft_conflicts":[],"hard_conflicts":[],"can_override":False,"hybrid_requested":False,"hybrid_active":False,"hybrid_ready":False,"binding_reason":"not_checked","binding_family":"not_checked","ipv6_capture":None,"ignored_adapters":[],"xray_schema_count":0,"xray_eligible_count":0,"xray_excluded_count":0}
+        self.tun={"supported":os.name=="nt" and not dev and exe is None,"active":False,"status":"idle","reasons":[],"checks":{},"blocked_groups":[],"degraded_groups":[],"dns":None,"cleanup":"not_run","soft_conflicts":[],"hard_conflicts":[],"can_override":False,"hybrid_requested":False,"hybrid_active":False,"hybrid_ready":False,"binding_reason":"not_checked","binding_family":"not_checked","ipv6_capture":None,"ignored_adapters":[],"xray_schema_count":0,"xray_eligible_count":0,"xray_excluded_count":0,"xray_address_status":"not_checked","xray_address_dns":None,"xray_resolved_count":None,"xray_address_failures":{},"xray_address_blocked_groups":[],"start_phase":"not_started","start_error":None}
         self.elevation={"available":False,"admin":False,"status":"idle","reason":""};self.elevation_request=None
-        self._tun_review=None
+        self._tun_review=None;self._tun_review_dns=None
         self._tun_before=None;self._tun_device=None;self._tun_original=None;self._tun_binding=None;self._tun_last_observation=0;self._tun_monitor=None
         self._tun_marker=self.store.path/"tun-recovery.json"
         if self._tun_marker.exists() or is_reparse(self._tun_marker):
@@ -207,7 +207,7 @@ class Service:
     def _tun_preflight(self,hybrid=False,allow_conflicts=False,review=None):
         if not self.tun["supported"]:raise UserError("TUN доступен только на Windows с официальным ядром.")
         if self.tun["active"] or self._tun_before is not None:raise UserError("Сначала отключите TUN.")
-        self.tun.update(status="checking",reasons=[],checks={},blocked_groups=[],degraded_groups=[],soft_conflicts=[],hard_conflicts=[],can_override=False,hybrid_requested=hybrid,binding_reason="not_checked",binding_family="not_checked",ipv6_capture=None,ignored_adapters=[])
+        self.tun.update(status="checking",reasons=[],checks={},blocked_groups=[],degraded_groups=[],soft_conflicts=[],hard_conflicts=[],can_override=False,hybrid_requested=hybrid,binding_reason="not_checked",binding_family="not_checked",ipv6_capture=None,ignored_adapters=[],xray_address_status="not_checked",xray_address_dns=None,xray_resolved_count=None,xray_address_failures={},xray_address_blocked_groups=[])
         try:
             before=tun_windows.read_snapshot(self._owned_pids())
             checks,reasons,hard,soft,_,_=tun_windows.conflict_details(before)
@@ -250,7 +250,7 @@ class Service:
                 reasons.append("Сначала установите проверенное ядро Xray.")
             else:hybrid_ids={ident for ident in schema_ids if hybrid_tun.eligible_for_binding(xnodes[ident],binding)}
             if binding is not None and not hybrid_ids:reasons.append("Нет Xray-узлов с подтверждённой схемой гибридного TUN.")
-        self.tun.update(hybrid_ready=bool(hybrid and hybrid_ids),xray_eligible_count=len(hybrid_ids),xray_excluded_count=len(xnodes)-len(hybrid_ids),hard_conflicts=hard)
+        self.tun.update(hybrid_ready=False,xray_eligible_count=len(hybrid_ids),xray_excluded_count=len(xnodes)-len(hybrid_ids),hard_conflicts=hard)
         if not self.core.running or not self.active:
             reasons.append("Сначала запустите изолированное ядро и проверьте маршруты.")
         elif self._configuration_changed(self.st,self.active):
@@ -270,16 +270,67 @@ class Service:
                 if blocked:reasons.append("Для чувствительных групп и группы по умолчанию нужен проверенный защищённый маршрут, явный DIRECT или блокировка.")
                 if hybrid and not any(g["selected"] in hybrid_ids for g in candidate["groups"].values()):
                     reasons.append("Сначала выберите и проверьте хотя бы один совместимый Xray-маршрут в изолированном режиме.")
-        checks["routes_ready"]=candidate is not None and not blocked
+        checks["routes_ready"]=candidate is not None and not blocked and (not hybrid or any(g["selected"] in hybrid_ids for g in candidate["groups"].values()))
+        checks["addresses_ready"]=None
         can_override=bool(soft and not hard and not allow_conflicts and len(reasons)==1 and checks["routes_ready"])
         status="ready" if not reasons else "warning" if can_override else "blocked"
         self.tun.update(status=status,reasons=reasons,checks=checks,blocked_groups=sorted(blocked),degraded_groups=sorted(degraded),can_override=can_override)
         self.store.diagnostic("tun_preflight","ok" if not reasons else "warning" if can_override else "blocked",checks=checks,blocked_groups=sorted(blocked),degraded_groups=sorted(degraded),soft_count=len(soft),hard_count=len(hard))
         return before,candidate
-    def _tun_preflight_result(self,hybrid=False):
-        self._tun_review=None
-        before,_=self._tun_preflight(hybrid)
-        self._tun_review=(hybrid,tun_windows.soft_identity(self.tun["soft_conflicts"])) if self.tun["status"] in ("ready","warning") else None
+    def _resolve_hybrid_candidate(self,before,base_candidate,dns):
+        """Actual selected DNS pinning; schema admission is not address readiness."""
+        binding=tun_windows.physical_binding(before)
+        if binding is None:raise UserError("Физический интерфейс Xray не подтверждён.")
+        prior_status=self.tun["status"]
+        self.tun.update(status="checking",xray_address_status="checking",xray_address_dns=dns,xray_resolved_count=None,xray_address_failures={},xray_address_blocked_groups=[])
+        class Cancel:
+            def is_set(inner):return self.shutdown.is_set() or self.stop_requested.is_set()
+        try:resolved,failures=hybrid_tun.resolve_nodes_report(all_nodes(self.active),binding,dns,Cancel())
+        except Exception:
+            self.tun.update(status="blocked",hybrid_ready=False,xray_address_status="failed",xray_resolved_count=0,xray_address_failures={"internal_error":self.tun["xray_eligible_count"]},reasons=["Не удалось проверить защищённые адреса Xray. Повторите проверку DNS."],can_override=False)
+            self.tun["checks"].update(addresses_ready=False,routes_ready=False)
+            self.store.diagnostic("hybrid_address_resolution","error",dns=dns,reason="internal_error")
+            raise UserError("Не удалось проверить защищённые адреса Xray.") from None
+        failures={k:int(v) for k,v in failures.items() if k in hybrid_tun.ADDRESS_FAILURES and type(v) is int and v>0}
+        candidate,blocked,degraded=tun_snapshot(self.active,self.routes(),self._healthy_tun,set(resolved))
+        for g in SENSITIVE|{"default"}:
+            group=candidate["groups"][g]
+            if group["mode"] in ("direct","direct_first","vpn_first") and not group.get("allow_direct") and g not in blocked:blocked.append(g)
+        available={k for k,n in all_nodes(candidate).items() if n.get("backend")=="xray" and not n.get("excluded")}
+        selected=any(g.get("selected") in available for g in candidate["groups"].values())
+        admitted=self.tun["xray_eligible_count"];unresolved=max(0,admitted-len(resolved))
+        if unresolved>sum(failures.values()):failures["internal_error"]=failures.get("internal_error",0)+unresolved-sum(failures.values())
+        address_status="failed" if not resolved else "partial" if unresolved else "ready"
+        previous_nodes=all_nodes(base_candidate)
+        base_selected={g:row.get("selected") for g,row in base_candidate["groups"].items() if previous_nodes.get(row.get("selected"),{}).get("backend")=="xray"}
+        address_blocked=sorted(g for g,node in base_selected.items() if node not in resolved)
+        pins_ready=bool(any(node in resolved for node in base_selected.values()) and not set(address_blocked)&(SENSITIVE|{"default"}) and not Cancel().is_set())
+        routes_ready=bool(not blocked and selected and not Cancel().is_set())
+        usable=pins_ready and routes_ready
+        self.tun.update(xray_address_status=address_status,xray_resolved_count=len(resolved),xray_address_failures=failures,xray_address_blocked_groups=address_blocked,blocked_groups=sorted(blocked),degraded_groups=sorted(degraded),hybrid_ready=usable)
+        self.tun["checks"].update(addresses_ready=pins_ready,routes_ready=routes_ready)
+        if not usable:
+            reasons=[]
+            if Cancel().is_set():reasons.append("Подготовка адресов отменена.")
+            elif unresolved:
+                reasons.append("Не подтверждены публичные адреса части Xray-узлов через выбранный защищённый DNS. Проверьте результаты DNS или выберите другой DNS вручную.")
+            if blocked:reasons.append("После подготовки адресов часть обязательных групп не имеет подтверждённого защищённого маршрута. Проверьте эти группы или выберите совместимые узлы.")
+            elif not selected:reasons.append("Ни один выбранный проверенный маршрут Xray не прошёл подготовку адреса. Выберите совместимый маршрут в изолированном режиме.")
+            if not reasons:reasons.append("Подготовка адресов Xray не подтверждена.")
+            self.tun.update(status="blocked",reasons=reasons,can_override=False)
+        else:self.tun["status"]=prior_status
+        self.store.diagnostic("hybrid_address_resolution","ok" if usable else "blocked",dns=dns,admitted=admitted,resolved=len(resolved),failures=failures,address_blocked_groups=address_blocked,blocked_groups=sorted(blocked),degraded_groups=sorted(degraded))
+        return candidate,{k:resolved[k] for k in available},binding,usable
+    def _tun_preflight_result(self,hybrid=False,dns="cloudflare"):
+        self._tun_review=None;self._tun_review_dns=None
+        self.tun.update(start_phase="not_started",start_error=None)
+        before,candidate=self._tun_preflight(hybrid)
+        if hybrid and self.tun["status"] in ("ready","warning"):
+            self._resolve_hybrid_candidate(before,candidate,dns)
+        if self.tun["status"] in ("ready","warning"):
+            self._tun_review=(hybrid,tun_windows.soft_identity(self.tun["soft_conflicts"]))
+            self._tun_review_dns=dns if hybrid else None
+        self.result_status="ok" if self.tun["status"]=="ready" else "warning"
         return "Проверка TUN завершена. "+("Можно включить TUN вручную." if self.tun["status"]=="ready" else "Есть предупреждения, требующие явного подтверждения." if self.tun["status"]=="warning" else "Есть блокирующие условия.")
     def _close_conflict(self,pid,name,started):
         tun_windows.close_gui_conflict(pid,name,started,self._owned_pids())
@@ -308,31 +359,66 @@ class Service:
         self.store.diagnostic("tun_cleanup","ok" if verified else "uncertain",controller_ack=bool(ack),observed=verified)
         self.event("TUN отключён; маршруты и DNS сверены." if verified else "TUN завершён, но восстановление сетевого состояния не подтверждено.")
         return verified
+    def _tun_error_details(self,phase,reason,observation=None,route_mismatch_count=None,post_probe_failed=None):
+        data={"phase":phase,"reason":reason}
+        # Only known core categories are safe to share; never exception text,
+        # command output, raw configs, executable paths, or endpoint data.
+        if phase in ("config_validation","core_start","stop_isolated"):
+            core_error=getattr(self.core,"last_error",None)
+            allowed={"xray_missing","xray_validation_failed","validation_timeout","validation_failed","core_unavailable",
+                     "invalid_configuration","reality_parameters","unsupported_parameters","geodata_unavailable","encryption_parameters",
+                     "invalid_format","uuid_format","proxy_configuration","job_object_failed","tun_not_confirmed","core_exited",
+                     "local_listener_unavailable","launch_failed","start_cancelled","xray_startup_failed","mihomo_spawn_failed",
+                     "mihomo_bootstrap_failed","tun_patch_failed","tun_status_failed","xray_health_failed","xray_start_failed","xray_stop_failed"}
+            if isinstance(core_error,dict) and core_error.get("reason") in allowed:data["core_reason"]=core_error["reason"]
+            bridge_error=getattr(getattr(self.core,"bridge",None),"last_error",None)
+            if isinstance(bridge_error,str) and bridge_error in allowed:data["bridge_reason"]=bridge_error
+        if observation is not None:data["observation"]=copy.deepcopy(observation)
+        if type(route_mismatch_count) is int:data["route_mismatch_count"]=route_mismatch_count
+        if type(post_probe_failed) is int:data["post_probe_failed"]=post_probe_failed
+        return data
     def _start_tun(self,dns,hybrid=False,allow_conflicts=False):
+        self.tun.update(start_phase="preflight",start_error=None)
+        try:return self._start_tun_impl(dns,hybrid,allow_conflicts)
+        except Exception:
+            if self.tun["start_error"] is None:
+                phase=self.tun["start_phase"]
+                reason={"preflight":"preflight_blocked","address_resolution":"address_preparation_failed","config_validation":"config_validation_failed","recheck":"network_changed","stop_isolated":"owned_stop_failed"}.get(phase,"start_failed")
+                if self.shutdown.is_set() or self.stop_requested.is_set():reason="cancelled"
+                details=self._tun_error_details(phase,reason)
+                self.tun.update(start_error=details,start_phase="failed")
+                if self.tun["status"] not in ("uncertain","active"):
+                    self.tun["status"]="blocked"
+                    if not self.tun["reasons"]:self.tun["reasons"]=["Запуск TUN не подтверждён: "+reason+"."]
+                self.store.diagnostic("tun_start","error",cleanup=self.tun["cleanup"],**details)
+            raise
+    def _start_tun_impl(self,dns,hybrid=False,allow_conflicts=False):
         if self.shutdown.is_set() or self.stop_requested.is_set():raise UserError("Запуск отменён: запрошена остановка.")
-        review=self._tun_review;self._tun_review=None
+        review=self._tun_review if not hybrid or self._tun_review_dns==dns else None;self._tun_review=None;self._tun_review_dns=None
         before,candidate=self._tun_preflight(hybrid,allow_conflicts,review)
         if self.tun["status"]!="ready":raise UserError("TUN не запущен. Устраните блокирующие условия проверки.")
         device="SmartRoute-"+secrets.token_hex(4);plan=None;binding=None;base_candidate=candidate
+        address_state=None
         if hybrid:
-            binding=tun_windows.physical_binding(before)
-            if binding is None:raise UserError("Физический интерфейс Xray не подтверждён.")
-            # Resolve before capture via selected authenticated HTTPS DNS. No
-            # raw system DNS or endpoint queries after the TUN starts.
-            resolved=hybrid_tun.resolve_nodes(all_nodes(self.active),binding,dns,self.shutdown)
-            candidate,blocked,degraded=tun_snapshot(self.active,self.routes(),self._healthy_tun,set(resolved))
-            available_ids={k for k,n in all_nodes(candidate).items() if n.get("backend")=="xray" and not n.get("excluded")}
-            if blocked or not available_ids or not any(g.get("selected") in available_ids for g in candidate["groups"].values()):
-                self.tun.update(status="blocked",reasons=["Не удалось подготовить безопасные адреса выбранных Xray-узлов. Проверьте DNS и маршруты или отключите гибридный режим."],blocked_groups=sorted(blocked),hybrid_ready=False)
-                raise UserError("TUN не запущен; адреса Xray не подтверждены.")
-            plan={"alias":binding["alias"],"path":str(self.core.bridge.executable().resolve()),"ipv6":binding["ipv6"],"ips":{k:resolved[k] for k in available_ids}}
+            self.tun["start_phase"]="address_resolution"
+            candidate,pins,binding,usable=self._resolve_hybrid_candidate(before,base_candidate,dns)
+            if not usable:raise UserError("TUN не запущен; выбранные адреса или маршруты Xray не подтверждены.")
+            address_state={k:copy.deepcopy(self.tun[k]) for k in ("xray_address_status","xray_address_dns","xray_resolved_count","xray_address_failures","xray_address_blocked_groups","blocked_groups","degraded_groups","hybrid_ready")}
+            plan={"alias":binding["alias"],"path":str(self.core.bridge.executable().resolve()),"ipv6":binding["ipv6"],"ips":pins}
+        self.tun["start_phase"]="config_validation"
+        self.core.last_error=None
+        if hasattr(self.core,"bridge"):self.core.bridge.last_error=None
         cfg=self.validate_snapshot(candidate,tun_dns=dns,tun_device=device,hybrid_plan=plan)
         self.core.validate(cfg)
+        self.tun["start_phase"]="recheck"
         # Re-read after validation to reduce time-of-check/time-of-use gap.
         fresh,candidate2=self._tun_preflight(hybrid,allow_conflicts,review)
         if self.tun["status"]!="ready" or candidate2!=base_candidate or not tun_windows.same_network(fresh,before) or hybrid and tun_windows.physical_binding(fresh)!=binding:
             self.tun.update(status="blocked",reasons=["Состояние сети или маршрутов изменилось. Повторите проверку TUN."])
             raise UserError("Состояние изменилось; TUN не запущен.")
+        if address_state:
+            self.tun.update(address_state)
+            self.tun["checks"]["addresses_ready"]=True
         with self.guard:
             if self.shutdown.is_set() or self.stop_requested.is_set():raise UserError("Запуск отменён: запрошена остановка.")
             original=copy.deepcopy(self.active);previous=copy.deepcopy(self.core.config)
@@ -341,23 +427,30 @@ class Service:
             atom(self._tun_marker,json.dumps({"boot":fresh["boot"]}).encode())
             self._tun_before=fresh;self._tun_device=device;self._tun_original=original;self._tun_binding=binding
             self.tun.update(status="starting",dns=dns,cleanup="not_run",hybrid_active=bool(plan),ipv6_capture=None)
-            if plan:
-                self.tun.update(xray_eligible_count=len(plan["ips"]),xray_excluded_count=sum(n.get("backend")=="xray" and not n.get("excluded") for n in all_nodes(original).values())-len(plan["ips"]),degraded_groups=sorted(degraded))
+            observation=None;route_mismatch_count=None;post_probe_failed=None
             try:
+                self.tun["start_phase"]="stop_isolated"
                 self.core.stop()
                 if self.stop_requested.is_set() or self.shutdown.is_set():raise UserError("Запуск отменён.")
+                self.tun["start_phase"]="core_start"
                 self.core.start_tun(cfg)
                 if self.stop_requested.is_set() or self.shutdown.is_set():raise UserError("Запуск отменён.")
+                self.tun["start_phase"]="adapter_observation"
                 def confirm_observation(observed):
-                    okay=tun_windows.observed_hybrid(observed,fresh,device,binding) if plan else tun_windows.observed_active(observed,fresh,device)
-                    if okay:self.tun["ipv6_capture"]=tun_windows.observed_ipv6_capture(observed,device)
-                    return okay
+                    nonlocal observation
+                    observation=tun_windows.observation_report(observed,fresh,device,binding if plan else None)
+                    if observation["ok"]:self.tun["ipv6_capture"]=observation["ipv6_split_routes"] and observation["ipv6_dns"]
+                    return observation["ok"]
                 if not tun_windows.wait_observation(confirm_observation,self._owned_pids()):
                     raise UserError("Windows не подтвердил ожидаемые маршруты и DNS TUN.")
+                self.tun["start_phase"]="route_selection"
                 actual=self.routes()
                 expected={p["name"][3:]:p["default-selected"] for p in cfg["proxy-groups"] if p["name"][3:] in META}
-                if actual!=expected:raise UserError("Ядро не подтвердило подготовленные маршруты TUN.")
+                if actual!=expected:
+                    route_mismatch_count=sum(actual.get(g)!=expected.get(g) for g in set(actual)|set(expected))
+                    raise UserError("Ядро не подтвердило подготовленные маршруты TUN.")
                 if plan:
+                    self.tun["start_phase"]="xray_post_probe"
                     # Prove each actually selected Xray route works after system
                     # capture; any failed or ambiguous result rolls back.
                     selected=[(g,n) for g,n in actual.items() if n in plan["ips"]]
@@ -365,19 +458,25 @@ class Service:
                     def post_check(pair):
                         g,n=pair;_,_,url,expect,_,_=META[g]
                         if self.shutdown.is_set() or self.stop_requested.is_set():return False
-                        detail=self.core.probe_detail(n,url,expect,candidate["settings"]["timeout"])
-                        self.store.record(g,n,detail["status"],detail["delay"],detail["reason"],detail["http_code"])
-                        self.store.diagnostic("tun_xray_probe",detail["status"],group=g,node=n,reason=detail["reason"])
-                        return detail["status"]=="ok"
+                        try:
+                            detail=self.core.probe_detail(n,url,expect,candidate["settings"]["timeout"])
+                            self.store.record(g,n,detail["status"],detail["delay"],detail["reason"],detail["http_code"])
+                            self.store.diagnostic("tun_xray_probe",detail["status"],group=g,node=n,reason=detail["reason"])
+                            return detail["status"]=="ok"
+                        except Exception:
+                            self.store.diagnostic("tun_xray_probe","error",group=g,node=n,reason="probe_internal_error")
+                            return False
                     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                         verified_routes=list(pool.map(post_check,selected))
-                    if not all(verified_routes) or not self.core.bridge.running:raise UserError("Выбранные Xray-маршруты не подтверждены после включения TUN.")
+                    post_probe_failed=sum(not okay for okay in verified_routes)
+                    if post_probe_failed or not self.core.bridge.running:raise UserError("Выбранные Xray-маршруты не подтверждены после включения TUN.")
                     # Verify physical interface/route observation again after traffic.
+                    self.tun["start_phase"]="post_probe_observation";observation=None
                     if not tun_windows.wait_observation(confirm_observation,self._owned_pids(),attempts=2):
                         raise UserError("Физический интерфейс изменился во время проверки Xray.")
                 if self.stop_requested.is_set() or self.shutdown.is_set():raise UserError("Запуск отменён.")
                 self.active=candidate
-                self.tun.update(active=True,status="active",reasons=[])
+                self.tun.update(active=True,status="active",reasons=[],start_phase="active",start_error=None)
                 self._tun_last_observation=time.monotonic()
                 if plan and binding and not binding["ipv6"]:
                     # Keep IPv4-only change detection independent from a long
@@ -392,12 +491,28 @@ class Service:
                 self.store.diagnostic("tun_start","ok",dns=dns,hybrid=bool(plan),blocked_groups=self.tun["degraded_groups"])
                 self.event("TUN запущен для системного трафика. Прямые правила и LAN остаются прямыми.")
             except Exception:
-                verified=self._stop_owned()
+                phase=self.tun["start_phase"]
+                reason={"stop_isolated":"owned_stop_failed","core_start":"core_start_failed","route_selection":"route_selection_mismatch","xray_post_probe":"xray_post_probe_failed"}.get(phase,"start_failed")
+                if phase in ("adapter_observation","post_probe_observation"):reason=observation["reason"] if observation else "windows_snapshot_unavailable"
+                if self.stop_requested.is_set() or self.shutdown.is_set():reason="cancelled"
+                details=self._tun_error_details(phase,reason,observation,route_mismatch_count,post_probe_failed)
+                # Record the failed phase before stopping/rollback overwrites
+                # core.last_error or removes its live configuration.
+                self.tun["start_phase"]="rollback"
+                try:verified=self._stop_owned()
+                except Exception:
+                    verified=False
+                    self.tun.update(status="uncertain",cleanup="uncertain",reasons=["Остановка или восстановление сети не подтверждены."])
+                restored=False
                 if verified and previous and not self.shutdown.is_set() and not self.stop_requested.is_set():
-                    try:self.core.start(previous);self.active=original
+                    try:
+                        self.core.start(previous);self.active=original;restored=bool(self.core.running)
                     except Exception:pass
-                self.store.diagnostic("tun_start","error",cleanup=self.tun["cleanup"])
-                raise UserError("TUN не запущен. "+("Предыдущий контур можно использовать в изолированном режиме." if verified else "Восстановление сети не подтверждено; проверьте Windows перед повторным запуском.")) from None
+                details["isolated_restored"]=restored
+                self.tun["start_error"]=details;self.tun["start_phase"]="failed"
+                self.tun["reasons"].append("Запуск TUN не подтверждён: "+reason+".")
+                self.store.diagnostic("tun_start","error",cleanup=self.tun["cleanup"],**details)
+                raise UserError("TUN не запущен ("+reason+"). "+("Предыдущий изолированный контур восстановлен." if restored else "Сеть восстановлена; изолированный контур не запущен." if verified else "Восстановление сети не подтверждено; проверьте Windows перед повторным запуском.")) from None
         return "TUN запущен. Избранные правила могут направлять трафик напрямую; это не kill switch."
     def apply(self,rollback=False,start_allowed=True):
         try:return self._apply(rollback,start_allowed)
@@ -619,16 +734,23 @@ class Service:
             interval=10 if self.tun["hybrid_active"] and self._tun_binding and not self._tun_binding["ipv6"] else 30
             if time.monotonic()-self._tun_last_observation<interval:return True
             self._tun_last_observation=time.monotonic()
+            observation=None
             try:
                 observed=tun_windows.read_snapshot(self._owned_pids())
-                okay=(observed["proxy"] is False and observed["forwarding"] is False and (tun_windows.observed_hybrid(observed,self._tun_before,self._tun_device,self._tun_binding) if self.tun["hybrid_active"] else tun_windows.observed_active(observed,self._tun_before,self._tun_device)))
+                if self.tun["hybrid_active"] and not isinstance(self._tun_binding,dict):
+                    observation={"ok":False,"reason":"binding_missing"}
+                else:observation=tun_windows.observation_report(observed,self._tun_before,self._tun_device,self._tun_binding if self.tun["hybrid_active"] else None)
+                okay=observed["proxy"] is False and observed["forwarding"] is False and observation["ok"]
             except Exception:okay=False
             if okay:
                 self.tun["ipv6_capture"]=tun_windows.observed_ipv6_capture(observed,self._tun_device)
                 return True
             self.cancel_check.set()
             verified=self._stop_owned();self.tun["reasons"].append("Состояние TUN или сети изменилось; ядро остановлено." if verified else "Состояние TUN или сети изменилось; выполнена попытка остановки, восстановление не подтверждено.")
-            self.store.diagnostic("tun_observation","error")
+            reason=observation["reason"] if observation else "windows_snapshot_unavailable"
+            details=self._tun_error_details("runtime_observation",reason,observation)
+            self.tun.update(start_phase="failed",start_error=details)
+            self.store.diagnostic("tun_observation","error",**details)
             return False
     def loop(self):
         while not self.shutdown.wait(10):
@@ -874,8 +996,8 @@ class Service:
             raise UserError("Сначала остановите оставшийся собственный Xray.")
         if a in ("start","apply_config","rollback","download","download_xray") and (self.tun["active"] or self._tun_before is not None or self.tun["cleanup"]=="uncertain"):raise UserError("Сначала отключите TUN и подтвердите восстановление сети.")
         if a=="tun_preflight":
-            if type(d.get("hybrid",False)) is not bool:raise UserError("Некорректный режим TUN.")
-            self.schedule("Проверка Windows для TUN",lambda:self._tun_preflight_result(d.get("hybrid",False)),"tun_preflight");return
+            if type(d.get("hybrid",False)) is not bool or d.get("dns","cloudflare") not in TUN_DNS:raise UserError("Некорректный режим TUN или DNS.")
+            self.schedule("Проверка Windows для TUN",lambda:self._tun_preflight_result(d.get("hybrid",False),d.get("dns","cloudflare")),"tun_preflight");return
         if a=="tun_start":
             if d.get("confirm") is not True or d.get("dns") not in TUN_DNS or type(d.get("hybrid",False)) is not bool or type(d.get("allow_conflicts",False)) is not bool:raise UserError("Явно подтвердите включение TUN и выберите DNS.")
             self.schedule("Запуск TUN",lambda:self._start_tun(d["dns"],d.get("hybrid",False),d.get("allow_conflicts",False)),"tun_start");return

@@ -281,32 +281,50 @@ def same_network(a,b):
         return all(a[k]==b[k] for k in ("admin","proxy","vpn","forwarding","boot")) and soft_identity(conflict_details(a)[3])==soft_identity(conflict_details(b)[3]) and _route_set(a)==_route_set(b) and _dns_set(a)==_dns_set(b) and {(x["Name"],x["InterfaceIndex"],x["Status"],x["HardwareInterface"],str(x.get("InterfaceGuid",""))) for x in a["adapters"]}=={(x["Name"],x["InterfaceIndex"],x["Status"],x["HardwareInterface"],str(x.get("InterfaceGuid",""))) for x in b["adapters"]}
     except (KeyError,ValueError,TypeError):return False
 
-def observed_active(snap,before,device):
+def observation_report(snap,before,device,binding=None):
+    """Fixed local network facts only; never return route/IP/adapter identities."""
+    report={"ok":False,"reason":"snapshot_invalid","adapter_up":False,"ipv4_split_routes":False,"ipv6_split_routes":False,
+            "ipv4_dns":False,"ipv6_dns":False,"ipv6_required":False,"foreign_split_clear":False,"new_virtual_clear":False,
+            "hard_conflicts_clear":False,"soft_conflicts_unchanged":False,"physical_defaults_unchanged":False,
+            "binding_unchanged":None,"binding_reason":None,"external_ipv6_absent":None}
     try:
         adapters=[a for a in snap["adapters"] if a["Name"]==device and a["Status"]=="Up"]
-        if len(adapters)!=1:return False
-        index=int(adapters[0]["InterfaceIndex"])
+        if len(adapters)!=1:report["reason"]="adapter_not_observed";return report
+        report["adapter_up"]=True;index=int(adapters[0]["InterfaceIndex"])
         routes={prefix for i,prefix,_,_ in _route_set(snap) if i==index}
-        # Full IPv4 route captured (split /1s or a default). If host has
-        # IPv6 default, require equivalent IPv6 capture instead of a v4-only leak.
         v4={"0.0.0.0/1","128.0.0.0/1"}<=routes
         old_v6=any(r["DestinationPrefix"]=="::/0" for r in before["routes"]) or any(r["DestinationPrefix"]=="::/0" and int(r["InterfaceIndex"])!=index for r in snap["routes"])
         v6={"::/1","8000::/1"}<=routes
-        # Observe a TUN DNS binding, not merely an API enable flag.
         dns_servers={s for r in snap["dns"] if int(r["InterfaceIndex"])==index for s in r["ServerAddresses"] or []}
-        dns_bound="198.18.0.2" in dns_servers and (not old_v6 or "fdfe:dcba:9876::2" in dns_servers)
-        # Refuse evidence of another capture interface or changed physical
-        # default; an interface/network change should require a fresh session.
         foreign_split=any(int(r["InterfaceIndex"])!=index and r["DestinationPrefix"] in ("0.0.0.0/1","128.0.0.0/1","::/1","8000::/1") for r in snap["routes"])
         def defaults(x,omit=None):return {(int(r["InterfaceIndex"]),r["DestinationPrefix"],r["NextHop"]) for r in x["routes"] if r["DestinationPrefix"] in ("0.0.0.0/0","::/0") and int(r["InterfaceIndex"])!=omit}
         other_virtual=[a for a in snap["adapters"] if a["Status"]=="Up" and a["HardwareInterface"] is not True and int(a["InterfaceIndex"])!=index and not any(int(b["InterfaceIndex"])==int(a["InterfaceIndex"]) and b["Status"]=="Up" for b in before["adapters"])]
         outside={**snap,"adapters":[a for a in snap["adapters"] if int(a["InterfaceIndex"])!=index],"routes":[r for r in snap["routes"] if int(r["InterfaceIndex"])!=index],"dns":[r for r in snap["dns"] if int(r["InterfaceIndex"])!=index]}
         _,_,hard,soft,_,_=conflict_details(outside)
         before_soft=soft_identity(conflict_details(before)[3])
-        # A previously acknowledged warning may disappear, but new processes
-        # or virtual adapters require a fresh preflight.
-        return v4 and (not old_v6 or v6) and dns_bound and not foreign_split and not other_virtual and not hard and set(soft_identity(soft))<=set(before_soft) and defaults(snap,index)==defaults(before)
-    except (KeyError,ValueError,TypeError):return False
+        report.update(ipv4_split_routes=v4,ipv6_split_routes=v6,ipv4_dns="198.18.0.2" in dns_servers,ipv6_dns="fdfe:dcba:9876::2" in dns_servers,
+                      ipv6_required=old_v6,foreign_split_clear=not foreign_split,new_virtual_clear=not other_virtual,hard_conflicts_clear=not hard,
+                      soft_conflicts_unchanged=set(soft_identity(soft))<=set(before_soft),physical_defaults_unchanged=defaults(snap,index)==defaults(before))
+        for okay,reason in ((v4,"ipv4_capture_missing"),(not old_v6 or v6,"ipv6_capture_missing"),
+                           (report["ipv4_dns"],"ipv4_dns_missing"),(not old_v6 or report["ipv6_dns"],"ipv6_dns_missing"),
+                           (report["foreign_split_clear"],"foreign_split_route"),(report["new_virtual_clear"],"new_virtual_adapter"),
+                           (report["hard_conflicts_clear"],"network_conflict"),(report["soft_conflicts_unchanged"],"new_soft_conflict"),
+                           (report["physical_defaults_unchanged"],"physical_default_changed")):
+            if not okay:report["reason"]=reason;return report
+        if binding is not None:
+            outside["interfaces"]=[r for r in snap["interfaces"] if int(r["InterfaceIndex"])!=index]
+            outside["addresses"]=[r for r in snap["addresses"] if int(r["InterfaceIndex"])!=index]
+            fresh,failure=physical_binding_details(outside)
+            report["binding_reason"]=failure;report["binding_unchanged"]=fresh==binding
+            report["external_ipv6_absent"]=_ipv6_local_only(outside)
+            if not report["binding_unchanged"]:report["reason"]="binding_changed";return report
+            if not (v6 and report["ipv6_dns"]) and not (binding.get("ipv6") is False and report["external_ipv6_absent"]):
+                report["reason"]="ipv6_capture_missing";return report
+        report.update(ok=True,reason="ok");return report
+    except (KeyError,ValueError,TypeError,StopIteration):return report
+
+def observed_active(snap,before,device):
+    return observation_report(snap,before,device)["ok"]
 
 def observed_restored(snap,before,device):
     try:
@@ -337,14 +355,5 @@ def observed_ipv6_capture(snap,device):
     except (KeyError,ValueError,TypeError,StopIteration):return False
 
 def observed_hybrid(snap,before,device,binding):
-    if not observed_active(snap,before,device):return False
-    try:
-        index=next(int(a["InterfaceIndex"]) for a in snap["adapters"] if a["Name"]==device and a["Status"]=="Up")
-        outside={**snap,"adapters":[a for a in snap["adapters"] if int(a["InterfaceIndex"])!=index],"routes":[r for r in snap["routes"] if int(r["InterfaceIndex"])!=index],"dns":[r for r in snap["dns"] if int(r["InterfaceIndex"])!=index],"interfaces":[r for r in snap["interfaces"] if int(r["InterfaceIndex"])!=index],"addresses":[r for r in snap["addresses"] if int(r["InterfaceIndex"])!=index]}
-        # A truly IPv4-only Windows host may not create IPv6 TUN routes.
-        # Allow only while a fresh complete snapshot proves no outside
-        # IPv6 egress. Never assume a kill switch: monitor rechecks and
-        # stops on any newly usable external IPv6 path.
-        if physical_binding(outside)!=binding:return False
-        return observed_ipv6_capture(snap,device) or binding.get("ipv6") is False and _ipv6_local_only(outside)
-    except (KeyError,ValueError,TypeError,StopIteration):return False
+    if not isinstance(binding,dict):return False
+    return observation_report(snap,before,device,binding)["ok"]

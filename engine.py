@@ -390,16 +390,19 @@ class Core:
         boot={k:v for k,v in config.items() if k not in ("_xray","_hybrid")}
         if system:boot["tun"]={**config["tun"],"enable":False}
         exe=self.executable();p=self.runtime/"live.json";atom(p,json.dumps(boot,ensure_ascii=False).encode())
+        phase="xray_startup" if config.get("_xray") else "mihomo_spawn"
         try:
             if self.startup_cancelled():raise UserError("Запуск ядра отменён.")
             if config.get("_xray"):
                 if config.get("_hybrid"):self.bridge.start(config["_xray"],config["_hybrid"])
                 else:self.bridge.start(config["_xray"])
             if self.startup_cancelled():raise UserError("Запуск ядра отменён.")
+            phase="mihomo_spawn"
             self.proc=subprocess.Popen([str(exe),"-d",str(self.runtime),"-f",str(p)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=core_env(),creationflags=0x08000000 if os.name=="nt" else 0)
             self.job=win_job(self.proc)
             if os.name=="nt" and not self.job:
                 self._error("startup","job_object_failed");raise UserError("Не удалось создать защищённый Job Object")
+            phase="mihomo_bootstrap"
             for _ in range(50):
                 if self.startup_cancelled():raise UserError("Запуск ядра отменён.")
                 if not self.running:break
@@ -415,13 +418,16 @@ class Core:
                         if system:
                             if self.startup_cancelled():raise UserError("Запуск TUN отменён.")
                             self.tun_attempted=True
+                            phase="tun_patch"
                             self.api("/configs","PATCH",{"tun":config["tun"]},timeout=12)
+                            phase="tun_status"
                             actual=self.api("/configs",timeout=3).get("tun") or {}
                             if actual.get("enable") is not True or actual.get("device")!=config["tun"]["device"]:
                                 self._error("startup","tun_not_confirmed")
                                 raise UserError("Mihomo не подтвердил запуск TUN.")
                         if self.startup_cancelled():raise UserError("Запуск ядра отменён.")
                         if config.get("_xray"):
+                            phase="xray_health"
                             if not self.bridge.running:raise UserError("Xray неожиданно завершился.")
                             owned=self.bridge.proc
                             def watch():
@@ -439,7 +445,7 @@ class Core:
             self._error("startup","core_exited" if exit_code is not None else "local_listener_unavailable",exit_code)
             raise UserError("Изолированное ядро не запустилось или порты заняты")
         except Exception:
-            if self.last_error is None:self._error("startup","launch_failed")
+            if self.last_error is None:self._error("startup","start_cancelled" if self.startup_cancelled() else phase+"_failed")
             self.stop();raise
         finally:p.unlink(missing_ok=True)
     def stop(self):

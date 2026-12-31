@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 PYWEBVIEW = "6.2.1"
+DOH_PINS = {"h2":"4.4.1","hpack":"4.2.0","hyperframe":"6.2.1"}
 PYYAML = "6.0.5"
 ROOT = Path(__file__).resolve().parent
 PIP_ARGS = ["--isolated", "install", "--disable-pip-version-check", "--index-url", "https://pypi.org/simple"]
@@ -51,13 +52,15 @@ class Setup:
         return self.call(["-m", "ensurepip", "--upgrade"]) and self.call(["-m", "pip", "--version"], silent=True)
 
     def ensure_webview(self):
-        if self.available("pywebview", PYWEBVIEW, "webview"):
+        def ready():
+            return self.available("pywebview", PYWEBVIEW, "webview") and all(self.available(name,pin,name) for name,pin in DOH_PINS.items())
+        if ready():
             return True
         self.emit("Installing required native-window dependencies in the local .venv...")
         if not self.ensure_pip():
             return False
-        return (self.call(["-m", "pip", *PIP_ARGS, "-r", str(self.root / "requirements-desktop.txt")]) and
-                self.available("pywebview", PYWEBVIEW, "webview"))
+        return (self.call(["-m", "pip", *PIP_ARGS, "--only-binary=h2,hpack,hyperframe", "-r", str(self.root / "requirements-desktop.txt")]) and
+                ready())
 
     def already_skipped(self):
         try:
@@ -98,7 +101,7 @@ class Setup:
 
     def execute(self, quiet=False):
         if not self.ensure_webview():
-            self.emit("Required pywebview installation failed. Retry Setup.cmd and verify Python/PyPI access.")
+            self.emit("Required native-window or HTTPS DNS dependency installation failed. Retry Setup.cmd and verify Python/PyPI access.")
             return 1
         self.optional_yaml(quiet)
         return 0

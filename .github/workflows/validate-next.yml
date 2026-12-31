@@ -1,0 +1,45 @@
+name: Validate SmartRoute development branch
+on:
+  push:
+    branches: [next]
+    paths:
+      - "*.py"
+      - web/**
+      - tests/**
+      - scripts/**
+      - requirements-desktop.txt
+      - requirements-build.txt
+      - .github/workflows/validate-next.yml
+permissions:
+  contents: read
+concurrency:
+  group: smartroute-next-validation
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch exact public source commit
+        run: |
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Prepare isolated fixtures
+        run: |
+          python3 -m venv .ci-venv
+          .ci-venv/bin/python -m pip install --disable-pip-version-check --only-binary=:all: "PyYAML==6.0.5" "h2==4.4.1" "hpack==4.2.0" "hyperframe==6.2.1"
+          .ci-venv/bin/python scripts/get_test_core.py "$RUNNER_TEMP/mihomo-test"
+          .ci-venv/bin/python scripts/get_test_xray.py "$RUNNER_TEMP/xray-test"
+          npm install --prefix "$RUNNER_TEMP/sr-playwright" --no-save --ignore-scripts playwright@1.62.1
+          "$RUNNER_TEMP/sr-playwright/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Verify unit tests and real local Chromium UI
+        env:
+          SMARTROUTE_TEST_CORE: ${{ runner.temp }}/mihomo-test
+          SMARTROUTE_TEST_XRAY: ${{ runner.temp }}/xray-test
+        run: |
+          .ci-venv/bin/python -m unittest discover -s tests -v
+          .ci-venv/bin/python tests/http_smoke.py
+          node --check web/app.js
+          PYTHON="$PWD/.ci-venv/bin/python" NODE_PATH="$RUNNER_TEMP/sr-playwright/node_modules" node tests/test_ui_011.cjs

@@ -2,3 +2,6 @@ pywebview==6.2.1
 PyYAML==6.0.5
 PyInstaller==6.22.3
 pythonnet==3.2.1
+h2==4.4.1
+hpack==4.2.0
+hyperframe==6.2.1
