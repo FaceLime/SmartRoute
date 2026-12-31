@@ -30,6 +30,7 @@ import zipfile
 
 from engine import atom
 from routing import UserError
+from update_acl import UpdateAccessError, grant_update_read, elevated_update_user, locked_path, VerifiedHandles
 
 REPO = "FaceLime/SmartRoute"
 API_URL = "https://api.github.com/repos/" + REPO + "/releases/latest"
@@ -567,13 +568,17 @@ def live_manifest_from_archive(archive,version,portable=True):
             return parse_live_manifest(z.read(info),version)
     except (OSError,ValueError,zipfile.BadZipFile,RuntimeError,UpdateError):return None,"manifest_invalid"
 
-def _verify_installed_tree(archive, folder, version,portable=False,strict=False):
+def _verify_installed_tree(archive, folder, version,portable=False,strict=False,secure=None):
     """Verify all release files against the already SHA-verified ZIP before launch."""
     expected=set();expected_dirs=set()
+    if secure is not None:secure.hold(folder,directory=True)
     with zipfile.ZipFile(archive,"r") as z:
         for info,parts,directory in _archive_members(z,portable):
             rel=PurePosixPath(*parts[1:]);target=folder.joinpath(*rel.parts)
             for i in range(1,len(rel.parts)):expected_dirs.add(PurePosixPath(*rel.parts[:i]).as_posix())
+            if secure is not None:
+                for i in range(1,len(rel.parts)):secure.hold(folder.joinpath(*rel.parts[:i]),directory=True)
+                secure.hold(target,directory=directory or not rel.parts)
             if directory:
                 if rel.parts:expected_dirs.add(rel.as_posix())
                 if is_reparse(target) or not target.is_dir():fail("unsafe_local_path","Папка текущей версии повреждена.")
@@ -605,6 +610,105 @@ def _verify_installed_tree(archive, folder, version,portable=False,strict=False)
     return folder/("SmartRoute.exe" if portable else "Start.cmd")
 
 
+def _verified_version_paths(archive,folder,version,portable,secure=None):
+    # Use only exact archive member paths. Strict comparison rejects extras,
+    # links and changed files before any ACL is modified.
+    if secure is not None:secure.hold(archive,grantable=False)
+    _verify_installed_tree(archive,folder,version,portable,strict=True,secure=secure)
+    paths={Path(folder)}
+    with zipfile.ZipFile(archive,"r") as z:
+        for _,parts,_ in _archive_members(z,portable):
+            for i in range(2,len(parts)+1):paths.add(Path(folder).joinpath(*parts[1:i]))
+    return sorted(paths,key=lambda p:(len(p.parts),str(p)))
+def _grant_asset_read(root,path,release,staging=False):
+    try:
+        sid=elevated_update_user(root)
+        if sid is None:return 0
+        with VerifiedHandles(root,sid) as verified:
+            verified.hold(path);verify_asset(path,release)
+            return verified.grant([path],staging=staging)
+    except UpdateAccessError as e:fail("update_access",str(e))
+def _grant_version_read(root,archive,folder,version,portable,staging=False):
+    if os.name!="nt":return 0
+    try:
+        sid=elevated_update_user(root)
+        if sid is None:return 0
+        with VerifiedHandles(root,sid) as verified:
+            return verified.grant(_verified_version_paths(archive,folder,version,portable,verified),staging=staging)
+    except UpdateAccessError as e:fail("update_access",str(e))
+def _repair_update_plan(root,transport,secure=None):
+    """Explicit elevated migration of exact verified portable artifacts only.
+
+    No file contents, pointers, settings or ownership are changed. Old ZIPs
+    are self-consistency checked against their digest names and portable
+    manifest; installed trees must match exactly. Official release validation
+    remains independently required by the normal launcher/updater.
+    """
+    root=Path(root)
+    updates=root/"updates";versions=root/"versions"
+    archives={};plan=[]
+    for folder in (updates,versions):
+        if is_reparse(folder) or folder.exists() and not folder.is_dir():fail("unsafe_local_path","Папка обновлений перенаправлена.")
+    if updates.exists():
+        candidates=[p for p in updates.iterdir() if re.fullmatch(r"asset-[0-9a-f]{64}\.zip",p.name)]
+        if len(candidates)>8:fail("update_access","Слишком много сохранённых ZIP для одной безопасной проверки. Права не изменены.")
+        for path in candidates:
+            m=re.fullmatch(r"asset-([0-9a-f]{64})\.zip",path.name)
+            if not m:continue
+            if is_reparse(path) or not path.is_file() or path.stat().st_nlink!=1 or not 1<=path.stat().st_size<=MAX_ASSET:fail("unsafe_local_path","Не подтверждён ZIP обновления.")
+            digest=m[1]
+            if secure is not None:secure.hold(path)
+            with contextlib.nullcontext():
+                verify_asset(path,{"sha256":digest,"size":path.stat().st_size})
+                with zipfile.ZipFile(path,"r") as z:
+                    _archive_members(z,True)
+                    info=z.getinfo("SmartRoute/_internal/SmartRoute-release.json")
+                    if info.file_size>4096:fail("invalid_package","Манифест ZIP обновления повреждён.")
+                    manifest=json.loads(z.read(info));version=manifest.get("version");semver(version)
+                    if manifest!={"schema":1,"layout":"portable","version":version,"python":"3.12","arch":"x64"}:fail("invalid_package","Манифест ZIP обновления повреждён.")
+            # Obtain each exact official versioned manifest over validated TLS;
+            # a local filename, pointer or self-crafted ZIP is not authority.
+            doc=transport._manifest("v"+version)
+            if doc is None:fail("github_unavailable","Не удалось получить официальный манифест версии для восстановления доступа. Права не изменены.")
+            official=parse_release(doc,"0.0.0",portable=True)
+            if official["version"]!=version or official["sha256"]!=digest or official["size"]!=path.stat().st_size:fail("digest_mismatch","ZIP не совпадает с официальным манифестом. Права не изменены.")
+            archives[digest]=(path,version);plan.append(path)
+    if versions.exists():
+        folders=[p for p in versions.iterdir() if re.fullmatch(r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-[0-9a-f]{12}-[0-9a-f]{8}",p.name)]
+        if len(folders)>8:fail("update_access","Слишком много сохранённых версий для одной безопасной проверки. Права не изменены.")
+        for folder in folders:
+            m=re.fullmatch(r"v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))-([0-9a-f]{12})-[0-9a-f]{8}",folder.name)
+            if not m:continue
+            if is_reparse(folder) or not folder.is_dir():fail("unsafe_local_path","Версия обновления перенаправлена.")
+            matching=[p for digest,(p,version) in archives.items() if digest.startswith(m[2]) and version==m[1]]
+            if len(matching)!=1:fail("invalid_package","Не найден точный проверяемый ZIP установленной версии.")
+            plan.extend(_verified_version_paths(matching[0],folder,m[1],True,secure))
+    # If current.json refers to the current release, independently require its
+    # recorded full digest and package match before changing any ACL.
+    if (updates/"current.json").exists():
+        if secure is not None:secure.hold(updates/"current.json",grantable=False)
+        current_launcher(root,"0.0.0",require_new=False)
+    if not plan:fail("update_access","Не найдены проверенные файлы обновления для восстановления.")
+    return plan
+
+def repair_update_access(root):
+    root=Path(root)
+    sid=elevated_update_user(root) if os.name=="nt" else None
+    if sid is None:fail("update_access","Нужен подтверждённый исходный пользователь с правами администратора.")
+    secure=(Path(os.path.abspath(root)),sid)
+    # DPAPI vault, when present, must also belong to this same user. Read it
+    # solely to verify decryption; no plaintext is retained, logged or written.
+    settings=root/"settings.dpapi"
+    if settings.exists() or is_reparse(settings):
+        if is_reparse(settings) or not settings.is_file() or settings.stat().st_nlink!=1 or not 1<=settings.stat().st_size<=20*1024*1024:fail("update_access","Не подтверждено хранилище исходного пользователя.")
+        try:
+            from engine import dpapi
+            with locked_path(settings,directory=False,verify=secure):value=dpapi(settings.read_bytes(),True);del value
+        except Exception:fail("update_access","Не подтверждено хранилище исходного пользователя.")
+    with VerifiedHandles(root,sid) as verified:
+        plan=_repair_update_plan(root,GitHubTransport(),verified)
+        return verified.grant(plan)
+
 def current_launcher(root, current, require_new=True):
     """Resolve the current version pointer without accepting arbitrary paths."""
     semver(current);root=Path(root);updates=root/"updates";pointer=updates/"current.json"
@@ -623,6 +727,7 @@ def current_launcher(root, current, require_new=True):
         verify_asset(archive,release)
         return _verify_installed_tree(archive,folder,release["version"],release.get("portable",False))
     except UpdateError:raise
+    except PermissionError:fail("update_access","Нет доступа к проверенным файлам обновления текущего пользователя Windows.")
     except Exception:fail("unsafe_pointer","Указатель текущей версии повреждён.")
 
 
@@ -854,6 +959,7 @@ class Updater:
                         if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
                         cache=self._cache_path(release)
                         if is_reparse(cache):fail("unsafe_local_path","Кэш обновления перенаправлен.")
+                        _grant_asset_read(self.root,path,release,staging=True)
                         os.replace(path,cache)
                         self.staged=release
                         self._set_live_compatibility(release,cache)
@@ -921,6 +1027,7 @@ class Updater:
                     if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
                     if self._read_live_pointer()!=previous_pointer:fail("pointer_changed","Указатель версии изменился. Повторите обновление.")
                     if final.exists() or is_reparse(final):fail("unsafe_local_path","Папка новой версии уже существует.")
+                    _grant_version_read(self.root,archive,app,release["version"],True,staging=True)
                     os.rename(app,final)
                 # Re-verify the exact final immutable tree against official bytes
                 # immediately before handing its executable to the owner.
@@ -1063,6 +1170,7 @@ class Updater:
                 with self.lock:
                     if self.shutdown.is_set():fail("cancelled","Приложение завершает работу.")
                     # Atomic same-filesystem directory move. Never overwrite an old version.
+                    _grant_version_read(self.root,candidate,app,release["version"],release["portable"],staging=True)
                     os.rename(app,final)
                     history_source=next((r.get("source") for r in reversed(self.history) if r["event"]=="downloaded" and r["version"]==release["version"]),None)
                     self.history.append({"event":"installed","version":release["version"],"time":self.clock(),"source":history_source})

@@ -20,7 +20,8 @@ VERSION_DIR = re.compile(r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-[0-9a
 
 
 class PortableError(RuntimeError):
-    """Fixed user-facing errors only."""
+    """Fixed user-facing errors only; optional safe section code."""
+    def __init__(self,message,section=None):super().__init__(message);self.section=section
 
 
 def legacy_root(environ=None):
@@ -67,8 +68,9 @@ def _category(data,path):
     return "прочие данные"
 
 def _inaccessible(data,path):
-    return PortableError("Не удалось безопасно проверить папку data (раздел: "+_category(data,path)+"). "
-        "Проверьте доступ текущей учётной записи Windows к папке SmartRoute. Данные не удалены.")
+    category=_category(data,path)
+    return PortableError("Не удалось безопасно проверить папку data (раздел: "+category+"). "
+        "Проверьте доступ текущей учётной записи Windows к папке SmartRoute. Данные не удалены.","updates" if category=="обновления" else None)
 
 def _inspect(data,path,missing=False):
     try:info=Path(path).lstat()
@@ -101,6 +103,16 @@ def validate_data_root(data):
     if info is None:return
     if not stat.S_ISDIR(info.st_mode):raise PortableError("Путь data не является папкой.")
     _scan_tree(data,data,True)
+
+def validate_update_repair_root(data):
+    """Only for the explicit recovery child, never ordinary application launch."""
+    data=Path(data)
+    info=_inspect(data,data)
+    if not stat.S_ISDIR(info.st_mode) or not _valid_marker(data):raise PortableError("Не подтверждена исходная portable-папка. Данные не изменены.")
+    for name in ("updates","versions","instance.lock"):
+        info=_inspect(data,data/name,missing=True)
+        if info is not None and not (stat.S_ISREG(info.st_mode) if name=="instance.lock" else stat.S_ISDIR(info.st_mode)):
+            raise PortableError("Небезопасный путь восстановления обновлений. Данные не изменены.")
 
 def _probe_directory(data,path):
     """Create/delete own empty probe only, never modify existing app data."""

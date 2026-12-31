@@ -20,9 +20,10 @@ import threading
 import time
 
 from app import Handler, Server, Service, free_port, APP_VERSION, ROOT
-from portable import PortableError, legacy_root, resolve_data_root, prepare_data_root, migration_message, validate_data_root, check_data_access, create_webview_session, cleanup_webview_session
-from updater import current_launcher, open_launcher, UpdateError
-from elevation import ParentHandoff,await_parent,ElevationError,admin as current_admin
+from portable import PortableError, legacy_root, resolve_data_root, prepare_data_root, migration_message, validate_data_root, check_data_access, create_webview_session, cleanup_webview_session, validate_update_repair_root
+from updater import current_launcher, open_launcher, UpdateError, repair_update_access
+from update_acl import UpdateAccessError, protected_update_artifacts
+from elevation import ParentHandoff,await_parent,ElevationError,admin as current_admin,request_update_acl_repair,verify_update_acl_repair_child
 from session_ipc import IPCError, PeerClient, inherited_streams, owner_alive, serve_self_test, startup_deadline, ROLE, TEST_ROLE
 from session_owner import SessionOwner
 
@@ -61,9 +62,9 @@ def webview2_available(registry=None) -> bool:
 
 
 @contextlib.contextmanager
-def instance_lock(root: Path, wait_seconds: float = 0):
+def instance_lock(root: Path, wait_seconds: float = 0, repair_update=False):
     """Use the same OS byte-lock and never remove a live instance lock."""
-    validate_data_root(root)
+    (validate_update_repair_root if repair_update else validate_data_root)(root)
     try:
         root.mkdir(parents=True, exist_ok=True)
         file=(root/"instance.lock").open("a+b")
@@ -613,11 +614,31 @@ def frozen_self_test():
     return 0
 
 
+def _confirm_update_acl_repair(already_elevated=False):
+    try:
+        return ctypes.windll.user32.MessageBoxW(None,"Windows ограничила чтение файлов обновления после запуска с повышенными правами. Восстановить только чтение/запуск проверенных ZIP и версий для текущего пользователя? "+("" if already_elevated else "Потребуется UAC. ")+"Настройки, подписки, история и сеть не изменяются. Если приложение уже работает, закройте его самостоятельно.","SmartRoute — доступ к обновлениям",0x34)==6
+    except Exception:return False
+
+def _repair_update_child(args):
+    """Never enter LocalRuntime or start any owned core in this process."""
+    try:
+        if not getattr(sys,"frozen",False):raise StartupError("Восстановление доступно только в portable SmartRoute.exe.")
+        root=resolve_data_root(sys.executable,True,legacy_root())
+        verify_update_acl_repair_child(root,args)
+        with instance_lock(root,wait_seconds=0,repair_update=True):
+            repair_update_access(root);validate_data_root(root)
+        return 0
+    except (StartupError,PortableError,ElevationError,UpdateError,UpdateAccessError) as e:show_error(str(e));return 1
+    except Exception:show_error("Не удалось безопасно восстановить доступ к обновлениям. Данные не удалены.");return 1
+
 def main() -> int:
     if sys.argv[1:]==[TEST_ROLE]:return serve_self_test(APP_VERSION)
     if sys.argv[1:]==[ROLE]:return run_ui_child()
     if ROLE in sys.argv[1:] or TEST_ROLE in sys.argv[1:]:return 40
     if "--self-test" in sys.argv[1:]:return frozen_self_test()
+    if "--repair-update-access" in sys.argv[1:]:
+        if os.name!="nt" or len(sys.argv)!=4 or sys.argv[1]!="--repair-update-access":return 1
+        return _repair_update_child(sys.argv[2:])
     if os.name != "nt":
         show_error("SmartRoute Desktop предназначен для Windows.")
         return 1
@@ -640,7 +661,24 @@ def main() -> int:
         if elevation_child:
             if not frozen or len(sys.argv)!=5 or sys.argv[1]!="--elevated-restart":raise StartupError("Некорректный перезапуск SmartRoute.")
             await_parent(root,sys.argv[2:])
-        validate_data_root(root)
+        repaired=False
+        try:validate_data_root(root)
+        except PortableError as e:
+            if not frozen or elevation_child or current_admin() or e.section!="updates" or not _confirm_update_acl_repair():raise
+            request_update_acl_repair(root);validate_data_root(root);repaired=True
+        # Old root launchers validate data before following the new pointer.
+        # Offer recovery from the first elevated launch of the fixed build,
+        # without requiring the user to replace their root launcher or stop
+        # another instance. Declining leaves the old artifacts untouched.
+        if frozen and current_admin() and (root/"updates").is_dir():
+            try:
+                with instance_lock(root,wait_seconds=0,repair_update=True):
+                    try:needed=protected_update_artifacts(root)
+                    except UpdateAccessError:needed=False # no positive linked-token denial evidence
+                    if needed and _confirm_update_acl_repair(already_elevated=True):
+                        repair_update_access(root);validate_data_root(root);repaired=True
+            except (UpdateAccessError,UpdateError,PortableError) as e:
+                show_error(str(e))
         if not elevation_child and "--rollback" not in sys.argv[1:]:
             try:
                 redirect=current_launcher(root,APP_VERSION)
@@ -648,7 +686,11 @@ def main() -> int:
                     open_launcher(redirect)
                     return 0
             except UpdateError as exc:
-                raise StartupError(str(exc)+" Запусти прежний SmartRoute.exe с параметром --rollback (или Rollback.cmd в исходной сборке).") from None
+                if frozen and not repaired and not current_admin() and exc.code=="update_access" and _confirm_update_acl_repair():
+                    request_update_acl_repair(root);validate_data_root(root)
+                    redirect=current_launcher(root,APP_VERSION)
+                    if redirect:open_launcher(redirect);return 0
+                else:raise StartupError(str(exc)+" Запусти прежний SmartRoute.exe с параметром --rollback (или Rollback.cmd в исходной сборке).") from None
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SmartRoute.Desktop")
         except Exception:

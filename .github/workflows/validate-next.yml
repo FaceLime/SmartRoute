@@ -74,4 +74,5 @@ jobs:
           & $python -c "from installed_apps import scan_installed_apps; result=scan_installed_apps(); assert result['supported'] and result['status'] in ('ok','partial'); print('Read-only Windows app inventory:', result['status'], len(result['apps']))"
           & $python scripts/windows_core_smoke.py
           & $python scripts/windows_session_smoke.py
+          & $python scripts/windows_update_acl_smoke.py
           & $python scripts/build_windows.py --out dist

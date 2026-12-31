@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import sys
-from portable import resolve_data_root,legacy_root,validate_data_root
+from portable import resolve_data_root,legacy_root,validate_data_root,validate_update_repair_root
 from updater import is_reparse
 
 class ElevationError(RuntimeError):
@@ -58,7 +58,7 @@ def user_sid():
 def root_digest(root):
     return hashlib.sha256(os.path.normcase(str(Path(root).resolve(strict=True))).encode("utf-8")).hexdigest()
 
-def verified_executable(root):
+def verified_executable(root,repair_only=False):
     if os.name!="nt" or not getattr(sys,"frozen",False):raise _fail("identity")
     try:
         path=Path(sys.executable)
@@ -67,7 +67,7 @@ def verified_executable(root):
         if not 0<size<len(buffer) or path.name.casefold()!="smartroute.exe" or not path.is_file() or is_reparse(path) or path.resolve()!=Path(buffer.value).resolve():raise ValueError()
         expected=resolve_data_root(path,True,legacy_root())
         if expected.resolve()!=Path(root).resolve():raise ValueError()
-        validate_data_root(root)
+        (validate_update_repair_root if repair_only else validate_data_root)(root)
         return path.resolve(strict=True)
     except Exception:raise _fail("identity") from None
 
@@ -149,3 +149,22 @@ def await_parent(root,args):
         if _wait([handles["go"],handles["cancel"]],150)!=0:raise _fail("cancelled")
     finally:
         for handle in handles.values():_close(handle)
+
+
+def request_update_acl_repair(root):
+    """Explicit UAC repair child, not a network/elevation restart."""
+    if admin():raise _fail("identity")
+    path=verified_executable(root,repair_only=True);sid=user_sid();digest=root_digest(root)
+    child=_runas(path,f"--repair-update-access {sid} {digest}")
+    try:
+        if _wait([child],180)!=0:raise _fail("failed")
+        code=W.DWORD()
+        if not _kernel("GetExitCodeProcess",W.BOOL,[W.HANDLE,ctypes.POINTER(W.DWORD)])(child,ctypes.byref(code)) or code.value!=0:raise _fail("identity")
+    finally:_close(child)
+
+def verify_update_acl_repair_child(root,args):
+    if len(args)!=2:raise _fail("identity")
+    sid,digest=args
+    if not re.fullmatch(r"S-1-(?:[0-9]+-)*[0-9]+",sid) or len(sid)>184 or not re.fullmatch(r"[0-9a-f]{64}",digest):raise _fail("identity")
+    verified_executable(root,repair_only=True)
+    if not admin() or user_sid()!=sid or root_digest(root)!=digest:raise _fail("identity")
