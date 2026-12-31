@@ -1,0 +1,249 @@
+"""Isolated Mihomo process: no TUN, registry, DNS or system-proxy writes."""
+import base64, contextlib, ctypes, hashlib, http.client, io, json, os, platform, queue, re, secrets, socket, ssl, subprocess, tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile
+from pathlib import Path
+from routing import UserError
+
+VERSION="v1.19.36"
+ASSETS={
+"AMD64":("mihomo-windows-amd64-v1-v1.19.36.zip","a8d1ed596cf647bcc6075a4b277c75b5a11335e4c8d894efc3d663c412f99da1"),
+"ARM64":("mihomo-windows-arm64-v1.19.36.zip","814bfafc43d5d5ddc51b7cf9d8c97f8a083a84b8ba9aab1a002d6ca4a69a96ed"),
+"x86":("mihomo-windows-386-v1.19.36.zip","af2953bb43ee0eb8d64d0937c5d8caccf23718c80896e2d7e582c75348d7f9c5")}
+def atom(path,data):
+    p=Path(path);p.parent.mkdir(parents=True,exist_ok=True)
+    fd,tmp=tempfile.mkstemp(dir=p.parent,prefix=".tmp-")
+    try:
+        with os.fdopen(fd,"wb") as f:f.write(data);f.flush();os.fsync(f.fileno())
+        os.replace(tmp,p)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+def dpapi(data,decrypt=False):
+    if os.name!="nt":raise UserError("DPAPI доступен только на Windows")
+    class Blob(ctypes.Structure):
+        _fields_=[("cbData",ctypes.c_ulong),("pbData",ctypes.POINTER(ctypes.c_ubyte))]
+    buf=(ctypes.c_ubyte*len(data)).from_buffer_copy(data); src=Blob(len(data),buf); out=Blob()
+    fn=ctypes.windll.crypt32.CryptUnprotectData if decrypt else ctypes.windll.crypt32.CryptProtectData
+    fn.restype=ctypes.c_int
+    if not fn(ctypes.byref(src),None,None,None,None,1,ctypes.byref(out)):raise UserError("Не удалось открыть хранилище DPAPI текущего пользователя")
+    try:return ctypes.string_at(out.pbData,out.cbData)
+    finally:
+        free=ctypes.windll.kernel32.LocalFree;free.argtypes=[ctypes.c_void_p];free.restype=ctypes.c_void_p
+        free(ctypes.cast(out.pbData,ctypes.c_void_p))
+class Vault:
+    def __init__(self, path, dev=False):self.path=Path(path);self.dev=dev
+    def save(self,data):
+        raw=json.dumps(data,ensure_ascii=False,allow_nan=False).encode("utf-8")
+        atom(self.path,raw if self.dev else dpapi(raw))
+    def load(self):
+        raw=self.path.read_bytes()
+        return json.loads(raw if self.dev else dpapi(raw,True))
+def get_asset():
+    arch=os.environ.get("PROCESSOR_ARCHITEW6432",platform.machine())
+    key={"amd64":"AMD64","x86_64":"AMD64","arm64":"ARM64","aarch64":"ARM64","x86":"x86","i386":"x86"}.get(arch.lower())
+    if not key:raise UserError("Архитектура Windows не поддержана")
+    return ASSETS[key]
+def download_core(root,cancel=None,write_lock=None):
+    if os.name!="nt":raise UserError("Скачивание Windows-ядра доступно на Windows")
+    name,digest=get_asset();path=root/name
+    url=f"https://github.com/MetaCubeX/mihomo/releases/download/{VERSION}/{name}"
+    try:
+        with urllib.request.urlopen(url,timeout=60) as resp:
+            blob=resp.read(60_000_001)
+        if len(blob)>60_000_000 or hashlib.sha256(blob).hexdigest()!=digest:raise UserError("SHA-256 архива не совпадает. Ядро не установлено.")
+        with (write_lock if write_lock is not None else contextlib.nullcontext()):
+            if cancel is not None and cancel.is_set():raise UserError("Приложение завершает работу")
+            atom(path,blob)
+            return prepare_exe(root)
+    except UserError:raise
+    except Exception:raise UserError("Не удалось загрузить официальный архив. Проверьте доступ GitHub через Happ.")
+def prepare_exe(root):
+    name,digest=get_asset();path=root/name
+    if not path.is_file():raise UserError("Сначала скачайте проверенное ядро на вкладке Обзор")
+    blob=path.read_bytes()
+    if hashlib.sha256(blob).hexdigest()!=digest:raise UserError("Архив ядра не прошёл SHA-256")
+    with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+        entries=[i for i in archive.infolist() if i.filename.lower().endswith(".exe") and "mihomo" in i.filename.lower() and i.file_size<150_000_000]
+        if len(entries)!=1:raise UserError("Неожиданный состав официального архива")
+        data=archive.read(entries[0])
+    exe=root/"mihomo.exe"
+    if not exe.exists() or hashlib.sha256(exe.read_bytes()).digest()!=hashlib.sha256(data).digest():atom(exe,data)
+    return exe
+def free_port(preferred):
+    for port in range(preferred,preferred+100):
+        if port==8766:continue
+        with socket.socket() as s:
+            try:s.bind(("127.0.0.1",port));return port
+            except OSError:pass
+    raise UserError("Нет свободного локального порта")
+def win_job(proc):
+    """Kill-on-close job: only our spawned process, never Happ."""
+    if os.name!="nt":return None
+    from ctypes import wintypes as w
+    class Basic(ctypes.Structure):
+        _fields_=[("PerProcessUserTimeLimit",ctypes.c_longlong),("PerJobUserTimeLimit",ctypes.c_longlong),("LimitFlags",w.DWORD),("MinimumWorkingSetSize",ctypes.c_size_t),("MaximumWorkingSetSize",ctypes.c_size_t),("ActiveProcessLimit",w.DWORD),("Affinity",ctypes.c_size_t),("PriorityClass",w.DWORD),("SchedulingClass",w.DWORD)]
+    class IO(ctypes.Structure):
+        _fields_=[(x,ctypes.c_ulonglong) for x in ("ReadOperationCount","WriteOperationCount","OtherOperationCount","ReadTransferCount","WriteTransferCount","OtherTransferCount")]
+    class Ext(ctypes.Structure):
+        _fields_=[("BasicLimitInformation",Basic),("IoInfo",IO),("ProcessMemoryLimit",ctypes.c_size_t),("JobMemoryLimit",ctypes.c_size_t),("PeakProcessMemoryUsed",ctypes.c_size_t),("PeakJobMemoryUsed",ctypes.c_size_t)]
+    k=ctypes.windll.kernel32
+    k.CreateJobObjectW.restype=w.HANDLE;k.CreateJobObjectW.argtypes=[ctypes.c_void_p,w.LPCWSTR]
+    k.SetInformationJobObject.argtypes=[w.HANDLE,ctypes.c_int,ctypes.c_void_p,w.DWORD]
+    k.AssignProcessToJobObject.argtypes=[w.HANDLE,w.HANDLE];k.CloseHandle.argtypes=[w.HANDLE]
+    job=k.CreateJobObjectW(None,None)
+    if not job:return None
+    ext=Ext();ext.BasicLimitInformation.LimitFlags=0x2000
+    if not k.SetInformationJobObject(job,9,ctypes.byref(ext),ctypes.sizeof(ext)) or not k.AssignProcessToJobObject(job,w.HANDLE(int(proc._handle))):
+        k.CloseHandle(job);return None
+    return job
+class Core:
+    def __init__(self,root,exe_override=None):
+        self.root=Path(root);self.root.mkdir(parents=True,exist_ok=True);self.runtime=self.root/"runtime";self.runtime.mkdir(exist_ok=True)
+        for filename in ("live.json","candidate.json"):(self.runtime/filename).unlink(missing_ok=True)
+        self.exe_override=exe_override; self.proc=None;self.job=None;self.config=None;self.mixed=None;self.controller=None;self.secret=None;self.probe_slots=queue.Queue();self.last_error=None
+        self.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    @property
+    def running(self):return self.proc is not None and self.proc.poll() is None
+    @property
+    def installed(self):return bool(self.exe_override or (os.name=="nt" and (self.root/get_asset()[0]).is_file()))
+    def executable(self):return Path(self.exe_override) if self.exe_override else prepare_exe(self.root)
+    def api(self,path,method="GET",data=None,timeout=8):
+        if not self.running:raise UserError("Тестовое ядро не запущено")
+        req=urllib.request.Request(f"http://127.0.0.1:{self.controller}"+path,method=method,headers={"Authorization":"Bearer "+self.secret,"Content-Type":"application/json"},data=json.dumps(data).encode() if data is not None else None)
+        with self.opener.open(req,timeout=timeout) as r:
+            raw=r.read(3_000_000)
+        return json.loads(raw) if raw else {}
+    def _error(self,stage,reason,code=None,nodes=None):
+        self.last_error={"stage":stage,"reason":reason}
+        if code is not None:self.last_error["code"]=int(code)
+        if nodes:self.last_error["nodes"]=list(nodes)[:20]
+    def validate(self,config):
+        p=self.runtime/"candidate.json"
+        self.last_error=None
+        try:
+            exe=self.executable();atom(p,json.dumps(config,ensure_ascii=False).encode())
+            result=subprocess.run([str(exe),"-t","-d",str(self.runtime),"-f",str(p)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=30,creationflags=0x08000000 if os.name=="nt" else 0)
+            if result.returncode:
+                # Official core's raw error can include server addresses/passwords. Keep only
+                # known opaque IDs and a small set of static categories; never return stdout.
+                raw=(result.stdout or b"")[-100000:].decode("utf-8","replace").lower()
+                ids=[n["name"] for n in config.get("proxies",[]) if re.fullmatch(r"N-[0-9a-f]{20}",n.get("name","")) and n["name"].lower() in raw]
+                reason="invalid_configuration"
+                for terms,label in [(("reality","public key"),"reality_parameters"),(("unsupported","not support","unknown proxy"),"unsupported_parameters"),(("geoip","geosite","geodata","mmdb"),"geodata_unavailable"),(("cipher","encrypt"),"encryption_parameters"),(("yaml","json","unmarshal"),"invalid_format"),(("uuid",),"uuid_format"),(("proxy", "adapter"),"proxy_configuration")]:
+                    if any(term in raw for term in terms):reason=label;break
+                self._error("validation",reason,result.returncode,ids)
+                hint=(" Узлы: "+", ".join(ids)+".") if ids else ""
+                raise UserError("Mihomo отклонил конфигурацию ("+reason+")."+hint+" Отключите несовместимые узлы или последние правила.")
+        except subprocess.TimeoutExpired:
+            self._error("validation","validation_timeout")
+            raise UserError("Проверка конфигурации Mihomo превысила 30 секунд")
+        except UserError:
+            if self.last_error is None:self._error("validation","core_unavailable")
+            raise
+        except Exception:
+            self._error("validation","validation_failed")
+            raise UserError("Не удалось проверить конфигурацию Mihomo")
+        finally:p.unlink(missing_ok=True)
+    def start(self,config):
+        if self.running:raise UserError("Ядро уже работает")
+        # Double-lock isolation independently of the compiler.
+        if config.get("tun",{}).get("enable") is not False or config.get("allow-lan") is not False or config.get("bind-address")!="127.0.0.1" or not config["external-controller"].startswith("127.0.0.1:") or config.get("dns",{}).get("enable") is not False:raise UserError("Изоляция не подтверждена")
+        if any(l.get("listen")!="127.0.0.1" or l.get("type")!="mixed" or l.get("udp") is not False for l in config.get("listeners",[])):raise UserError("Небезопасный тестовый listener")
+        self.validate(config)
+        self.mixed=config["mixed-port"];self.controller=int(config["external-controller"].split(":")[-1]);self.secret=config["secret"]
+        exe=self.executable();p=self.runtime/"live.json";atom(p,json.dumps(config,ensure_ascii=False).encode())
+        try:
+            self.proc=subprocess.Popen([str(exe),"-d",str(self.runtime),"-f",str(p)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=0x08000000 if os.name=="nt" else 0)
+            self.job=win_job(self.proc)
+            if os.name=="nt" and not self.job:
+                self._error("startup","job_object_failed");raise UserError("Не удалось создать защищённый Job Object")
+            for _ in range(50):
+                if not self.running:break
+                try:
+                    ver=self.api("/version",timeout=0.4)
+                    check=self.api("/configs",timeout=0.5)
+                    if ver.get("meta") and check.get("mixed-port")==self.mixed and not (check.get("tun") or {}).get("enable",False):
+                        # Health-check all local listeners too, not API alone.
+                        for port in [self.mixed]+[l["port"] for l in config.get("listeners",[])]:
+                            with socket.create_connection(("127.0.0.1",port),timeout=.3):pass
+                        self.config=config;self.probe_slots=queue.Queue()
+                        for i,l in enumerate(config.get("listeners",[])):self.probe_slots.put((i,l["port"]))
+                        self.last_error=None
+                        return
+                except Exception:time.sleep(.2)
+            exit_code=self.proc.poll() if self.proc else None
+            self._error("startup","core_exited" if exit_code is not None else "local_listener_unavailable",exit_code)
+            raise UserError("Изолированное ядро не запустилось или порты заняты")
+        except Exception:
+            if self.last_error is None:self._error("startup","launch_failed")
+            self.stop();raise
+        finally:p.unlink(missing_ok=True)
+    def stop(self):
+        if self.running:
+            self.proc.terminate()
+            try:self.proc.wait(4)
+            except subprocess.TimeoutExpired:self.proc.kill();self.proc.wait()
+        if self.job:
+            ctypes.windll.kernel32.CloseHandle(self.job);self.job=None
+        self.proc=None;self.config=None
+        for f in ("live.json","candidate.json"):(self.runtime/f).unlink(missing_ok=True)
+    def select(self,g,node):
+        path="/proxies/"+urllib.parse.quote("SR-"+g,safe="")
+        self.api(path,"PUT",{"name":node})
+        if self.api(path).get("now")!=node:raise UserError("Маршрут не подтверждён ядром")
+    def probe(self,node,url,expected,timeout):
+        result=self.probe_detail(node,url,expected,timeout)
+        return result["status"],result["delay"]
+    def probe_detail(self,node,url,expected,timeout):
+        # Dedicated per-worker listener/selector; never changes a production group.
+        def outcome(status,reason,delay=None,http_code=None):
+            return {"status":status,"reason":reason,"delay":delay,"http_code":http_code}
+        slot_queue=self.probe_slots
+        try:slot,port=slot_queue.get(timeout=timeout)
+        except queue.Empty:return outcome("error","probe_slot_unavailable")
+        conn=None
+        selected=False
+        try:
+            try:self.select("probe-"+str(slot),node);selected=True
+            except Exception:return outcome("error","probe_selector_failed")
+            target=urllib.parse.urlsplit(url)
+            if target.scheme not in ("https","http") or not target.hostname:return outcome("error","invalid_target")
+            auth="Basic "+base64.b64encode(("smartroute:"+self.secret).encode()).decode()
+            path=urllib.parse.urlunsplit(("", "", target.path or "/", target.query, ""))
+            start=time.monotonic()
+            if target.scheme=="https":
+                # TLS validation is mandatory; the target hostname is SNI/verification host
+                # after CONNECT. Proxy-Authorization is a CONNECT header, never origin data.
+                conn=http.client.HTTPSConnection("127.0.0.1",port,timeout=timeout,context=ssl.create_default_context())
+                conn.set_tunnel(target.hostname,target.port or 443,headers={"Proxy-Authorization":auth})
+                conn.request("GET",path,headers={"User-Agent":"SmartRoute/0.1.1","Connection":"close"})
+            else:
+                conn=http.client.HTTPConnection("127.0.0.1",port,timeout=timeout)
+                conn.request("GET",url,headers={"Proxy-Authorization":auth,"User-Agent":"SmartRoute/0.1.1","Connection":"close"})
+            resp=conn.getresponse();delay=max(1,round((time.monotonic()-start)*1000))
+            code=resp.status
+            for part in expected.split("/"):
+                bounds=part.split("-")
+                if int(bounds[0])<=code<=int(bounds[-1]):return outcome("ok","expected_http_status",delay,code)
+            if code in (403,429):return outcome("uncertain","http_access_or_rate_limit",delay,code)
+            if code==407:return outcome("error","local_proxy_auth",delay,code)
+            return outcome("fail","unexpected_http_status",delay,code)
+        except ssl.SSLCertVerificationError:return outcome("fail","tls_certificate")
+        except ssl.SSLError:return outcome("fail","tls_handshake")
+        except (socket.timeout,TimeoutError):return outcome("fail","network_timeout")
+        except ConnectionRefusedError:return outcome("error","local_listener_unavailable")
+        except OSError as e:
+            # CPython's CONNECT error carries status; never copy raw exception text.
+            match=re.search(r"Tunnel connection failed: (\d{3})",str(e))
+            if match:
+                code=int(match.group(1))
+                if code==407:return outcome("error","local_proxy_auth",http_code=code)
+                return outcome("fail","proxy_connect_failed",http_code=code)
+            if isinstance(e,(ConnectionResetError,BrokenPipeError)):return outcome("fail","connection_reset")
+            return outcome("fail","network_error")
+        except http.client.HTTPException:return outcome("fail","invalid_http_response")
+        except Exception:return outcome("error","probe_internal_error")
+        finally:
+            if conn:conn.close()
+            if selected:
+                try:self.select("probe-"+str(slot),"REJECT")
+                except Exception:pass
+            slot_queue.put((slot,port))

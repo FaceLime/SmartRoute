@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="smart-token" content="__TOKEN__">
+  <title>SmartRoute — управление маршрутами</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><div class="logo" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M7 25 25 7M7 8h7l-4 4M18 25h7v-7" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="7" cy="25" r="3" fill="currentColor"/><circle cx="25" cy="7" r="3" fill="currentColor"/></svg></div><div>SmartRoute<small>МАРШРУТИЗАЦИЯ</small></div></div>
+    <nav id="nav" aria-label="Разделы SmartRoute"></nav>
+    <div class="sidefoot"><div class="isolation-label"><span class="dot amber"></span><div><b>Изолированный режим</b><small>Windows · Mihomo</small></div></div><button id="theme" class="ghost" type="button">☀ Светлая тема</button><button id="exit" class="ghost" type="button">⏻ Выход</button></div>
+  </aside>
+  <main>
+    <header class="topbar"><div><div class="eyebrow">РАБОЧЕЕ ПРОСТРАНСТВО / SMARTROUTE</div><h1 id="page-title">Обзор</h1></div><div id="pill" class="pill" role="status">Подключение…</div></header>
+    <div id="notice" role="status" aria-live="polite"></div>
+    <section class="isolation-banner"><span class="isolation-icon" aria-hidden="true">⌁</span><div><b>Тестовая среда — Happ продолжает работать</b><span>SmartRoute не меняет TUN, DNS, системный прокси и текущие приложения. DIRECT в этом ядре не гарантирует обход действующего TUN Happ.</span></div></section>
+    <section id="operation" class="operation" aria-live="polite" hidden></section>
+    <div id="view"><div class="empty">Загружаем настройки…</div></div>
+    <footer><span id="version">SmartRoute 0.1.1</span> · Только локальный backend · <span id="clock"></span></footer>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

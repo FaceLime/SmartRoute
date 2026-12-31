@@ -1,0 +1,26 @@
+# Runtime data and private credentials must never be published
+.venv/
+.ci-venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+*.dpapi
+*.sqlite3
+*.sqlite3-*
+*.log
+*.key
+*.pem
+*.pfx
+*.p12
+candidate.json
+live.json
+settings.json
+instance.lock
+core/
+runtime/
+updates/
+dist/
+*.zip
+*.exe
+node_modules/

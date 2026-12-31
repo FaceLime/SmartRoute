@@ -1,0 +1,546 @@
+"""SmartRoute local UI and service. Run using Start.cmd."""
+import argparse, atexit, concurrent.futures, copy, datetime, http.server, json, os, re, secrets, sqlite3, subprocess, threading, time, urllib.parse, urllib.request, uuid, webbrowser
+from pathlib import Path
+from routing import *
+from engine import *
+ROOT=Path(__file__).resolve().parent
+APP_VERSION="0.1.1"
+LIMITS={"active":(15,3600),"reserve":(60,86400),"inactive":(120,86400),"recover":(30,3600),"timeout":(2,20),"errors":(2,10),"successes":(2,10),"cooldown":(60,3600),"parallel":(1,4),"candidates":(1,8)}
+class Store:
+    def __init__(self,path,dev=False):
+        self.path=Path(path);self.path.mkdir(parents=True,exist_ok=True)
+        self.vault=Vault(self.path/"settings.dpapi",dev)
+        self.state=self.vault.load() if self.vault.path.exists() else initial()
+        self.lock=threading.RLock()
+        self.db=sqlite3.connect(self.path/"history.sqlite3",check_same_thread=False)
+        self.db.executescript("CREATE TABLE IF NOT EXISTS probes(t REAL,g TEXT,n TEXT,status TEXT,delay INTEGER);CREATE INDEX IF NOT EXISTS pg ON probes(g,n,t);CREATE TABLE IF NOT EXISTS events(t REAL,msg TEXT)")
+        # Idempotent schema migration from 0.1.0; preserve every existing probe.
+        columns={row[1] for row in self.db.execute("PRAGMA table_info(probes)")}
+        if "reason" not in columns:self.db.execute("ALTER TABLE probes ADD COLUMN reason TEXT")
+        if "http_code" not in columns:self.db.execute("ALTER TABLE probes ADD COLUMN http_code INTEGER")
+        self.db.execute("CREATE TABLE IF NOT EXISTS diagnostics(t REAL,action TEXT,outcome TEXT,payload TEXT)")
+        self.db.commit()
+    def save(self):self.vault.save(self.state)
+    def event(self,msg):
+        with self.lock:
+            self.db.execute("INSERT INTO events VALUES(?,?)",(time.time(),msg));self.db.execute("DELETE FROM events WHERE rowid NOT IN (SELECT rowid FROM events ORDER BY t DESC LIMIT 1000)");self.db.commit()
+    def record(self,g,n,status,delay,reason=None,http_code=None):
+        with self.lock:
+            self.db.execute("INSERT INTO probes(t,g,n,status,delay,reason,http_code) VALUES(?,?,?,?,?,?,?)",(time.time(),g,n,status,delay,reason,http_code))
+            self.db.execute("DELETE FROM probes WHERE t < ?",(time.time()-7*86400,));self.db.commit()
+    def hist(self,g,n):
+        with self.lock:
+            return [dict(t=t,status=s,delay=d,reason=r,http_code=c) for t,s,d,r,c in self.db.execute("SELECT t,status,delay,reason,http_code FROM probes WHERE g=? AND n=? ORDER BY t DESC LIMIT 12",(g,n))]
+    def diagnostic(self,action,outcome,**payload):
+        # Only program-generated categories/IDs enter this table. Never arbitrary
+        # exception messages, user labels, addresses, subscription URLs or config.
+        assert re.fullmatch(r"[a-z_]+",action) and re.fullmatch(r"[a-z_]+",outcome)
+        with self.lock:
+            self.db.execute("INSERT INTO diagnostics VALUES(?,?,?,?)",(time.time(),action,outcome,json.dumps(payload,ensure_ascii=False,allow_nan=False)))
+            self.db.execute("DELETE FROM diagnostics WHERE rowid NOT IN (SELECT rowid FROM diagnostics ORDER BY rowid DESC LIMIT 1000)")
+            self.db.commit()
+    def diagnostic_rows(self,limit=250):
+        with self.lock:
+            return [dict(timestamp=datetime.datetime.fromtimestamp(t,datetime.timezone.utc).isoformat(),action=a,outcome=o,**json.loads(p)) for t,a,o,p in self.db.execute("SELECT t,action,outcome,payload FROM diagnostics ORDER BY rowid DESC LIMIT ?",(limit,))]
+def safe_count_report(report):
+    """Parser reports contain static categories only. Exclude all unknown legacy fields."""
+    result={}
+    if not isinstance(report,dict):return result
+    for key in ("total","accepted","rejected","duplicates","unsupported","invalid","insecure"):
+        value=report.get(key)
+        if isinstance(value,int) and 0<=value<=100000:result[key]=value
+    fmt=report.get("format")
+    if fmt in ("Base64 URI","URI","JSON","Xray JSON","Clash YAML","YAML","Clash","Clash/YAML"):result["format"]=fmt
+    reasons={}
+    for key,value in (report.get("reasons") or {}).items() if isinstance(report.get("reasons"),dict) else []:
+        # The parser emits static Russian / ASCII feature labels. Reject any
+        # accidental identifier/URL/IP/credential even on legacy vaults.
+        if isinstance(key,str) and len(key)<=100 and re.search(r"[А-Яа-яЁё]",key) and re.fullmatch(r"[А-Яа-яЁёA-Za-z0-9 ():_+/-]+",key) and not re.search(r"://|[A-Za-z0-9_-]{25,}",key) and isinstance(value,int) and 0<=value<=100000:
+            reasons[key]=value
+        elif isinstance(value,int) and 0<=value<=100000:reasons["other"] = reasons.get("other",0)+value
+    result["reasons"]=reasons
+    if isinstance(report.get("protocols"),dict):
+        result["protocols"]={k:v for k,v in report["protocols"].items() if k in ALLOWED_TYPES and isinstance(v,int) and 0<=v<=100000}
+    return result
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,req,fp,code,msg,headers,newurl):return None
+def fetch_subscription(url):
+    u=urllib.parse.urlsplit(url)
+    if u.scheme!="https" or not u.hostname or u.username or u.password or u.fragment:raise UserError("Используйте HTTPS URL подписки без логина в адресе")
+    # Explicit URL supplied locally by the user. No redirect to another origin.
+    opener=urllib.request.build_opener(NoRedirect())
+    try:
+        req=urllib.request.Request(url,headers={"User-Agent":"SmartRoute/0.1 (Mihomo)"})
+        with opener.open(req,timeout=20) as r:
+            raw=r.read(4_000_001); info=r.headers.get("subscription-userinfo","")
+        if len(raw)>4_000_000:raise UserError("Подписка больше 4 МБ")
+        expiry=re.search(r"(?:^|;\s*)expire=(\d+)",info)
+        return raw.decode("utf-8-sig"),int(expiry.group(1)) if expiry else None
+    except UserError:raise
+    except Exception:raise UserError("Не удалось получить подписку. Проверьте URL и доступ через Happ. Перенаправления не выполняются.")
+def diagnose():
+    if os.name!="nt":return {"platform":"Не Windows (тестовая среда)","ports":[],"processes":[],"proxy":"не проверен","dns":"не проверен","routes":"не проверены"}
+    script=r"""$ErrorActionPreference='SilentlyContinue'
+$p=@(Get-Process | Where-Object {$_.ProcessName -match 'happ|opencode|steam|discord|mihomo|xray'} | Select-Object ProcessName,Id)
+$tcp=@(Get-NetTCPConnection -State Listen | Where-Object {$_.LocalPort -eq 8766 -or ($_.LocalPort -ge 18900 -and $_.LocalPort -le 19199) -or $_.OwningProcess -in $p.Id} | Select-Object LocalAddress,LocalPort,OwningProcess)
+$proxy=Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+$dns=@(Get-DnsClientServerAddress | Where-Object {$_.ServerAddresses.Count -gt 0} | Select-Object InterfaceAlias,AddressFamily,ServerAddresses)
+$proxyState=if($proxy.ProxyEnable -eq 1){'Включён'}else{'Выключен'}
+$routes=@(Get-NetRoute | Where-Object {$_.DestinationPrefix -in @('0.0.0.0/0','::/0')} | Select-Object InterfaceAlias,DestinationPrefix,RouteMetric)
+@{platform='Windows';processes=$p;ports=$tcp;proxy=$proxyState;dns=$dns;routes=$routes} | ConvertTo-Json -Compress -Depth 5"""
+    try:
+        code=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command","[Console]::OutputEncoding=[Text.UTF8Encoding]::new();"+script],capture_output=True,timeout=25,creationflags=0x08000000)
+        return json.loads(code.stdout.decode("utf-8-sig"))
+    except Exception:raise UserError("Диагностика Windows не завершилась; настройки не менялись")
+class Service:
+    def __init__(self,path,dev=False,exe=None):
+        self.store=Store(path,dev);self.core=Core(self.store.path/"core",exe);self.guard=threading.RLock()
+        self.active=None;self.matrix_job=False;self.task="";self.result="";self.shutdown=threading.Event();self.last_change={};self.rotate={}; self.last_update={}
+        self.diag=None;self.result_status="";self.core_error=None;self.progress=None;self.cancel_check=threading.Event();self.worker=None
+        self.scheduler=threading.Thread(target=self.loop,daemon=True);self.scheduler.start()
+    @property
+    def st(self):return self.store.state
+    def event(self,s):self.store.event(s)
+    def schedule(self,task,fn,action="operation"):
+        def run():
+            try:
+                ans=fn();self.result=ans or "Готово"
+                if not self.result_status:self.result_status="ok"
+                self.store.diagnostic(action,"completed")
+            except UserError as e:
+                self.result=str(e);self.result_status="error";self.event("Операция завершилась без применения изменений")
+                self.store.diagnostic(action,"rejected")
+            except Exception:
+                self.result="Операция не выполнена. Проверьте диагностику и попробуйте ещё раз.";self.result_status="error";self.event("Ошибка операции (секреты исключены)")
+                self.store.diagnostic(action,"error",reason="internal_error")
+            finally:
+                with self.guard:self.task=""
+        with self.guard:
+            if self.shutdown.is_set():raise UserError("Приложение завершает работу")
+            if self.task or self.matrix_job:raise UserError("Дождитесь завершения текущей операции")
+            self.task=task;self.result="";self.result_status=""
+            self.store.diagnostic(action,"started")
+            self.worker=threading.Thread(target=run,daemon=True)
+            self.worker.start()
+    def import_sub(self,d,old=None,refresh=False):
+        url=(old or {}).get("url","") if refresh else str(d.get("url","")).strip()
+        text,expiry=fetch_subscription(url) if url else (str(d.get("text","")),None)
+        nodes,report=parse(text)
+        share=safe_count_report(report)
+        self.store.diagnostic("subscription_parse","ok" if nodes else "rejected",report=share)
+        if not nodes:
+            reasons="; ".join(f"{r}: {n}" for r,n in share.get("reasons",{}).items())
+            raise UserError("Нет совместимых узлов. Отклонено: "+str(report["rejected"])+(". "+reasons if reasons else "")+". Старая подписка сохранена.")
+        ident=(old or {}).get("id") or uuid.uuid4().hex
+        excluded={n["id"] for n in all_nodes(self.st).values() if n.get("excluded")}
+        for n in nodes:
+            if n["id"] in excluded:n["excluded"]=True
+        current={"id":ident,"name":safe_label((old or {}).get("name") if refresh else d.get("name"),"Подписка "+ident[:5]),"url":url,"nodes":nodes,"report":report,"expiry":expiry,"updated":time.time(),"auto":bool((old or {}).get("auto") if refresh else d.get("auto"))}
+        with self.store.lock:
+            if self.shutdown.is_set():raise UserError("Приложение завершает работу")
+            backup=copy.deepcopy(self.st["subs"])
+            try:
+                self.st["subs"]=[s for s in self.st["subs"] if s["id"]!=ident]+[current];self.store.save()
+            except Exception:self.st["subs"]=backup;raise
+        self.event("Подписка обновлена; совместимых узлов: "+str(len(nodes)))
+        return "Импортировано "+str(len(nodes))+", отклонено "+str(report["rejected"])+". Изменения ядра — только после применения."
+    def validate_snapshot(self,snapshot):
+        mixed=self.core.mixed if self.core.running else free_port(19000)
+        controller=self.core.controller if self.core.running else free_port(19100)
+        secret=self.core.secret if self.core.running else secrets.token_urlsafe(32)
+        ports=[l["port"] for l in self.core.config.get("listeners",[])] if self.core.running else []
+        if not ports:
+            p=19200
+            for i in range(4):
+                port=free_port(p);ports.append(port);p=port+1
+        return compile_config(snapshot,mixed,controller,secret,ports)
+    def apply(self,rollback=False):
+        with self.store.lock:
+            if rollback:
+                if not self.st.get("last_good"):raise UserError("Нет сохранённой рабочей конфигурации")
+                snap=copy.deepcopy(self.st["last_good"])
+            else:snap={k:copy.deepcopy(self.st[k]) for k in ("subs","groups","rules","settings")}
+        cfg=self.validate_snapshot(snap)
+        self.core_error=None
+        try:self.core.validate(cfg)
+        except Exception:
+            self.core_error=getattr(self.core,"last_error",None) or {"stage":"validation","reason":"validation_failed"}
+            self.store.diagnostic("core_validation","rejected",error=self.core_error)
+            raise
+        self.store.diagnostic("core_validation","ok",node_count=len(cfg.get("proxies",[])))
+        # Reconfigure only our own isolated process. Validate before stopping; restore prior snapshot on error.
+        with self.guard:
+            if self.shutdown.is_set():raise UserError("Приложение завершает работу")
+            previous=self.validate_snapshot(self.active) if self.core.running and self.active else self.core.config
+            if self.core.running:self.core.stop()
+            try:self.core.start(cfg)
+            except Exception:
+                self.core_error=getattr(self.core,"last_error",None) or {"stage":"startup","reason":"startup_failed"}
+                self.store.diagnostic("core_start","error",error=self.core_error)
+                if previous:
+                    try:
+                        self.core.start(previous);self.event("Ядро не приняло изменения. Предыдущая конфигурация восстановлена.")
+                        self.store.diagnostic("core_rollback","ok")
+                    except Exception:
+                        self.active=None;self.event("Откат тестового ядра не удался. Настройки Windows не менялись.")
+                        self.store.diagnostic("core_rollback","error",reason="rollback_failed")
+                raise UserError("Новую конфигурацию запустить не удалось; системная сеть не изменялась. См. журнал изолированного ядра.")
+            self.active=snap
+            with self.store.lock:
+                self.st["last_good"]=copy.deepcopy(snap)
+                if rollback:
+                    for k in ("subs","groups","rules","settings"):self.st[k]=copy.deepcopy(snap[k])
+                self.store.save()
+            self.last_change={g:0 for g in META}
+        self.store.diagnostic("core_start","ok",node_count=len(cfg.get("proxies",[])),listener_count=len(cfg.get("listeners",[])),tun=False)
+        self.event("Отдельное ядро запущено: TUN отключён, прокси только 127.0.0.1")
+        return "Тестовое ядро работает. Не меняйте системный прокси; используйте отдельное приложение для проверки."
+    def routes(self):
+        if not self.core.running:return {}
+        try:
+            proxies=self.core.api("/proxies",timeout=1.5).get("proxies",{})
+            return {g:p.get("now","") for g in META if (p:=proxies.get(group_name(g)))}
+        except Exception:return {}
+    def set_route(self,g,node,manual=False):
+        with self.guard:
+            if self.shutdown.is_set():raise UserError("Приложение завершает работу")
+            if not self.active or not self.core.running:raise UserError("Запустите тестовое ядро")
+            opts=allowed(self.active["groups"][g],all_nodes(self.active),g)
+            if node not in opts:raise UserError("Этот маршрут не разрешён политикой группы")
+            try:self.core.select(g,node)
+            except Exception:
+                self.store.diagnostic("route_select","error",group=g,node=node,reason="selection_failed")
+                raise UserError("Ядро не подтвердило выбор маршрута. Проверьте тестовое ядро и диагностику.")
+            self.last_change[g]=time.time()
+            with self.store.lock:
+                applied=self.active["groups"][g];draft=self.st["groups"][g]
+                same_policy=all(applied.get(k)==draft.get(k) for k in ("mode","allow_direct","region"))
+                draft_allowed=node in allowed(draft,all_nodes(self.st),g)
+                applied["selected"]=node
+                if same_policy and draft_allowed:draft["selected"]=node
+                if manual:
+                    applied["pin"]=node
+                    if same_policy and draft_allowed:draft["pin"]=node
+                if self.st.get("last_good"):
+                    self.st["last_good"]["groups"][g]["selected"]=node
+                    if manual:self.st["last_good"]["groups"][g]["pin"]=node
+                self.store.save()
+            self.store.diagnostic("route_select","ok",group=g,node=node,manual=bool(manual))
+            self.event(META[g][1]+": маршрут изменён ("+("DIRECT" if node=="DIRECT" else "REJECT" if node=="REJECT" else node)+")")
+    def check(self,only=None,force=False,activate=False,node=None,all_candidates=False):
+        with self.guard:
+            if self.shutdown.is_set():raise UserError("Приложение завершает работу")
+            if not self.active or not self.core.running:raise UserError("Сначала запустите ядро и примените подписку")
+            if self.matrix_job:raise UserError("Проверка уже выполняется")
+            self.matrix_job=True
+            if not force:self.cancel_check.clear()
+            snap=copy.deepcopy(self.active)
+            self.progress={"status":"running","done":0,"total":0,"ok":0,"fail":0,"uncertain":0,"error":0,"selected":0,"group":only}
+        try:
+            groups=[only] if only else list(META);nodes=all_nodes(snap);cfg=snap["settings"];routes=self.routes();now=time.time();jobs=[]
+            if not routes:raise UserError("Не удалось получить активные маршруты от ядра")
+            if node is not None and node not in (*nodes,"DIRECT"):raise UserError("Узел не применён в тестовом ядре")
+            if all_candidates and not only:raise UserError("Для полной проверки выберите одну группу")
+            for g in groups:
+                group=snap["groups"][g];opts=allowed(group,nodes,g);cur=routes.get(g,"REJECT")
+                if group["mode"]=="block":continue
+                vpn=[n for n in opts if n not in ("DIRECT","REJECT","") and n!=cur]
+                vpn.sort(key=lambda n:score(self.store.hist(g,n),group["mode"]),reverse=True)
+                pos=self.rotate.get(g,0)%max(1,len(vpn));self.rotate[g]=pos+1
+                if node is not None:chosen=[node] if node in opts else []
+                elif all_candidates:chosen=[n for n in opts if n!="REJECT"]
+                else:chosen=list(dict.fromkeys(([cur] if cur not in ("REJECT","") else [])+(["DIRECT"] if "DIRECT" in opts else [])+vpn[:1]+(vpn[pos:]+vpn[:pos])[:cfg["candidates"]]))
+                for n in chosen:
+                    if n not in opts:continue
+                    last=self.store.hist(g,n);interval=cfg["active"] if n==cur else cfg["recover"] if n=="DIRECT" else cfg["reserve"] if n in vpn[:1] else cfg["inactive"]
+                    if last and last[0]["status"]=="uncertain":interval=max(600,interval)
+                    if force or not last or now-last[0]["t"]>=interval:jobs.append((g,n))
+            with self.guard:self.progress["total"]=len(jobs)
+            tested={}
+            def do(gn):
+                g,n=gn
+                if self.shutdown.is_set() or self.cancel_check.is_set() or not self.core.running:return
+                _,_,url,expect,_,_=META[g]
+                previous=self.store.hist(g,n)
+                try:detail=self.core.probe_detail(n,url,expect,cfg["timeout"])
+                except Exception:detail={"status":"error","delay":None,"reason":"probe_internal_error","http_code":None}
+                status=detail["status"]
+                self.store.record(g,n,status,detail["delay"],detail["reason"],detail["http_code"])
+                with self.guard:
+                    tested[(g,n)]=detail
+                    self.progress["done"]+=1;self.progress[status]+=1
+                # Save failures, changes and explicit manual probes only; keep log bounded.
+                if force or (status!="ok" and (not previous or previous[0]["status"]!=status or previous[0].get("reason")!=detail["reason"])):
+                    self.store.diagnostic("route_probe",status,group=g,node=n,reason=detail["reason"],http_code=detail["http_code"],delay=detail["delay"])
+            with concurrent.futures.ThreadPoolExecutor(max_workers=cfg["parallel"]) as ex:list(ex.map(do,jobs))
+            with self.guard:
+                if not self.core.running or self.active is None:return "Ядро остановлено"
+                cancelled=self.cancel_check.is_set() or self.shutdown.is_set()
+                if not cancelled and (activate or self.st["settings"]["auto"]):
+                    observed=self.routes()
+                    for g in groups:
+                        if g not in observed:continue
+                        active_group=self.active["groups"][g];opts=allowed(active_group,nodes,g)
+                        hist={n:self.store.hist(g,n) for n in opts if n!="REJECT"}
+                        current=observed[g]
+                        measured=[n for n in opts if n in ("REJECT",current) or tested.get((g,n),{}).get("status")=="ok"]
+                        new=choose(g,active_group,current,measured,hist,cfg,0 if current=="REJECT" else self.last_change.get(g,0),time.time())
+                        # Explicit manual selection must use a success from this very
+                        # check, never a cached or ambiguous route. Periodic auto
+                        # also switches only after a recent successful result.
+                        if new and new!=current and tested.get((g,new),{}).get("status")=="ok":
+                            try:self.set_route(g,new);self.progress["selected"]+=1
+                            except Exception:self.event(META[g][1]+": выбор не подтверждён ядром")
+                self.progress["status"]="cancelled" if cancelled else "done"
+                summary={k:self.progress[k] for k in ("done","total","ok","fail","uncertain","error","selected")}
+                if force:
+                    self.store.diagnostic("route_check","cancelled" if cancelled else "completed",**summary)
+                    self.event("Ручная проверка: "+str(summary["done"])+" запросов, успешных "+str(summary["ok"])+", выбрано "+str(summary["selected"]))
+                prefix="Проверка отменена. " if cancelled else ""
+                if force:
+                    self.result_status="warning" if cancelled or summary["ok"]==0 or summary["error"] else "ok"
+                if not jobs:
+                    return prefix+("Нет разрешённых узлов для проверки; примените подписку или измените политику." if force else "Нет новых проверок.")
+                return prefix+f'Проверено {summary["done"]} из {summary["total"]}: успешно {summary["ok"]}, ошибки {summary["fail"]+summary["error"]}, неоднозначно {summary["uncertain"]}, выбрано маршрутов {summary["selected"]}. DIRECT — маршрут ядра, а не доказанный обход Happ.'
+        except Exception:
+            with self.guard:self.progress["status"]="done"
+            raise
+        finally:
+            with self.guard:self.matrix_job=False
+    def loop(self):
+        while not self.shutdown.wait(10):
+            if self.task or self.matrix_job:continue
+            if self.core.running and self.st["settings"]["auto"]:
+                try:self.check()
+                except Exception:pass
+            for sub in list(self.st["subs"]):
+                if self.task or self.shutdown.is_set():break
+                if sub.get("auto") and sub.get("url") and time.time()-max(sub["updated"],self.last_update.get(sub["id"],0))>3600:
+                    self.last_update[sub["id"]]=time.time()
+                    try:self.schedule("Автообновление подписки",lambda sub=sub:self.import_sub({},sub,True),"subscription_refresh")
+                    except Exception:pass
+    def _configuration_changed(self,draft,active):
+        if not active:return False
+        # Ignore refresh timestamps and health state. A reapply is necessary for
+        # changed node configs, enabled/excluded nodes, policy or compiled rules.
+        def node_cfg(s):return {n:node["config"] for n,node in all_nodes(s).items() if not node.get("excluded")}
+        def policy(s,g):
+            x=s["groups"][g]
+            return (x["mode"],bool(x.get("allow_direct")),x.get("region",""),x.get("pin") if x["mode"]=="fixed" else "")
+        return bool(draft["settings"]["geo"]!=active["settings"]["geo"] or node_cfg(draft)!=node_cfg(active) or draft["rules"]!=active["rules"] or any(policy(draft,g)!=policy(active,g) for g in META))
+    def state(self):
+        # Do not keep sqlite/store locks during HTTP requests to the core.
+        with self.store.lock:
+            st=copy.deepcopy(self.st)
+            active=copy.deepcopy(self.active)
+            subs=[{k:s.get(k) for k in ("id","name","report","expiry","updated","auto")} | {"remote":bool(s.get("url")),"count":len(s["nodes"])} for s in st["subs"]]
+            events=[{"t":t,"msg":m} for t,m in self.store.db.execute("SELECT t,msg FROM events ORDER BY t DESC LIMIT 100")]
+        with self.guard:
+            progress=copy.deepcopy(self.progress);task=self.task;result=self.result;result_status=self.result_status;checking=self.matrix_job
+        running=self.core.running
+        routes=self.routes() if running else {}
+        nodes=all_nodes(st);applied_nodes=all_nodes(active) if active and running else {}
+        def labels(source):
+            return {n:{"label":safe_label(x.get("label"),n),"type":x["config"]["type"],"udp":bool(x["config"].get("udp")),"excluded":bool(x.get("excluded"))} for n,x in source.items()}
+        rows=[]
+        for g,title,url,expected,policy,domains in PRESETS:
+            opts=allowed(st["groups"][g],nodes,g);current=routes.get(g,"")
+            applied_group=active["groups"][g] if active and running else None
+            applied_opts=allowed(applied_group,applied_nodes,g) if applied_group else []
+            is_pending=bool(applied_group and (opts!=applied_opts or any(st["groups"][g].get(k)!=applied_group.get(k) for k in ("mode","allow_direct","region"))))
+            cells={}
+            for n in dict.fromkeys(["DIRECT"]+list(nodes)+list(applied_nodes)):
+                h=self.store.hist(g,n)
+                if h:cells[n]={"last":h[0],"score":score(h,st["groups"][g]["mode"]),"history":h}
+            cell=cells.get(current,{}).get("last",{})
+            if not running:route_status="stopped"
+            elif not current:route_status="api_error"
+            elif applied_group and applied_group["mode"]=="block":route_status="blocked"
+            elif current=="REJECT":route_status="no_route"
+            elif not cell:route_status="unverified"
+            else:route_status={"ok":"healthy","uncertain":"uncertain","fail":"failed","error":"error"}.get(cell["status"],"unverified")
+            rows.append(dict(id=g,title=title,group=st["groups"][g],options=opts,applied_group=applied_group,applied_options=applied_opts,current=current,cells=cells,url=url,expected=expected,pending=is_pending,route_status=route_status))
+        traffic=None
+        if running:
+            try:
+                c=self.core.api("/connections",timeout=1)
+                traffic={"up":c.get("uploadTotal",0),"down":c.get("downloadTotal",0),"connections":len(c.get("connections",[]))}
+            except Exception:pass
+        return {"version":APP_VERSION,"core_installed":self.core.installed,"running":running,"ports":{"mixed":self.core.mixed if running else None},"task":task,"checking":checking,"progress":progress,"result":result,"result_status":result_status,"core_error":self.core_error or ({"stage":"api","reason":"core_api_unavailable"} if running and not routes else None),"pending":self._configuration_changed(st,active),"subs":subs,"nodes":labels(nodes),"active_nodes":labels(applied_nodes),"active_count":sum(not n.get("excluded") for n in applied_nodes.values()),"groups":rows,"rules":st["rules"],"settings":st["settings"],"events":events,"diag":self.diag,"traffic":traffic,"last_good":bool(st.get("last_good"))}
+    def diagnostics(self):
+        # This export is shareable: it deliberately includes no labels, URLs,
+        # addresses, credentials, configuration, process list or Windows routes.
+        with self.store.lock:
+            subs=[safe_count_report(s.get("report",{})) for s in self.st["subs"]]
+            count=sum(not n.get("excluded") for n in all_nodes(self.st).values())
+        running=self.core.running
+        routes=self.routes() if running else {}
+        groups={}
+        for g,n in routes.items():
+            if n not in ("DIRECT","REJECT") and not re.fullmatch(r"N-[0-9a-f]{20}",n):continue
+            hist=self.store.hist(g,n)
+            groups[g]={"route":n,"last_probe":hist[0] if hist else None}
+        return {"schema":1,"version":APP_VERSION,"created_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),"platform":{"os":platform.system(),"release":platform.release(),"arch":platform.machine()},"core":{"installed":self.core.installed,"running":running,"api_responding":bool(routes),"version":VERSION if running else None,"isolated":True,"error":self.core_error},"subscriptions":subs,"configured_nodes":count,"groups":groups,"progress":self.progress,"diagnostic_events":self.store.diagnostic_rows()}
+    def action(self,a,d):
+        if a!="exit" and self.shutdown.is_set():raise UserError("Приложение завершает работу")
+        if a=="download":self.schedule("Загрузка и SHA-256 Mihomo",lambda:(download_core(self.core.root,self.shutdown,self.guard) and "Проверенное ядро установлено"),"core_download");return
+        if a=="diagnose":
+            def diag():self.diag=diagnose();return "Диагностика завершена (только чтение)"
+            self.schedule("Диагностика Windows",diag,"windows_diagnosis");return
+        if a=="start":self.schedule("Валидация и запуск ядра",self.apply,"core_apply");return
+        if a=="rollback":self.schedule("Восстановление тестовой конфигурации",lambda:self.apply(True),"core_restore");return
+        if a=="stop":
+            # Never stop any processes other than our own process.
+            if self.task or self.matrix_job:raise UserError("Дождитесь завершения текущей проверки")
+            with self.guard:self.core.stop();self.active=None
+            self.event("Тестовое ядро остановлено");self.store.diagnostic("core_stop","ok");return
+        if a=="import":self.schedule("Импорт подписки",lambda:self.import_sub(d),"subscription_import");return
+        if a=="refresh":
+            sub=next((x for x in self.st["subs"] if x["id"]==d.get("id")),None)
+            if not sub or not sub.get("url"):raise UserError("Нет URL для обновления")
+            self.schedule("Обновление подписки",lambda:self.import_sub({},sub,True),"subscription_refresh");return
+        if a=="check":
+            g=d.get("group")
+            if g is not None and g not in META:raise UserError("Неизвестная группа")
+            node=d.get("node")
+            if node is not None and (not isinstance(node,str) or not re.fullmatch(r"(?:DIRECT|N-[0-9a-f]{20})",node)):raise UserError("Неизвестный узел")
+            if d.get("all") and g is None:raise UserError("Для полной проверки выберите одну группу")
+            with self.guard:
+                if self.matrix_job or self.task:raise UserError("Дождитесь завершения текущей операции")
+                self.cancel_check.clear()
+                self.schedule("Проверка доступности",lambda:self.check(g,True,bool(d.get("activate")),node,bool(d.get("all"))),"route_check")
+            return
+        if a=="cancel_check":
+            if self.matrix_job or self.task=="Проверка доступности":
+                self.cancel_check.set();self.store.diagnostic("route_check","cancel_requested")
+            return
+        if a=="pin":
+            if d.get("group") not in META:raise UserError("Неизвестная группа")
+            if self.task or self.matrix_job:raise UserError("Дождитесь завершения проверки")
+            self.set_route(d["group"],d.get("node"),True);return
+        if a=="exit":
+            self.shutdown.set();return
+        if self.task or self.matrix_job:raise UserError("Дождитесь завершения текущей операции")
+        with self.store.lock:
+            if self.shutdown.is_set():raise UserError("Приложение завершает работу")
+            if a=="delete_sub":self.st["subs"]=[s for s in self.st["subs"] if s["id"]!=d.get("id")]
+            elif a=="unpin":
+                g=d.get("group")
+                if g not in META:raise UserError("Неизвестная группа")
+                if self.st["groups"][g]["mode"]=="fixed":raise UserError("Для снятия фиксированного режима измените политику")
+                self.st["groups"][g]["pin"]=""
+                if self.active:self.active["groups"][g]["pin"]=""
+                if self.st.get("last_good"):self.st["last_good"]["groups"][g]["pin"]=""
+            elif a=="policy":
+                g=d.get("group");mode=d.get("mode")
+                if g not in META or mode not in MODES:raise UserError("Неизвестная политика")
+                if g in SENSITIVE and mode in ("direct","direct_first","vpn_first") and not d.get("allow_direct"):raise UserError("Явно разрешите DIRECT для чувствительной группы")
+                pin=str(d.get("fixed","")) if mode=="fixed" else ""
+                if mode=="fixed" and pin not in all_nodes(self.st):raise UserError("Выберите конкретный VPN-узел")
+                self.st["groups"][g].update(mode=mode,allow_direct=bool(d.get("allow_direct")),region=str(d.get("region",""))[:80],pin=pin)
+            elif a=="rule":
+                r=validate_rule(d)
+                self.st["rules"]=[x for x in self.st["rules"] if x["id"]!=r["id"]]+[r]
+            elif a=="delete_rule":self.st["rules"]=[r for r in self.st["rules"] if r["id"]!=d.get("id")]
+            elif a=="settings":
+                new={}
+                for k,(lo,hi) in LIMITS.items():
+                    val=int(d.get(k,self.st["settings"][k]))
+                    if not lo<=val<=hi:raise UserError("Параметр вне допустимого диапазона: "+k)
+                    new[k]=val
+                new.update(geo=bool(d.get("geo")),auto=bool(d.get("auto")))
+                self.st["settings"].update(new)
+                if self.active:self.active["settings"].update({k:v for k,v in new.items() if k!="geo"})
+            elif a=="exclude":
+                n=d.get("node")
+                if n not in all_nodes(self.st):raise UserError("Узел не найден")
+                for sub in self.st["subs"]:
+                    for node in sub["nodes"]:
+                        if node["id"]==n:node["excluded"]=bool(d.get("excluded",True))
+            else:raise UserError("Неизвестная команда")
+            self.store.save()
+        self.event("Настройки сохранены")
+        self.store.diagnostic("settings_change","ok",kind=a)
+    def close(self):
+        self.shutdown.set()
+        self.cancel_check.set()
+        with self.guard:self.core.stop()
+        # synchronize with any in-flight vault write before releasing instance lock.
+        with self.store.lock:pass
+        current=threading.current_thread()
+        for worker in (self.worker,self.scheduler):
+            if worker and worker is not current and worker.is_alive():worker.join(timeout=35)
+        # Late subscription/download work cannot modify files after shutdown
+        # (both paths re-check shutdown under the respective write locks).
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*a):pass
+    def send(self,status,data,mime="application/json; charset=utf-8"):
+        if isinstance(data,dict):data=json.dumps(data,ensure_ascii=False).encode()
+        elif isinstance(data,str):data=data.encode()
+        self.send_response(status);self.send_header("Content-Type",mime);self.send_header("Content-Length",str(len(data)));self.send_header("Cache-Control","no-store");self.send_header("X-Content-Type-Options","nosniff");self.send_header("Referrer-Policy","no-referrer");self.send_header("X-Frame-Options","DENY");self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");self.end_headers();self.wfile.write(data)
+    def good(self,api=False):
+        if self.headers.get("Host")!=f"127.0.0.1:{self.server.server_port}":self.send(403,{"error":"Недопустимый Host"});return False
+        if api and not secrets.compare_digest(self.headers.get("X-SmartRoute-Token",""),self.server.token):self.send(403,{"error":"Нет разрешения"});return False
+        if self.headers.get("Origin") not in (None,f"http://127.0.0.1:{self.server.server_port}"):self.send(403,{"error":"Недопустимый Origin"});return False
+        return True
+    def do_GET(self):
+        path=urllib.parse.urlsplit(self.path).path
+        if not self.good(path.startswith("/api/")):return
+        try:
+            if path=="/":
+                self.send(200,(ROOT/"web/index.html").read_text(encoding="utf-8").replace("__TOKEN__",self.server.token),"text/html; charset=utf-8")
+            elif path in ("/app.js","/style.css"):
+                self.send(200,(ROOT/"web"/path[1:]).read_bytes(),"text/javascript; charset=utf-8" if path.endswith(".js") else "text/css; charset=utf-8")
+            elif path=="/api/state":self.send(200,self.server.service.state())
+            elif path=="/api/diagnostics":self.send(200,self.server.service.diagnostics())
+            else:self.send(404,{"error":"Не найдено"})
+        except Exception:self.send(500,{"error":"Не удалось получить данные"})
+    def do_POST(self):
+        if not self.good(True):return
+        try:
+            if self.path!="/api/action":self.send(404,{"error":"Не найдено"});return
+            size=int(self.headers.get("Content-Length","0"))
+            if not 0<size<=4_300_000 or self.headers.get("Content-Type")!="application/json":raise UserError("Некорректный запрос")
+            d=json.loads(self.rfile.read(size))
+            if d.get("action")=="exit":
+                # Handler workers are daemon threads. Setting shutdown first lets
+                # main/desktop terminate the process before the HTTP body is sent.
+                # Write and flush the acknowledgement before releasing the loop.
+                try:
+                    self.send(200,{"ok":True})
+                    self.wfile.flush()
+                except OSError:
+                    return
+                self.server.service.action("exit",d)
+                return
+            self.server.service.action(d.get("action"),d)
+            self.send(200,{"ok":True})
+        except UserError as e:self.send(400,{"error":str(e)})
+        except Exception:self.send(400,{"error":"Некорректная операция; секреты не записаны"})
+class Server(http.server.ThreadingHTTPServer):daemon_threads=True
+def main():
+    parser=argparse.ArgumentParser();parser.add_argument("--dev",action="store_true");parser.add_argument("--data");parser.add_argument("--core");parser.add_argument("--no-browser",action="store_true");parser.add_argument("--port",type=int,default=18900);args=parser.parse_args()
+    if os.name!="nt" and not args.dev:raise SystemExit("SmartRoute is for Windows. --dev is for isolated tests only.")
+    if args.dev and not args.data:raise SystemExit("--dev requires explicit temporary --data")
+    if args.core and not args.dev:raise SystemExit("--core is only for tests")
+    root=Path(args.data or (Path(os.environ["LOCALAPPDATA"])/"SmartRoute"))
+    # One instance per data directory; lock held by process until termination.
+    root.mkdir(parents=True,exist_ok=True);lf=open(root/"instance.lock","a+b")
+    try:
+        if os.name=="nt":
+            import msvcrt
+            lf.seek(0);lf.write(b"0");lf.flush();lf.seek(0);msvcrt.locking(lf.fileno(),msvcrt.LK_NBLCK,1)
+        else:
+            import fcntl
+            fcntl.flock(lf,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except OSError:raise SystemExit("SmartRoute уже запущен.")
+    service=Service(root,args.dev,args.core);server=Server(("127.0.0.1",free_port(args.port)),Handler);server.service=service;server.token=secrets.token_urlsafe(32)
+    url=f"http://127.0.0.1:{server.server_port}/"
+    print("SmartRoute: "+url+" — Ctrl+C для выхода",flush=True)
+    if not args.no_browser:webbrowser.open(url)
+    try:
+        server.timeout=.5
+        while not service.shutdown.is_set():server.handle_request()
+    except KeyboardInterrupt:pass
+    finally:service.close();server.server_close();lf.close()
+if __name__=="__main__":main()

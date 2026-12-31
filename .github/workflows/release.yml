@@ -1,0 +1,9 @@
+name: Release temporarily paused
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  notice:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Release automation temporarily paused while superseded package is removed."
