@@ -50,12 +50,12 @@ class RouteOverrideTests(unittest.TestCase):
                 self.assertNotIn("DIRECT",groups["SR-default"]["proxies"])
                 self.assertEqual(groups["SR-openai"]["default-selected"],safe["id"])
                 self.assertEqual(groups["SR-chatgpt"]["default-selected"],"REJECT")
-                self.assertEqual(s.st,draft)
+                self.assertEqual({k:v for k,v in s.st.items() if k!="tun_preferences"},draft)
                 with self.assertRaises(Exception):s.set_route("default","DIRECT")
                 with self.assertRaises(Exception):s.set_route("openai",safe["id"])
                 s._healthy_tun=Mock(return_value=True)
                 s.set_route("openai",safe["id"])
-                self.assertEqual(s.st,draft,"TUN selection must not persist to draft/last_good")
+                self.assertEqual({k:v for k,v in s.st.items() if k!="tun_preferences"},draft,"TUN selection must not persist to draft/last_good")
                 with patch("tun_windows.wait_observation",return_value=True):s.action("stop",{})
                 self.assertFalse(s.tun["route_override_active"]);self.assertFalse(s.tun["active"])
             finally:s.close()
@@ -118,7 +118,7 @@ class RouteOverrideTests(unittest.TestCase):
                             cfg=c.start_tun.call_args[0][0]
                             self.assertEqual(set(cfg["_hybrid"]["ips"]),{x["id"]})
                             self.assertEqual(next(p for p in cfg["proxy-groups"] if p["name"]=="SR-openai")["default-selected"],"REJECT")
-                            self.assertEqual(s.st,original)
+                            self.assertEqual({k:v for k,v in s.st.items() if k!="tun_preferences"},original)
                         else:
                             # No approval bypasses actual post-enable protected-route probes.
                             with self.assertRaises(Exception):s._start_tun("quad9",True,False,True)
