@@ -43,3 +43,5 @@ button.app-shortcut{color:var(--text);text-align:left;font:inherit}.app-shortcut
 .storage-row{margin:12px 0}.storage-row small{display:block;color:var(--muted);margin-bottom:5px}.storage-row code{display:block;padding:9px 10px;border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere;white-space:pre-wrap;user-select:all}
 
 .report-reasons.report-info li b{color:var(--text);font-variant-numeric:tabular-nums}
+.tun-route-warnings{margin-top:13px;border:1px solid #f6cb7850;background:var(--warning-soft);border-radius:10px;padding:12px;overflow-wrap:anywhere}.tun-route-warnings>b{display:block;color:var(--amber);margin-bottom:8px}.tun-route-warning{margin:8px 0;padding-top:8px;border-top:1px solid var(--line)}.tun-route-warning p{margin:6px 0;font-weight:600;white-space:normal}.tun-route-warning small{display:block}.tun-route-warnings>.muted{margin:10px 0 7px;font-size:12px}
+.tun-live{border-top:1px solid var(--line);margin-top:12px;padding-top:10px}.tun-live>b{display:block;font-size:12px;margin-bottom:4px}.tun-live-row{display:flex;gap:8px;align-items:center;justify-content:space-between;padding:6px 0;font-size:12px}.tun-live-row .chip{flex:none}

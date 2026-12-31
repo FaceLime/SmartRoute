@@ -862,11 +862,9 @@ def encrypted_node(node,hybrid_ids=None):
         return c.get("cipher") in {"aes-128-gcm","aes-192-gcm","aes-256-gcm","chacha20-ietf-poly1305","xchacha20-ietf-poly1305","2022-blake3-aes-128-gcm","2022-blake3-aes-256-gcm","2022-blake3-chacha20-poly1305"} and not c.get("plugin-opts",{}).get("skip-cert-verify")
     return False
 
-def tun_snapshot(snapshot,routes,healthy,hybrid_ids=None):
-    """Exclude unsecured candidates, including probe or automatic selection.
-    Critical/default groups must use recently verified encryption or explicit
-    DIRECT/block. Other unavailable groups remain REJECT until a later check.
-    """
+def tun_snapshot(snapshot,routes,healthy,hybrid_ids=None,allow_unverified=False):
+    """Filter unsafe nodes. A reviewed session may retain unverified encrypted
+    selections, but never substitutes DIRECT or another unverified node."""
     snap=deepcopy(snapshot)
     for sub in snap["subs"]:
         for node in sub["nodes"]:
@@ -875,23 +873,28 @@ def tun_snapshot(snapshot,routes,healthy,hybrid_ids=None):
     blocked=[];degraded=[]
     for g,group in snap["groups"].items():
         opts=allowed(group,nodes,g);cur=routes.get(g,"REJECT")
-        direct_ok=cur=="DIRECT" and "DIRECT" in opts and (group["mode"]=="direct" or group["mode"] in ("direct_first","vpn_first")) and (g not in SENSITIVE|{"default"} or group.get("allow_direct"))
-        # Explicit direct rule for sensitive/default must be enabled in policy;
-        # non-sensitive default DIRECT presets are user-visible split policies.
+        critical=g in SENSITIVE|{"default"}
+        unsafe_direct=critical and group["mode"] in ("direct","direct_first","vpn_first") and not group.get("allow_direct")
+        direct_ok=cur=="DIRECT" and "DIRECT" in opts and group["mode"] in ("direct","direct_first","vpn_first") and not unsafe_direct
+        eligible=cur in nodes and cur in opts and encrypted_node(nodes[cur],hybrid_ids) and not nodes[cur].get("excluded")
+        verified=eligible and healthy(g,cur)
         if group["mode"]=="block":selected="REJECT"
-        elif direct_ok:selected="DIRECT"
-        elif cur in nodes and cur in opts and encrypted_node(nodes[cur],hybrid_ids) and not nodes[cur].get("excluded") and healthy(g,cur):
-            selected=cur
+        elif not unsafe_direct and direct_ok:selected="DIRECT"
+        elif not unsafe_direct and verified:selected=cur
         else:
-            selected="REJECT"
-            if g in SENSITIVE|{"default"}:blocked.append(g)
+            if critical:blocked.append(g)
             else:degraded.append(g)
-        # Keep fixed policies fail-closed if unusable. Compiler must not use a
-        # stale pin to override the selected REJECT.
+            selected=cur if allow_unverified and eligible and group["mode"]!="direct" else "REJECT"
+            if allow_unverified:
+                # The user's override applies to route readiness, not DIRECT.
+                # Session-only modes exclude fallback for every affected group.
+                if group["mode"] in ("direct_first","vpn_first"):group.update(mode="vpn",allow_direct=False)
+                elif group["mode"]=="direct":group.update(mode="block",allow_direct=False)
         if selected=="REJECT" and group.get("pin") and group["mode"]!="fixed":group["pin"]=""
         if selected!="REJECT" and group.get("pin") and group["pin"]!=selected:group["pin"]=""
         group["selected"]=selected
     return snap,blocked,degraded
+
 
 def compile_config(state,mixed,controller,secret,probe_ports=None,*,tun_dns=None,tun_device=None,bridge_ports=None,hybrid_plan=None):
     if tun_dns is not None and (tun_dns not in TUN_DNS or not isinstance(tun_device,str) or not re.fullmatch(r"SmartRoute-[0-9a-f]{8}",tun_device)):
@@ -918,6 +921,8 @@ def compile_config(state,mixed,controller,secret,probe_ports=None,*,tun_dns=None
     rules.append("MATCH,SR-default")
     for g in META:
         group=state["groups"][g]; opts=allowed(group,nodes,g)
+        if tun_dns is not None and g in SENSITIVE|{"default"} and not group.get("allow_direct"):
+            opts=[n for n in opts if n!="DIRECT"] or ["REJECT"]
         selected=(group.get("selected") if tun_dns is not None else group.get("pin") or group.get("selected"))
         # No untested VPN when starting: reject until verified or manually selected.
         default=selected if selected in opts else ("DIRECT" if opts[0]=="DIRECT" and tun_dns is None else "REJECT")
