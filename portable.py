@@ -58,6 +58,7 @@ def _category(data,path):
         name=parts[0] if parts else ""
     except (TypeError,ValueError):name=""
     if name=="settings.dpapi":return "настройки и подписки"
+    if name=="tun-recovery.json":return "восстановление TUN"
     if name.startswith("history.sqlite3"):return "история"
     if name=="core":return "ядра"
     if name in ("updates","versions"):return "обновления"

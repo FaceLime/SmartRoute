@@ -107,6 +107,10 @@ _VBOX_DESCRIPTION=re.compile(r"VirtualBox Host-Only (?:Ethernet|Network) Adapter
 _HYPERV_DESCRIPTION=re.compile(r"Hyper-V Virtual Ethernet Adapter(?: #\d+)?",re.I)
 _HYPERV_ALIAS=re.compile(r"vEthernet \(.+\)",re.I)
 _LEGACY_DNS={ipaddress.ip_address(f"fec0:0:0:ffff::{n}") for n in (1,2,3)}
+_CAPTURE_NETWORKS=tuple(map(ipaddress.ip_network,("198.18.0.0/30","fdfe:dcba:9876::/126")))
+_CAPTURE_DNS={ipaddress.ip_address("198.18.0.2"),ipaddress.ip_address("fdfe:dcba:9876::2")}
+def _capture_overlap(network):return any(network.version==n.version and network.overlaps(n) for n in _CAPTURE_NETWORKS)
+def _capture_dns_present(rows):return any(ipaddress.ip_address(str(value).split("%",1)[0]) in _CAPTURE_DNS for row in rows for value in (row["ServerAddresses"] or []))
 def _virtual_type(a):
     description=str(a.get("InterfaceDescription",""))
     if _VBOX_DESCRIPTION.fullmatch(description):return "vbox"
@@ -133,6 +137,7 @@ def _host_only_evidence(snap,a):
         addr=[ipaddress.ip_address(r["IPAddress"]) for r in addr_rows]
         if not addr or any(not _private_or_local(f"{ip}/{ip.max_prefixlen}") for ip in addr):return False,"address"
         networks=[ipaddress.ip_network(r["DestinationPrefix"],strict=False) for r in routes]
+        if any(_capture_overlap(n) for n in networks) or any(_capture_overlap(ipaddress.ip_network(f"{ip}/{ip.max_prefixlen}")) for ip in addr):return False,"route"
         if any(ipaddress.ip_address(r["NextHop"]).version!=n.version for r,n in zip(routes,networks)):return False,"route"
         connected=[]
         if kind=="hyperv":
@@ -163,7 +168,7 @@ def _host_only_evidence(snap,a):
             family={"IPv4":4,"2":4,"IPv6":6,"23":6}.get(str(row["AddressFamily"]))
             if not any(by_family[str(r["AddressFamily"])]==family and r.get("ConnectionState")=="Connected" for r in rows):return False,"dns"
             if not addresses or any(
-                ip.version!=family or ip.is_unspecified or ip.is_multicast or ip.is_loopback
+                ip in _CAPTURE_DNS or ip.version!=family or ip.is_unspecified or ip.is_multicast or ip.is_loopback
                 or not any(ip.version==n.version and ip in n for n in connected)
                 or not any(ip.version==n.version and ip in n for n in networks)
                 for ip in addresses):return False,"dns"
@@ -232,7 +237,13 @@ def conflict_details(snap):
             for p in processes:
                 name=p["name"];pid=p["pid"];started=p["started"]
                 if not isinstance(name,str) or not re.fullmatch(VPN_RE,name,re.I) or type(pid) is not int or pid<=0 or not isinstance(started,str):raise ValueError()
-                if not re.fullmatch(r"[0-9]{1,20}",started):
+                if started=="" and p.get("can_close") is False:
+                    # Get-Process enumerated this exact matched name/PID, but
+                    # elevated/foreign process metadata can be access-limited.
+                    # This is not a verified close target and never excuses
+                    # actual routing, proxy, DNS or forwarding conflicts.
+                    soft.append({"kind":"process","name":name[:100],"pid":pid,"started":"","can_close":False,"reason":"identity_unavailable"})
+                elif not re.fullmatch(r"[0-9]{1,20}",started):
                     hard.append({"kind":"process_unknown","name":name[:100],"pid":pid})
                 else:soft.append({"kind":"process","name":name[:100],"pid":pid,"started":started,"can_close":p["can_close"] is True})
         checks["conflicts_clear"]=not hard and not soft
@@ -485,14 +496,14 @@ def _hard_counts(hard):
         if reason is not None:reasons[reason if isinstance(reason,str) and reason in _HARD_REASONS else "unknown"]+=1
     return dict(sorted(kinds.items())),dict(sorted(reasons.items()))
 
-def observation_report(snap,before,device,binding=None):
+def observation_report(snap,before,device,binding=None,allow_local_adapter_changes=False):
     """Fixed local network facts only; never return route/IP/adapter identities."""
     report={"ok":False,"reason":"snapshot_invalid","adapter_up":False,"ipv4_split_routes":False,"ipv6_split_routes":False,
             "ipv4_dns":False,"ipv6_dns":False,"ipv6_required":False,"foreign_split_clear":False,"new_virtual_clear":False,
             "hard_conflicts_clear":False,"soft_conflicts_unchanged":False,"physical_defaults_unchanged":False,
             "binding_unchanged":None,"binding_reason":None,"external_ipv6_absent":None,"own_identity_confirmed":False,
             "forwarding_evidence_valid":False,"own_forwarding":None,"outside_forwarding":None,"own_ipv6_forwarding":None,
-            "hard_conflict_counts":{},"hard_conflict_reason_counts":{}}
+            "hard_conflict_counts":{},"hard_conflict_reason_counts":{},"local_adapter_warning_count":0,"local_adapter_changes_reviewed":False}
     def failed(reason,kind=None):
         report["reason"]=reason
         if kind:report["hard_conflict_counts"]={kind:1}
@@ -532,7 +543,7 @@ def observation_report(snap,before,device,binding=None):
         report.update(own_forwarding=own_v4,outside_forwarding=outside_forwarding,own_ipv6_forwarding=own_v6)
         foreign_split=any(int(r["InterfaceIndex"])!=index and r["DestinationPrefix"] in ("0.0.0.0/1","128.0.0.0/1","::/1","8000::/1") for r in snap["routes"])
         def defaults(x,omit=None):return {(int(r["InterfaceIndex"]),r["DestinationPrefix"],r["NextHop"]) for r in x["routes"] if r["DestinationPrefix"] in ("0.0.0.0/0","::/0") and int(r["InterfaceIndex"])!=omit}
-        other_virtual=[a for a in snap["adapters"] if a["Status"]=="Up" and (a["HardwareInterface"] is not True or _virtual_type(a) is not None) and int(a["InterfaceIndex"])!=index and not any(int(b["InterfaceIndex"])==int(a["InterfaceIndex"]) and b["Status"]=="Up" for b in before["adapters"]) and _host_only_evidence(snap,a)!=(True,"host_only")]
+        other_virtual=[a for a in snap["adapters"] if a["Status"]=="Up" and (a["HardwareInterface"] is not True or _virtual_type(a) is not None) and int(a["InterfaceIndex"])!=index and not any(int(b["InterfaceIndex"])==int(a["InterfaceIndex"]) and b["Status"]=="Up" for b in before["adapters"]) and _host_only_evidence(snap,a)!=(True,"host_only") and not (allow_local_adapter_changes is True and _host_only_evidence(snap,a)==(True,"local_dns"))]
         # Pinned sing-tun v0.4.30 tun_windows.go enables forwarding on its
         # own IPv4 IP interface. That is not external IP forwarding.
         # Project ALL owned rows out, recompute the aggregate, and keep an
@@ -542,13 +553,17 @@ def observation_report(snap,before,device,binding=None):
         _,_,hard,soft,_,_=conflict_details(outside)
         if own_v6:hard.append({"kind":"own_ipv6_forwarding"})
         counts,reason_counts=_hard_counts(hard)
-        before_soft=soft_identity(conflict_details(before)[3])
+        before_soft=set(soft_identity(conflict_details(before)[3]))
+        new_soft=[row for row in soft if soft_identity([row])[0] not in before_soft]
+        local_warnings=[row for row in new_soft if row.get("kind")=="adapter" and row.get("reason")=="local_dns"]
+        reviewed=allow_local_adapter_changes is True and bool(local_warnings) and len(local_warnings)==len(new_soft)
+        report.update(local_adapter_warning_count=sum(row.get("kind")=="adapter" and row.get("reason")=="local_dns" for row in soft),local_adapter_changes_reviewed=reviewed)
         report.update(foreign_split_clear=not foreign_split,new_virtual_clear=not other_virtual,hard_conflicts_clear=not hard,
                       soft_conflicts_unchanged=set(soft_identity(soft))<=set(before_soft),physical_defaults_unchanged=defaults(snap,index)==defaults(before),
                       hard_conflict_counts=counts,hard_conflict_reason_counts=reason_counts)
         for okay,reason in ((report["foreign_split_clear"],"foreign_split_route"),(report["new_virtual_clear"],"new_virtual_adapter"),
                            (not own_v6,"own_ipv6_forwarding"),(report["hard_conflicts_clear"],"network_conflict"),
-                           (report["soft_conflicts_unchanged"],"new_soft_conflict"),(report["physical_defaults_unchanged"],"physical_default_changed")):
+                           (report["soft_conflicts_unchanged"] or reviewed,"new_soft_conflict"),(report["physical_defaults_unchanged"],"physical_default_changed")):
             if not okay:return failed(reason)
         if binding is not None:
             fresh,failure=physical_binding_details(outside)
@@ -558,6 +573,25 @@ def observation_report(snap,before,device,binding=None):
             if not (v6 and report["ipv6_dns"]) and not (binding.get("ipv6") is False and report["external_ipv6_absent"]):return failed("ipv6_capture_missing")
         report.update(ok=True,reason="ok");return report
     except (KeyError,ValueError,TypeError,StopIteration,AttributeError):return report
+
+def reboot_recovery_safe(snap):
+    """Independent hard-network evidence; soft warnings remain reviewable."""
+    try:
+        checks,_,hard,_,_,_=conflict_details(snap)
+        if hard or not all(checks.get(k) is True for k in ("admin","network","proxy_clear")):return False
+        rows,forwarding=_forwarding_rows(snap)
+        _require_active_ip_evidence(snap,rows)
+        if forwarding:return False
+        # Any live SmartRoute device is residual evidence; a dormant adapter
+        # is harmless only with no route and no populated DNS attachment.
+        own=[a for a in snap["adapters"] if re.fullmatch(r"SmartRoute-[0-9a-f]{8}",str(a.get("Name","")),re.I)]
+        ids={_index(a["InterfaceIndex"]) for a in own}
+        if any(str(a.get("Status","")).casefold() not in _DORMANT_STATUS for a in own):return False
+        if any(_index(r["InterfaceIndex"]) in ids for r in snap["routes"]):return False
+        if any(_index(r["InterfaceIndex"]) in ids and r["ServerAddresses"] for r in snap["dns"]):return False
+        if _capture_dns_present(snap["dns"]):return False
+        return True
+    except (KeyError,ValueError,TypeError,AttributeError):return False
 
 def observed_active(snap,before,device):
     return observation_report(snap,before,device)["ok"]
@@ -572,14 +606,24 @@ def observed_restored(snap,before,device):
             if index is None:return False
             own_ids.add(index)
         if any(int(r["InterfaceIndex"]) in own_ids for r in snap["routes"]):return False
-        # Strict comparison: no claim of cleanup if network changed concurrently.
-        # Windows may retain a down adapter's empty DNS row; ignore only that row.
-        dns={r for r in _dns_set(snap) if not(r[0] in own_ids and not r[2])}
+        if _capture_dns_present(snap["dns"]):return False
+        # A local VM topology can independently appear/disappear while our
+        # capture exists. Ignore only rows independently proven host-only on
+        # each side, never a competing route, external DNS or unknown adapter.
+        def independently_local(x):
+            return {_index(a["InterfaceIndex"]) for a in x["adapters"] if a["Status"]=="Up" and _virtual_type(a)=="hyperv" and _host_only_evidence(x,a)[0]}
+        local_now=independently_local(snap);local_before=independently_local(before)
+        if own_ids & local_now:return False
+        # No exemption for a reused/missing local index with external evidence.
+        dns={r for r in _dns_set(snap) if not(r[0] in own_ids and not r[2]) and r[0] not in local_now}
+        old_dns={r for r in _dns_set(before) if r[0] not in local_before}
+        routes={r for r in _route_set(snap) if r[0] not in local_now}
+        old_routes={r for r in _route_set(before) if r[0] not in local_before}
         # No connected forwarding may remain after cleanup. The same full
         # interface evidence must agree with the raw aggregate on both sides.
         rows,forwarding=_forwarding_rows(snap);before_rows,old_forwarding=_forwarding_rows(before)
         _external_forwarding_complete(snap,before,rows,before_rows,next(iter(own_ids),None))
-        return not forwarding and not old_forwarding and _route_set(snap)==_route_set(before) and dns==_dns_set(before) and snap["proxy"]==before["proxy"]
+        return not forwarding and not old_forwarding and routes==old_routes and dns==old_dns and snap["proxy"]==before["proxy"]
     except (KeyError,ValueError,TypeError,AttributeError):return False
 
 def wait_observation(predicate,owned_pid=0,attempts=4):

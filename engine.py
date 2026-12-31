@@ -59,7 +59,7 @@ def download_core(root,cancel=None,write_lock=None):
     except Exception:raise UserError("Не удалось загрузить официальный архив. Проверьте доступ GitHub через действующий VPN-клиент.")
 def prepare_exe(root):
     name,digest=get_asset();path=root/name
-    if not path.is_file():raise UserError("Сначала скачайте проверенное ядро на вкладке Обзор")
+    if not path.is_file():raise UserError("Сначала скачайте проверенное ядро в разделе Настройки → Ядра и запуск")
     blob=path.read_bytes()
     if hashlib.sha256(blob).hexdigest()!=digest:raise UserError("Архив ядра не прошёл SHA-256")
     with zipfile.ZipFile(io.BytesIO(blob)) as archive:

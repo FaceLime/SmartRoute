@@ -46,6 +46,7 @@ jobs:
           PYTHON="$PWD/.ci-venv/bin/python" NODE_PATH="$RUNNER_TEMP/sr-playwright/node_modules" node tests/test_live_ui_029.cjs
           PYTHON="$PWD/.ci-venv/bin/python" NODE_PATH="$RUNNER_TEMP/sr-playwright/node_modules" node tests/test_apps_ui_029.cjs
           PYTHON="$PWD/.ci-venv/bin/python" NODE_PATH="$RUNNER_TEMP/sr-playwright/node_modules" node tests/test_hot_ui_030.cjs
+          PYTHON="$PWD/.ci-venv/bin/python" NODE_PATH="$RUNNER_TEMP/sr-playwright/node_modules" node tests/test_compact_ui_032.cjs
   windows-session:
     runs-on: windows-2025
     steps:

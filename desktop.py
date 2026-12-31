@@ -112,6 +112,7 @@ class LocalRuntime:
         self.thread = None
         self.last_close_result = None
         self.elevation_handoff = None
+        self.elevation_recovery = False
         self.session_owner = None
         self.cache_session = None
         self.cache_identity = None
@@ -170,10 +171,11 @@ class LocalRuntime:
             # UAC happens first; cancellation leaves existing processes alone.
             handoff=ParentHandoff(self.root)
             with service.guard:
-                if service.shutdown.is_set() or service.stop_requested.is_set() or service.tun["active"] or service._tun_before is not None or service.tun["cleanup"]=="uncertain":
+                if service.shutdown.is_set() or service.stop_requested.is_set() or service.tun["active"] or service._tun_before is not None or service.tun["cleanup"]=="uncertain" and not service._elevation_recovery_allowed():
                     raise ElevationError("failed","Перезапуск отменён: приложение завершает работу или TUN не остановлен.")
                 if not service._stop_owned():
                     raise ElevationError("failed","Не удалось подтвердить остановку собственных ядер. Перезапуск отменён.")
+                self.elevation_recovery=service._elevation_recovery_allowed()
                 self.elevation_handoff=handoff;handoff=None
                 service.elevation.update(status="restarting",reason="")
                 service.result="Права подтверждены. SmartRoute перезапускается; TUN не включится автоматически."
@@ -214,6 +216,16 @@ class LocalRuntime:
                     if self.session_owner is not None and not self.session_owner.join_workers():
                         if os.name=="nt" and getattr(sys,"frozen",False):os._exit(1)
                         raise StartupError("Не удалось завершить закрытый канал SmartRoute.")
+                    # The former owner may still show a network-uncertainty
+                    # dialog after the data lock is released. Close the SQLite
+                    # handle before releasing that lock, once own workers are
+                    # drained, so the next ordinary (non-elevated) instance does
+                    # not contend with an elevated owner's history handles.
+                    if self.service is not None:
+                        workers=(self.service.worker,self.service.scheduler,self.service.stop_worker,self.service._tun_monitor,
+                                 self.service._inventory_thread,self.service._connect_probe_thread)
+                        if all(w is None or not w.is_alive() for w in workers):
+                            with self.service.store.lock:self.service.store.db.close()
                     if self.cache_session is not None:
                         # Browser subprocess ACLs/locks must never postpone
                         # instance-lock release. Preserve the cache on failure.
@@ -665,11 +677,16 @@ def main() -> int:
         # If cleanup could not be verified, do not claim a restored network
         # or launch an update over an uncertain prior system session.
         cleanup_ok=bool(runtime.last_close_result and runtime.last_close_result.get("stopped")) and closed_service.tun.get("cleanup")!="uncertain" and not closed_service.core.running and not closed_service.core.bridge.running
+        # A narrowly authorized same-user admin handoff can preserve the
+        # regular recovery marker for read-only preflight; it does not assert
+        # network restoration, launch an update, or activate system capture.
+        recovery_handoff_ok=bool(runtime.elevation_handoff and runtime.elevation_recovery and launch_path is None and runtime.last_close_result and runtime.last_close_result.get("stopped") and closed_service._elevation_recovery_allowed())
         if runtime.elevation_handoff:
-            try:runtime.elevation_handoff.finish(cleanup_ok)
+            try:runtime.elevation_handoff.finish(cleanup_ok or recovery_handoff_ok)
             except Exception:
-                cleanup_ok=False
+                cleanup_ok=False;recovery_handoff_ok=False
             runtime.elevation_handoff=None
+        if recovery_handoff_ok:return 0
         if not cleanup_ok:
             show_error("SmartRoute закрывается, но не удалось подтвердить остановку собственных ядер или восстановление сети. Проверьте подключения Windows; перед новым TUN при необходимости перезагрузите компьютер.")
             return 1

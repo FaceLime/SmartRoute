@@ -103,7 +103,8 @@ class OneClickIndependentQA(unittest.TestCase):
             c.probe_detail.side_effect=probe
             try:
                 with patch.object(tw,'read_snapshot',return_value=before),patch.object(tw,'wait_observation',side_effect=observation(s,c,before)):
-                    connect(s);self.assertTrue(s.tun['active'],s.result);self.assertEqual(s.tun['connect_phase'],'active');self.assertTrue(calls);self.assertLessEqual(len(calls),20);self.assertLessEqual(peak,4);self.assertEqual({x[0] for x in calls},{safe['id']});self.assertNotIn(r.META[first][2],{x[1] for x in calls});self.assertEqual(set(phases),{'checking_routes'});self.assertEqual(s.tun['connect_routes']['done'],len(calls));self.assertEqual(s.tun['connect_routes']['ok'],len(calls));c.select.assert_not_called()
+                    connect(s);self.assertEqual(s.tun['connect_phase'],'warning');self.assertEqual(calls,[])
+                    continuation(s,s.tun['connect_attempt'],routes=True);self.assertTrue(s.tun['active'],s.result);self.assertEqual(s.tun['connect_phase'],'active');wait(lambda:not s._connect_probe_thread.is_alive());self.assertTrue(calls);self.assertLessEqual(len(calls),20);self.assertLessEqual(peak,4);self.assertEqual({x[0] for x in calls},{safe['id']});self.assertNotIn(r.META[first][2],{x[1] for x in calls});self.assertEqual(set(phases),{'active'});self.assertEqual(s.tun['connect_routes']['done'],len(calls));self.assertEqual(s.tun['connect_routes']['ok'],len(calls));c.select.assert_not_called()
             finally:
                 with patch.object(tw,'wait_observation',return_value=True):s.close()
     def test_warning_review_requires_attempt_and_new_preflight_or_stop_invalidates(self):
@@ -154,8 +155,10 @@ class OneClickIndependentQA(unittest.TestCase):
             def probe(*a):entered.set();release.wait(3);return {'status':'ok','delay':10,'reason':'expected_http_status','http_code':200}
             c.probe_detail.side_effect=probe
             try:
-                with patch.object(tw,'read_snapshot',return_value=before),patch.object(tw,'wait_observation',return_value=True):
-                    s.action('tun_connect',{'confirm':True,'dns':'quad9','hybrid':False});self.assertTrue(entered.wait(2));self.assertEqual(s.tun['connect_phase'],'checking_routes');s.action('tun_stop',{});self.assertTrue(s.stop_requested.is_set());release.set();wait(lambda:not s.task and not s.stop_requested.is_set());self.assertFalse(s.tun['active']);self.assertFalse(s.tun['connect_warning']);self.assertEqual(s.tun['connect_phase'],'cancelled');c.start_tun.assert_not_called();self.assertFalse(c.running);self.assertEqual(s._tun_preferences['dns'],'cloudflare')
+                with patch.object(tw,'read_snapshot',return_value=before),patch.object(tw,'wait_observation',side_effect=observation(s,c,before)):
+                    connect(s);self.assertFalse(entered.is_set());self.assertEqual(s.tun['connect_phase'],'warning')
+                    continuation(s,s.tun['connect_attempt'],routes=True);self.assertTrue(entered.wait(2));self.assertEqual(s.tun['connect_phase'],'active');self.assertTrue(s.tun['active']);self.assertFalse(s.matrix_job)
+                    s.action('tun_stop',{});wait(lambda:not s.task and not s.stop_requested.is_set());self.assertFalse(s.tun['active']);release.set();wait(lambda:not s._connect_probe_thread.is_alive());self.assertFalse(s.tun['connect_warning']);self.assertEqual(s.tun['connect_phase'],'idle');c.start_tun.assert_called_once();self.assertFalse(c.running);self.assertEqual(s._tun_preferences['dns'],'quad9')
             finally:release.set();s.close()
     def test_hybrid_one_click_rechecks_pins_and_persists_only_successful_post_probe(self):
         import test_hybrid_tun_022 as hybrid_fixture
@@ -168,15 +171,44 @@ class OneClickIndependentQA(unittest.TestCase):
                 c.start_tun.side_effect=start_both;c.stop.side_effect=stop_both;c.probe_detail.return_value={'status':'ok' if post_ok else 'fail','delay':10 if post_ok else None,'reason':'expected_http_status' if post_ok else 'network_timeout','http_code':200 if post_ok else None}
                 try:
                     with patch.object(tw,'read_snapshot',return_value=before),patch.object(tw,'wait_observation',side_effect=observation(s,c,before)),patch.object(app.hybrid_tun,'resolve_nodes_report',return_value=({node['id']:'8.8.8.8'},{})) as resolve:
-                        connect(s,hybrid=True);self.assertGreaterEqual(resolve.call_count,2);c.start_tun.assert_called_once();self.assertEqual(c.start_tun.call_args.args[0]['_hybrid']['ips'],{node['id']:'8.8.8.8'});self.assertTrue(c.probe_detail.called)
+                        connect(s,hybrid=True);self.assertEqual(resolve.call_count,1);c.start_tun.assert_called_once();self.assertEqual(c.start_tun.call_args.args[0]['_hybrid']['ips'],{node['id']:'8.8.8.8'});wait(lambda:not s._connect_probe_thread.is_alive());self.assertTrue(c.probe_detail.called)
                         if post_ok:
                             self.assertTrue(s.tun['active'],s.result);self.assertTrue(s.tun['hybrid_active']);self.assertEqual(s.tun['connect_phase'],'active');self.assertEqual(s.store.vault.load()['tun_preferences'],{'dns':'quad9','hybrid':True});s.action('tun_stop',{});self.assertEqual(s.tun['cleanup'],'verified')
                         else:
-                            self.assertFalse(s.tun['active']);self.assertEqual(s.tun['connect_phase'],'failed');self.assertEqual(s.tun['start_error']['phase'],'xray_post_probe');self.assertNotIn('tun_preferences',s.st);self.assertEqual(s._tun_preferences,{'dns':'cloudflare','hybrid':False})
+                            self.assertTrue(s.tun['active']);self.assertEqual(s.tun['connect_phase'],'active');self.assertGreater(s.tun['connect_routes']['failed'],0);self.assertEqual(s._tun_preferences,{'dns':'quad9','hybrid':True});s.action('tun_stop',{})
                     if post_ok:
                         blocked=copy.deepcopy(before);blocked['proxy']=True
                         with patch.object(tw,'read_snapshot',return_value=blocked):connect(s,dns='cloudflare',hybrid=False)
                         self.assertEqual(s.tun['connect_phase'],'blocked');self.assertEqual(s.store.vault.load()['tun_preferences'],{'dns':'quad9','hybrid':True});self.assertFalse(s.tun['active'])
                 finally:
                     with patch.object(tw,'wait_observation',return_value=True):s.close()
+    def test_inferred_candidate_requires_review_and_preserves_explicit_reject_pin_and_region(self):
+        with tempfile.TemporaryDirectory() as d:
+            s,c=make(d,healthy=True);_,safe,plain,_=legacy.prepared();g="opencode";node=safe["id"]
+            try:
+                routes={g0:"REJECT" for g0 in r.META};s.active["groups"][g].update(mode="vpn",selected="",pin="")
+                strict,relaxed,_,_,_,unverified,_,_=s._route_candidates(routes,fast=True)
+                self.assertEqual(strict["groups"][g]["selected"],"REJECT");self.assertEqual(relaxed["groups"][g]["selected"],node);self.assertIn(g,unverified)
+                s.active["groups"][g]["selected"]="REJECT";self.assertEqual(s._connect_selections(routes)[g],"REJECT")
+                s.active["groups"][g].update(selected="",pin=plain["id"]);self.assertEqual(s._connect_selections(routes)[g],"REJECT")
+                s.active["groups"][g].update(pin="",mode="region",region="not-present");self.assertEqual(s._connect_selections(routes)[g],"REJECT")
+                s.active["groups"][g].update(pin=node,mode="fixed",region="");self.assertEqual(s._connect_selections(routes)[g],node)
+            finally:s.close()
+    def test_cold_unselected_policy_starts_after_one_review_without_matrix(self):
+        with tempfile.TemporaryDirectory() as d:
+            s,c=make(d,healthy=False);before=legacy.baseline();_,safe,plain,_=legacy.prepared()
+            c.running=False;c.bridge.running=False;s.active=None
+            for g in r.META:s.st["groups"][g].update(mode="direct" if g=="ru" else "vpn",selected="",pin="")
+            c.probe_detail.return_value={"status":"ok","delay":3,"reason":"expected_http_status","http_code":200}
+            try:
+                with patch.object(tw,"read_snapshot",return_value=before),patch.object(tw,"wait_observation",side_effect=observation(s,c,before)):
+                    connect(s);self.assertEqual(s.tun["connect_phase"],"warning",s.result);c.probe_detail.assert_not_called();c.start.assert_called_once();c.start_tun.assert_not_called()
+                    continuation(s,s.tun["connect_attempt"],routes=True);self.assertTrue(s.tun["active"],s.result);c.start_tun.assert_called_once()
+                    self.assertFalse(s.matrix_job);wait(lambda:not s._connect_probe_thread.is_alive())
+                    self.assertEqual(s.routes()["default"],safe["id"]);self.assertEqual(s.routes()["ru"],"DIRECT")
+                    timing=next(e for e in s.store.diagnostic_rows() if e["action"]=="tun_connect_timing")
+                    self.assertEqual(timing["background_probe_count"],len(r.META)-1);self.assertEqual(timing["dns_resolve_count"],0)
+                    self.assertEqual(c.probe_detail.call_count,len(r.META)-1);self.assertTrue(all(call.args[0]==safe["id"] for call in c.probe_detail.call_args_list))
+            finally:
+                with patch.object(tw,"wait_observation",return_value=True):s.close()
 if __name__=='__main__':unittest.main()
