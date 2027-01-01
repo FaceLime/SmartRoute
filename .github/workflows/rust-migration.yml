@@ -1,0 +1,66 @@
+name: Validate native Rust migration
+on:
+  push:
+    branches: [rust-migration]
+    paths:
+      - native/**
+      - .github/workflows/rust-migration.yml
+permissions:
+  contents: read
+concurrency:
+  group: smartroute-rust-migration
+  cancel-in-progress: true
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch exact revision
+        run: |
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Native backend tests
+        working-directory: native
+        run: |
+          cargo test --locked --all-targets
+          cargo run --locked -- --initial-summary
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Fetch exact revision
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git init .
+          git remote add origin "https://github.com/${env:GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${env:GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Unexpected revision' }
+      - name: Test DPAPI and native backend
+        working-directory: native
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --all-targets
+          cargo run --locked -- --initial-summary
+      - name: Build native desktop
+        working-directory: native/desktop
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --release --locked
+          cargo build --release --locked
+          $exec = 'target/release/smartroute-desktop.exe'
+          $p = Start-Process -FilePath $exec -ArgumentList '--ui-smoke' -PassThru
+          if (!$p.WaitForExit(20000)) { $p.Kill(); throw 'Native UI did not exit' }
+          if ($p.ExitCode -ne 0) { throw 'Native UI smoke failed' }
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exec))
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ([BitConverter]::ToUInt16($bytes, $pe + 24 + 68) -ne 2) { throw 'Release executable is not GUI subsystem' }
+          # Migration is a development branch. No release or installer is published yet.

@@ -1,0 +1,50 @@
+[
+  {
+    "uri": "vless://00000000-0000-4000-8000-000000000033@example.invalid:443?security=tls&type=ws&path=%2Ftest&sni=example.invalid#One",
+    "id": "N-67e60da5bc4eb872b2f2",
+    "accepted": 1,
+    "insecure": 0
+  },
+  {
+    "uri": "vless://00000000-0000-4000-8000-000000000033@example.invalid:443?security=reality&pbk=examplekey&sid=0123&spx=%2F&type=tcp&flow=xtls-rprx-vision#Reality",
+    "id": "N-bae040726bd157a3fc2e",
+    "accepted": 1,
+    "insecure": 0
+  },
+  {
+    "uri": "hysteria2://example-secret@example.invalid:443?security=tls&sni=example.invalid#HY2",
+    "id": "N-1b969e0d13f45ad572e3",
+    "accepted": 1,
+    "insecure": 0
+  },
+  {
+    "uri": "ss://aes-128-gcm:example-secret@example.invalid:8443#SS",
+    "id": "N-33470d057bb1ebcae961",
+    "accepted": 1,
+    "insecure": 0
+  },
+  {
+    "uri": "vmess://00000000-0000-4000-8000-000000000033@example.invalid:443?security=tls&type=grpc&serviceName=example#VM",
+    "id": "N-0c6a6f38fe54332f6688",
+    "accepted": 1,
+    "insecure": 0
+  },
+  {
+    "uri": "https://example-user:example-secret@example.invalid:8443#HTTP",
+    "id": "N-d9f55af7783091ce0ef0",
+    "accepted": 1,
+    "insecure": 0
+  },
+  {
+    "uri": "socks5://example-user:example-secret@example.invalid:1080#SOCKS",
+    "id": "N-12f6ee08930de16c0fd8",
+    "accepted": 1,
+    "insecure": 0
+  },
+  {
+    "uri": "vless://00000000-0000-4000-8000-000000000033@example.invalid:443?security=tls&type=ws&path=%2Ftest&sni=example.invalid&allowInsecure=true#bad",
+    "id": null,
+    "accepted": 0,
+    "insecure": 1
+  }
+]

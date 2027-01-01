@@ -1,0 +1,19 @@
+[package]
+name = "smartroute-desktop"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+publish = false
+
+[dependencies]
+smartroute-native = { path = ".." }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
+
+[build-dependencies]
+slint-build = { version = "=1.19.1" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
+codegen-units = 1

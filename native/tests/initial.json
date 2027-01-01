@@ -1,0 +1,182 @@
+{
+  "subs": [],
+  "groups": {
+    "ru": {
+      "mode": "direct",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "4pda": {
+      "mode": "vpn",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "store": {
+      "mode": "direct_first",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "community": {
+      "mode": "direct_first",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "downloads": {
+      "mode": "direct_first",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "steam_auth": {
+      "mode": "direct_first",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "steam_chat": {
+      "mode": "direct_first",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "steam": {
+      "mode": "direct_first",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "discord_media": {
+      "mode": "vpn",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "discord_voice": {
+      "mode": "stable",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "discord": {
+      "mode": "vpn",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "youtube": {
+      "mode": "latency",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "opencode": {
+      "mode": "stable",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "openai": {
+      "mode": "stable",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "chatgpt": {
+      "mode": "stable",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "anthropic": {
+      "mode": "stable",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "gemini": {
+      "mode": "stable",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "github": {
+      "mode": "stable",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "other_ai": {
+      "mode": "stable",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    },
+    "default": {
+      "mode": "vpn",
+      "pin": "",
+      "region": "",
+      "allow_direct": false,
+      "selected": "",
+      "paused": false
+    }
+  },
+  "rules": [],
+  "app_routes": {},
+  "settings": {
+    "active": 60,
+    "reserve": 300,
+    "inactive": 900,
+    "recover": 120,
+    "timeout": 5,
+    "errors": 3,
+    "successes": 3,
+    "cooldown": 300,
+    "parallel": 4,
+    "candidates": 3,
+    "geo": false,
+    "auto": false
+  },
+  "last_good": null
+}
