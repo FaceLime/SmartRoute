@@ -56,11 +56,11 @@ impl Drop for PreparedHelper{
 pub fn prepare(root:&Path,expected:Version,sha:&str)->Result<PreparedHelper>{start_helper(root,expected,sha,false)}
 fn start_helper(root:&Path,expected:Version,sha:&str,smoke:bool)->Result<PreparedHelper>{
     let helper=full::create_helper(root)?;
-    let mut child=Command::new(helper.path()).arg(if smoke{"--full-update-smoke-helper"}else{"--full-update-helper"})
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .spawn().map_err(|_|Error::Io)?;
     let stage=helper.path().parent().ok_or(Error::Invalid)?.to_owned();
+    let launched=Command::new(helper.path()).arg(if smoke{"--full-update-smoke-helper"}else{"--full-update-helper"})
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
     drop(helper);
+    let mut child=match launched{Ok(c)=>c,Err(_)=>{full::discard_unapplied(&stage);return Err(Error::Io)}};
     let Some(input)=child.stdin.take() else{let _=child.kill();let _=child.wait();full::discard_unapplied(&stage);return Err(Error::Io)};
     let n=uuid::Uuid::new_v4().simple().to_string();
     let mut h=PreparedHelper{child:Some(child),input,nonce:n.clone(),stage};
@@ -140,7 +140,7 @@ fn install(root:&Path,stage:&Path,package:full::PreparedPackage,expected:Version
     Ok(())
 }
 #[cfg(windows)]
-fn show_error(root:&Path,error:Error){
+pub(crate) fn show_error(root:&Path,error:Error){
     use std::{os::windows::ffi::OsStrExt,ptr};
     #[link(name="user32")]
     unsafe extern "system" { fn MessageBoxW(hwnd:*mut core::ffi::c_void,text:*const u16,caption:*const u16,kind:u32)->i32; }
@@ -154,7 +154,7 @@ fn show_error(root:&Path,error:Error){
     unsafe{MessageBoxW(ptr::null_mut(),t.as_ptr(),c.as_ptr(),0x10);}
 }
 #[cfg(not(windows))]
-fn show_error(_: &Path,_:Error){}
+pub(crate) fn show_error(_: &Path,_:Error){}
 pub fn helper(exe:&Path,smoke:bool)->Result<()>{
     let root=full::stage_root(exe)?;
     let stage=exe.parent().ok_or(Error::Invalid)?;
@@ -167,10 +167,11 @@ pub fn helper(exe:&Path,smoke:bool)->Result<()>{
     let expected=Version::parse(fields[1])?;
     let n=fields[3];
     let package=match if smoke{full::prepare_smoke(stage,&root)}else{full::prepare(stage,VERSION,expected,fields[2])}{
-        Ok(p)=>p,Err(e)=>{let _=request(std::io::stdout(),&format!("ERROR {e:?}"));return Err(e)}
+        Ok(p)=>p,Err(e)=>{full::mark_discardable(stage);let _=request(std::io::stdout(),&format!("ERROR {e:?}"));return Err(e)}
     };
-    request(std::io::stdout(),&format!("READY {n}"))?;
-    if line(&mut input)?!=format!("APPLY {n}"){return Err(Error::Conflict)}
+    if request(std::io::stdout(),&format!("READY {n}")).is_err() || line(&mut input).as_deref()!=Ok(format!("APPLY {n}").as_str()) {
+        drop(package);full::mark_discardable(stage);return Err(Error::Conflict)
+    }
     let result=install(&root,stage,package,expected,smoke);
     if smoke {
         std::fs::write(root.join("smoke-result"),format!("{result:?}")).map_err(|_|Error::Io)?;
@@ -254,6 +255,7 @@ pub fn smoke(exe:&Path)->Result<()>{
         v.save(&state)?;
         let sealed=fs::read(data.join("native-settings.dpapi")).map_err(|_|Error::Io)?;
         let exe_acl=dacl(&target)?;
+        let readme_acl=dacl(&root.join("README.txt"))?;
         let vault_acl=dacl(&data.join("native-settings.dpapi"))?;
         fs::create_dir(data.join("cores")).map_err(|_|Error::Io)?;
         fs::write(data.join("cores/test-sentinel"),b"retain core").map_err(|_|Error::Io)?;
@@ -300,7 +302,7 @@ pub fn smoke(exe:&Path)->Result<()>{
         if !v.load()?.native_tun.is_some_and(|p|p.quad9 && p.auto_recover && !p.hybrid)
             ||fs::read(data.join("native-settings.dpapi")).map_err(|_|Error::Io)?!=sealed
             ||fs::read(data.join("cores/test-sentinel")).map_err(|_|Error::Io)?!=b"retain core"
-            ||!full::no_recovery_marker(&data)||dacl(&target)?!=exe_acl||dacl(&data.join("native-settings.dpapi"))?!=vault_acl{return Err(Error::Recovery)}
+            ||!full::no_recovery_marker(&data)||dacl(&target)?!=exe_acl||dacl(&root.join("README.txt"))?!=readme_acl||dacl(&data.join("native-settings.dpapi"))?!=vault_acl{return Err(Error::Recovery)}
         drop(v);
         // Wait for detached helper image to exit before removing CI fixture.
         let start=std::time::Instant::now();

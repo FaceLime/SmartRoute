@@ -69,9 +69,17 @@ fn verify_zip(raw: &[u8], arch: &str) -> Result<Vec<Vec<u8>>> {
     if zip.len() != FILES.len() { return Err(Error::Invalid); }
     let mut values: Vec<Option<Vec<u8>>> = vec![None; FILES.len()];
     let mut total = 0usize;
+    let mut wrapped:Option<bool>=None;
     for i in 0..zip.len() {
         let f = zip.by_index(i).map_err(|_| Error::Invalid)?;
-        let idx = FILES.iter().position(|(name,_,_)| f.name_raw() == format!("SmartRoute-Rust/{name}").as_bytes()).ok_or(Error::Insecure)?;
+        // Current releases publish the tested CI archive verbatim (root
+        // entries); older preview packagers used one fixed wrapper directory.
+        // Accept either complete allowlist, never a mixture.
+        let raw=f.name_raw();
+        let (relative,is_wrapped)=raw.strip_prefix(b"SmartRoute-Rust/").map_or((raw,false),|n|(n,true));
+        if wrapped.is_some_and(|w|w!=is_wrapped){return Err(Error::Insecure)}
+        wrapped=Some(is_wrapped);
+        let idx=FILES.iter().position(|(name,_,_)|relative==name.as_bytes()).ok_or(Error::Insecure)?;
         let cap = FILES[idx].2;
         if values[idx].is_some() || !f.is_file() || f.enclosed_name().is_none()
             || f.unix_mode().is_some_and(|m| !matches!(m & 0xf000, 0 | 0x8000))
@@ -253,7 +261,17 @@ impl Transaction {
                     Some(old) if current.as_ref()==Some(old)=>Ok(()),
                     Some(old)=>{
                         if file_digest(&c.backup,c.cap)?!=*old {return Err(Error::Recovery)}
-                        if current.as_ref()==Some(&c.new){replace(&c.dst,&c.backup,None)?;}else if current.is_none(){move_new(&c.backup,&c.dst)?;}else{return Err(Error::Recovery)}
+                        if current.as_ref()==Some(&c.new){
+                            let deadline=std::time::Instant::now()+Duration::from_secs(8);
+                            loop{
+                                if replace(&c.dst,&c.backup,None).is_ok(){break}
+                                if optional_digest(&c.dst,c.cap)?.as_ref()==Some(old){break}
+                                if std::time::Instant::now()>=deadline
+                                    || optional_digest(&c.dst,c.cap)?.as_ref()!=Some(&c.new)
+                                    || optional_digest(&c.backup,c.cap)?.as_ref()!=Some(old){return Err(Error::Recovery)}
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        }else if current.is_none(){move_new(&c.backup,&c.dst)?;}else{return Err(Error::Recovery)}
                         if file_digest(&c.dst,c.cap)?!=*old{return Err(Error::Recovery)}
                         Ok(())
                     }
@@ -293,6 +311,12 @@ pub fn acquire_stopped(root:&Path)->Result<Vault>{
 }
 /// Remove only completed helper staging directories, never a partial/failed
 /// transaction with potentially necessary recovery backups. No recursive walk.
+pub fn mark_discardable(stage:&Path){
+    if !stage.file_name().and_then(|s|s.to_str()).is_some_and(valid_stage_name){return}
+    let Ok(dir)=DirectoryLock::open(stage) else{return};
+    for (_,id,_) in FILES{if !fs::symlink_metadata(stage.join(format!("old-{id}"))).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound){return}}
+    let _=safe_fs::atomic_replace(&dir,"complete",b"success\n");
+}
 pub fn discard_unapplied(stage:&Path){
     if !stage.file_name().and_then(|s|s.to_str()).is_some_and(valid_stage_name){return}
     let Ok(dir)=DirectoryLock::open(stage) else{return};
@@ -337,16 +361,16 @@ pub fn cleanup_completed(root:&Path){
 pub const SMOKE_TRAILER: &[u8]=b"\nSMARTROUTE_FULL_UPDATE_CI_OLD_BINARY\n";
 pub fn smoke_root(root:&Path)->bool{
     cfg!(windows) && std::env::var("GITHUB_ACTIONS").as_deref()==Ok("true")
-        && root.parent()==Some(std::env::temp_dir().as_path())
+        && root.parent().and_then(|p| fs::canonicalize(p).ok()).zip(fs::canonicalize(std::env::temp_dir()).ok()).is_some_and(|(a,b)|a==b)
         && root.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.strip_prefix("sr-full-smoke-")
             .is_some_and(|x|x.len()==32&&x.bytes().all(|c|c.is_ascii_hexdigit())))
 }
-fn fixture_zip(exe:&[u8])->Result<Vec<u8>>{
+fn fixture_zip(exe:&[u8],wrapped:bool)->Result<Vec<u8>>{
     use zip::write::SimpleFileOptions;
     let mut z=zip::ZipWriter::new(Cursor::new(vec![]));
     let sums=format!("{}  {ROOT_EXE}\n",digest(exe));
     for ((name,_,_),data) in FILES.iter().zip([b"new readme\n".as_slice(), sums.as_bytes(),b"GPL fixture\n",b"Royalty fixture\n",exe]){
-        z.start_file(format!("SmartRoute-Rust/{name}"),SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).map_err(|_|Error::Io)?;
+        z.start_file(if wrapped{format!("SmartRoute-Rust/{name}")}else{name.to_string()},SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).map_err(|_|Error::Io)?;
         z.write_all(data).map_err(|_|Error::Io)?;
     }
     Ok(z.finish().map_err(|_|Error::Io)?.into_inner())
@@ -355,7 +379,7 @@ pub fn prepare_smoke(stage:&Path,root:&Path)->Result<PreparedPackage>{
     if !smoke_root(root)||stage.parent()!=Some(root){return Err(Error::Insecure)}
     let helper=bounded_read(safe_fs::lock_file(&stage.join(HELPER_EXE))?,MAX_BINARY)?;
     let exe=helper.strip_suffix(SMOKE_TRAILER).ok_or(Error::Insecure)?;
-    let zip=fixture_zip(exe)?;
+    let zip=fixture_zip(exe,false)?;
     let files=verify_package(&zip,zip.len() as u64,&digest(&zip),architecture()?)?;
     write_stage(stage,&files)
 }
@@ -373,22 +397,23 @@ mod tests{
     #[test]
     fn exact_package_and_digest(){
         let exe=fake_exe();let arch=architecture().unwrap();
-        let zip=fixture_zip(&exe).unwrap();
+        let zip=fixture_zip(&exe,false).unwrap();
         assert_eq!(verify_package(&zip,zip.len() as u64,&digest(&zip),arch).unwrap()[4],exe);
+        assert_eq!(verify_zip(&fixture_zip(&exe,true).unwrap(),arch).unwrap()[4],exe);
         assert!(verify_package(&zip,zip.len() as u64,&"a".repeat(64),arch).is_err());
         assert!(verify_package(&zip,zip.len() as u64+1,&digest(&zip),arch).is_err());
         let mut console=fake_exe();console[156]=3;
-        assert!(verify_zip(&fixture_zip(&console).unwrap(),arch).is_err());
+        assert!(verify_zip(&fixture_zip(&console,false).unwrap(),arch).is_err());
     }
     #[test]
     fn rejects_traversal_unknown_duplicate_symlink_and_wrong_checksum(){
         use zip::write::SimpleFileOptions;
         let exe=fake_exe();
         let sums=format!("{}  {ROOT_EXE}\n",digest(&exe));
-        'cases: for mode in 0..5{
+        'cases: for mode in 0..6{
             let mut z=zip::ZipWriter::new(Cursor::new(vec![]));
             for (i,((name,_,_),bytes)) in FILES.iter().zip([b"new readme".as_slice(),sums.as_bytes(),b"GPL",b"Royalty",&exe]).enumerate(){
-                let name=if i==0{match mode{0=>"SmartRoute-Rust/../data/native-settings.dpapi".into(),1=>"SmartRoute-Rust/extra.exe".into(),2=>"SmartRoute-Rust/SHA256SUMS.txt".into(),_=>format!("SmartRoute-Rust/{name}")}}else{format!("SmartRoute-Rust/{name}")};
+                let name=if i==0{match mode{0=>"SmartRoute-Rust/../data/native-settings.dpapi".into(),1=>"SmartRoute-Rust/extra.exe".into(),2=>"SmartRoute-Rust/SHA256SUMS.txt".into(),5=>name.to_string(),_=>format!("SmartRoute-Rust/{name}")}}else{format!("SmartRoute-Rust/{name}")};
                 if i==0 && mode==3 {z.add_symlink(name,"outside",SimpleFileOptions::default()).unwrap();continue;}
                 if z.start_file(name,SimpleFileOptions::default()).is_err(){assert_eq!(mode,2);continue 'cases;}
                 z.write_all(if i==1&&mode==4{b"bad checksum"}else{bytes}).unwrap();
@@ -406,7 +431,7 @@ mod tests{
         let mut old=fake_exe();old[200]=1;
         fs::write(root.join(ROOT_EXE),&old).unwrap();fs::write(root.join("README.txt"),b"old").unwrap();
         let stage=root.join(format!("{PREFIX}{}",uuid::Uuid::new_v4().simple()));fs::create_dir(&stage).unwrap();
-        let zip=fixture_zip(&fake_exe()).unwrap();
+        let zip=fixture_zip(&fake_exe(),false).unwrap();
         let package=write_stage(&stage,&verify_zip(&zip,architecture().unwrap()).unwrap()).unwrap();
         let mut tx=Transaction::new(&root,&stage).unwrap();
         tx.apply(package).unwrap();

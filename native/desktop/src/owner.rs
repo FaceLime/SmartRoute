@@ -162,6 +162,7 @@ pub fn run(
         if auto_connect {peer.retire();let _=cmd.send(Command::Shutdown);let _=worker.join();return Err(Error::Insecure)}
         if let Err(e)=crate::full_update::ack(nonce){peer.retire();let _=cmd.send(Command::Shutdown);let _=worker.join();return Err(e)}
         if smoke {peer.retire();let _=cmd.send(Command::Shutdown);return worker.join().map_err(|_|Error::Recovery)}
+        if let Some(dir)=root.parent().map(|p|p.to_owned()){std::thread::spawn(move||{std::thread::sleep(Duration::from_secs(3));smartroute_native::update::full::cleanup_completed(&dir);std::thread::sleep(Duration::from_secs(12));smartroute_native::update::full::cleanup_completed(&dir);});}
     }
     if auto_connect {
         let p = model.state.native_tun.unwrap_or_default();
@@ -448,7 +449,9 @@ pub fn run(
         result?;
         if !smartroute_native::update::full::no_recovery_marker(&data){return Err(Error::Recovery)}
         drop(vault);
-        return h.authorize()
+        let authorized=h.authorize();
+        if let Err(e)=authorized{if let Some(dir)=root.parent(){crate::full_update::show_error(dir,e);}}
+        return authorized
     }
     result
 }
@@ -546,6 +549,8 @@ pub fn smoke(exe: &Path, tun: bool) -> Result<()> {
             session = Some(CoreSession::start_isolated(&m.state, &root, &core, None)?);
         }
         m.running = true;
+        if worker::full_update_ready(session.is_some(),false,false,false,true,&root){return Err(Error::Insecure)}
+        if tun && smartroute_native::update::full::no_recovery_marker(&root){return Err(Error::Insecure)}
         base = Some(root);
     } else if tun {
         return Err(Error::Missing);
@@ -661,6 +666,7 @@ pub fn smoke(exe: &Path, tun: bool) -> Result<()> {
         s.stop()?;
     }
     if let Some(path) = base {
+        if !worker::full_update_ready(false,false,false,false,true,&path){return Err(Error::Recovery)}
         std::fs::remove_dir(path).map_err(|_| Error::Io)?;
     }
     Ok(())

@@ -1899,7 +1899,8 @@ fn app(
                             }
                             Event::PreviewInstallStatus(busy,s)=>{
                                 ui.set_preview_install_busy(busy);
-                                ui.set_preview_install_status(txt(s));
+                                ui.set_preview_install_status(txt(&s));
+                                ui.set_status(txt(s));
                                 ui.set_ready(!busy);
                                 ui.set_busy(busy);
                                 if !busy{ui.set_preview_confirm(false);}

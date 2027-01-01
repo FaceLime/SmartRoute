@@ -176,6 +176,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                             let expected: std::collections::BTreeMap<_, _> =
                                 s.selected_routes().into_iter().collect();
                             let restored = session.take().unwrap().stop();
+                            stop_uncertain |= restored.is_err();
                             let can_recover = last_recovery
                                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(120))
                                 && system
@@ -402,9 +403,9 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                         Event::Failed(Error::Conflict)
                     } else {
                         match smartroute_native::runtime::recover_marker(&data) {
-                            Ok(()) => Event::Done(
+                            Ok(()) => { stop_uncertain=false; Event::Done(
                                 "Следы TUN не обнаружены; отметка восстановления снята".into(),
-                            ),
+                            ) },
                             Err(e) => Event::Failed(e),
                         }
                     }
@@ -483,6 +484,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                     } else {
                         if let Some(s) = session.take() {
                             if let Err(e) = s.stop() {
+                                stop_uncertain = true;
                                 if let Some(h)=history.as_ref() {
                                     let _=h.event_diagnostic(Action::TunPrepare,Outcome::Error,DiagnosticContext {error:Some(e),elapsed_ms:Some(elapsed_ms(command_started)),rollback_confirmed:Some(false),..DiagnosticContext::default()});
                                 }
@@ -1102,7 +1104,7 @@ mod gemini_diagnostic_labels {
     }
 }
 
-fn full_update_ready(running:bool,pending:bool,recovering:bool,uncertain:bool,batch_empty:bool,data:&std::path::Path)->bool{
+pub(crate) fn full_update_ready(running:bool,pending:bool,recovering:bool,uncertain:bool,batch_empty:bool,data:&std::path::Path)->bool{
     !running && !pending && !recovering && !uncertain && batch_empty
         && smartroute_native::update::full::no_recovery_marker(data)
 }
