@@ -173,6 +173,27 @@ fn optional_digest(path: &Path, cap:usize)->Result<Option<String>> {
         Err(e)=>Err(e),
     }
 }
+/// For regular files, ignore only the OS-generated AUTO_INHERITED (AI)
+/// control annotation in the DACL header. ACEs (including inherited flags),
+/// ordering, masks, trustees, and protected/unprotected state must all match.
+/// Microsoft SECURITY_DESCRIPTOR_CONTROL: SE_DACL_AUTO_INHERITED indicates
+/// automatic inheritance processing for child objects; files have no children.
+pub fn file_dacl_equivalent(a:&str,b:&str)->bool{
+    fn normalized(s:&str)->Option<String>{
+        let s=s.strip_prefix("D:")?;
+        let (mut flags,aces)=s.find('(').map_or((s,""),|i|s.split_at(i));
+        let mut out=String::from("D:");
+        while !flags.is_empty(){
+            if let Some(rest)=flags.strip_prefix("AI"){flags=rest;}
+            else if let Some(rest)=flags.strip_prefix("AR"){out.push_str("AR");flags=rest;}
+            else if let Some(rest)=flags.strip_prefix('P'){out.push('P');flags=rest;}
+            else{return None}
+        }
+        out.push_str(aces);
+        Some(out)
+    }
+    a==b || normalized(a).zip(normalized(b)).is_some_and(|(x,y)|x==y)
+}
 // ReplaceFileW preserves DACLs by contract, but a private staging file
 // can have different inheritance control flags. Snapshot and check the exact
 // original DACL. Restore only that same DACL if Windows normalized it, using
@@ -223,12 +244,13 @@ mod acl {
             }
         }
         pub(super) fn ensure(&self,path:&Path)->Result<()>{
-            if Self::read(path)?.sddl==self.sddl{return Ok(())}
+            let before=Self::read(path)?;
+            if before.protected==self.protected && file_dacl_equivalent(&before.sddl,&self.sddl){return Ok(())}
             let file=handle(path,true)?;
             let info=DACL|if self.protected{PROTECTED}else{UNPROTECTED};
             if unsafe{SetSecurityInfo(file.as_raw_handle(),1,info,ptr::null_mut(),ptr::null_mut(),self.dacl,ptr::null_mut())}!=0{return Err(Error::Access)}
             let after=Self::from_file(&file)?;
-            if after.sddl!=self.sddl{
+            if after.protected!=self.protected || !file_dacl_equivalent(&after.sddl,&self.sddl){
                 if std::env::var("GITHUB_ACTIONS").as_deref()==Ok("true"){
                     eprintln!("FULL_UPDATE_ACL_MISMATCH expected={} actual={}",self.sddl,after.sddl);
                 }
@@ -471,6 +493,16 @@ mod tests{
         b[86..88].copy_from_slice(&2u16.to_le_bytes());b[88..90].copy_from_slice(&0x20bu16.to_le_bytes());b[156..158].copy_from_slice(&2u16.to_le_bytes());b
     }
     #[test]
+    fn only_automatic_inheritance_annotation_may_normalize(){
+        let old="D:(A;ID;FA;;;SY)(A;;FR;;;BA)";
+        assert!(file_dacl_equivalent(old,"D:AI(A;ID;FA;;;SY)(A;;FR;;;BA)"));
+        assert!(!file_dacl_equivalent(old,"D:PAI(A;ID;FA;;;SY)(A;;FR;;;BA)"));
+        assert!(!file_dacl_equivalent(old,"D:AI(A;ID;FA;;;SY)(A;;FA;;;BA)"));
+        assert!(!file_dacl_equivalent(old,"D:AI(A;;FA;;;SY)(A;;FR;;;BA)"));
+        assert!(!file_dacl_equivalent(old,"D:AI(A;;FR;;;BA)(A;ID;FA;;;SY)"));
+        assert!(!file_dacl_equivalent(old,"D:ARAI(A;ID;FA;;;SY)(A;;FR;;;BA)"));
+    }
+    #[test]
     fn exact_package_and_digest(){
         let exe=fake_exe();let arch=architecture().unwrap();
         let zip=fixture_zip(&exe,false).unwrap();
@@ -521,4 +553,28 @@ mod tests{
         assert_eq!(fs::read(root.join("data/sentinel")).unwrap(),b"private state");
         drop(tx);fs::remove_dir_all(root).unwrap();
     }
+    #[cfg(windows)]
+    #[test]
+    fn partially_applied_transaction_restores_earlier_files(){
+        let root=std::env::temp_dir().join(format!("sr-full-test-{}",uuid::Uuid::new_v4().simple()));
+        fs::create_dir(&root).unwrap();fs::create_dir(root.join("data")).unwrap();fs::create_dir(root.join("LICENSES")).unwrap();
+        fs::create_dir(root.join("LICENSES/Slint-GPL-3.0-only.txt")).unwrap(); // invalid target
+        fs::write(root.join("README.txt"),b"before").unwrap();
+        fs::write(root.join("data/sentinel"),b"private state").unwrap();
+        let mut old=fake_exe();old[200]=9;fs::write(root.join(ROOT_EXE),&old).unwrap();
+        let stage=root.join(format!("{PREFIX}{}",uuid::Uuid::new_v4().simple()));fs::create_dir(&stage).unwrap();
+        let zip=fixture_zip(&fake_exe(),false).unwrap();
+        let package=write_stage(&stage,&verify_zip(&zip,architecture().unwrap()).unwrap()).unwrap();
+        let mut tx=Transaction::new(&root,&stage).unwrap();
+        assert_eq!(tx.apply(package),Err(Error::Insecure));
+        assert!(root.join("SHA256SUMS.txt").is_file()); // earlier companion created
+        tx.rollback().unwrap();
+        assert_eq!(fs::read(root.join("README.txt")).unwrap(),b"before");
+        assert!(!root.join("SHA256SUMS.txt").exists());
+        assert_eq!(fs::read(root.join(ROOT_EXE)).unwrap(),old);
+        assert!(root.join("LICENSES/Slint-GPL-3.0-only.txt").is_dir());
+        assert_eq!(fs::read(root.join("data/sentinel")).unwrap(),b"private state");
+        drop(tx);fs::remove_dir_all(root).unwrap();
+    }
+
 }

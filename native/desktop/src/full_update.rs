@@ -306,8 +306,8 @@ pub fn smoke(exe:&Path)->Result<()>{
         let actual_exe_acl=dacl(&target)?;
         let actual_readme_acl=dacl(&root.join("README.txt"))?;
         let actual_vault_acl=dacl(&data.join("native-settings.dpapi"))?;
-        let exe_acl_exact=actual_exe_acl==exe_acl;
-        let readme_acl_exact=actual_readme_acl==readme_acl;
+        let exe_acl_exact=full::file_dacl_equivalent(&actual_exe_acl,&exe_acl);
+        let readme_acl_exact=full::file_dacl_equivalent(&actual_readme_acl,&readme_acl);
         let vault_acl_exact=actual_vault_acl==vault_acl;
         eprintln!("FULL_UPDATE_RETENTION rollback={rollback} exe={exe_exact} docs={docs_expected} state={state_exact} dpapi={dpapi_exact} cores={core_exact} no_marker={marker_absent} exe_acl={exe_acl_exact} readme_acl={readme_acl_exact} vault_acl={vault_acl_exact}");
         if !exe_acl_exact{eprintln!("FULL_UPDATE_EXE_DACL expected={exe_acl} actual={actual_exe_acl}")}

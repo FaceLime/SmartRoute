@@ -590,12 +590,11 @@ export component AppWindow inherits Window {
                         }
                         Rectangle { background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 9px; vertical-stretch: 0;
                             VerticalLayout { padding: 12px; spacing: 8px;
-                                Text { text: "Проверка и установка"; color: #edf5fd; font-size: 17px; font-weight: 650; }
+                                Text { text: "Проверка обновлений"; color: #edf5fd; font-size: 17px; font-weight: 650; }
                                 Text { text: root.update-busy ? (root.update-offer == "" ? "Проверяются официальные метаданные GitHub…" : "Проверяется и подготавливается файл интерфейса…") : root.update-status == "" ? "Нажмите «Проверить обновления»." : root.update-status; color: root.update-busy ? #f3c477 : root.update-status == "Новая версия доступна" ? #84e2c1 : root.update-status == "" || root.update-status == "Совместимого нового Rust-интерфейса нет" ? #a4b7ca : #f3c477; font-size: 13px; wrap: word-wrap; }
-                                Text { text: "Загрузка: " + (root.update-source == 1 ? "GitHub с резервным зеркалом" : root.update-source == 2 ? "gh-proxy.com" : "официальный GitHub"); color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
                                 HorizontalLayout { spacing: 8px;
                                     Button { text: "Проверить обновления"; enabled: root.ready && !root.update-busy && !root.preview-busy && !root.preview-install-busy; clicked => { root.preview-confirm=false; root.check-update(); } }
-                                    Button { text: root.update-offer != "" ? "Установить " + root.update-offer : "Установить"; primary: true; enabled: root.ready && !root.busy && !root.tun-pending && !root.update-busy && !root.preview-busy && !root.preview-install-busy && root.update-offer != ""; clicked => { root.apply-update(root.update-offer,root.update-source); } }
+                                    Button { text: "Установить интерфейс"; primary: true; enabled: root.ready && !root.busy && !root.tun-pending && !root.update-busy && !root.preview-busy && !root.preview-install-busy && root.update-offer != ""; clicked => { root.apply-update(root.update-offer,root.update-source); } }
                                 }
                                 if root.update-offer != "" && (root.busy || root.tun-pending) : Text { text: "Завершите текущую команду, чтобы установить обновление."; color: #f3c477; font-size: 12px; wrap: word-wrap; }
                             }
@@ -607,7 +606,16 @@ export component AppWindow inherits Window {
                                     if root.preview-version != "" : Text { text: root.preview-version; color: root.preview-new ? #84e2c1 : #a4b7ca; font-size: 18px; font-weight: 750; wrap: word-wrap; }
                                 }
                                 Text { text: root.preview-busy ? "Проверяется список официальных релизов GitHub…" : root.preview-status == "" ? "Ещё не проверялся." : root.preview-status; color: root.preview-busy ? #f3c477 : root.preview-version != "" ? (root.preview-new ? #84e2c1 : #a4b7ca) : root.preview-status == "" ? #a4b7ca : #f3c477; font-size: 12px; wrap: word-wrap; }
-                                Text { text: "Полный портативный пакет заменяет владельца сессии и интерфейс. Настройки, подписки и установленные ядра остаются в папке data. TUN не включается автоматически после перезапуска."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+                                Text { text: "Заменяет владельца сессии и интерфейс. Настройки, подписки и ядра сохраняются в data. TUN не включается сам."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+                                if !root.preview-supported : Text { text: "Владелец сессии не поддерживает полную установку. Скопируйте ссылку на релиз и обновите вручную один раз."; color: #f3c477; font-size: 12px; wrap: word-wrap; }
+                                if root.preview-supported : VerticalLayout { spacing: 6px;
+                                    if root.admin : Text { text: "Для полного обновления остановите TUN, закройте SmartRoute и запустите без прав администратора."; color: #f3c477; font-size: 12px; wrap: word-wrap; }
+                                    if root.running || root.tun-active || root.tun-pending : Text { text: "Остановите TUN и ядра перед полной установкой."; color: #f3c477; font-size: 12px; wrap: word-wrap; }
+                                    if root.preview-new && !root.preview-install-busy : Text { text: "Перезапуск приложения. При ошибке проверки запуска — откат файлов."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+                                    if root.preview-new && !root.preview-install-busy : CheckBox { text: "Подтверждаю полное обновление и перезапуск"; checked <=> root.preview-confirm; enabled: root.ready && !root.admin && !root.running && !root.tun-active && !root.tun-pending && !root.busy && !root.preview-busy && !root.update-busy; }
+                                    Button { text: root.preview-install-busy ? "Подготавливается полное обновление…" : "Скачать и установить полное обновление"; primary: true; enabled: root.preview-can-install; clicked => {root.install-preview();} }
+                                }
+                                if root.preview-install-status != "" : Text { text: root.preview-install-status; color: root.preview-install-busy ? #f3c477 : #ff9a9e; font-size: 12px; wrap: word-wrap; }
                                 if root.preview-release-url != "" : VerticalLayout { spacing: 4px;
                                     Text { text: "Официальная страница релиза · " + root.preview-size; color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
                                     LineEdit { text: root.preview-release-url; read-only: true; }
@@ -615,15 +623,6 @@ export component AppWindow inherits Window {
                                     LineEdit { text: root.preview-sha; read-only: true; }
                                     Text { text: "Загрузка полного пакета — только официальный GitHub с проверкой SHA-256 и состава архива."; color: #f3c477; font-size: 11px; wrap: word-wrap; }
                                 }
-                                if !root.preview-supported : Text { text: "Владелец сессии не поддерживает полную установку. Скопируйте ссылку на релиз и обновите вручную один раз."; color: #f3c477; font-size: 12px; wrap: word-wrap; }
-                                if root.preview-supported : VerticalLayout { spacing: 6px;
-                                    if root.admin : Text { text: "Для полного обновления остановите TUN, закройте SmartRoute и запустите без прав администратора."; color: #f3c477; font-size: 12px; wrap: word-wrap; }
-                                    if root.running || root.tun-active || root.tun-pending : Text { text: "Остановите TUN и ядра перед полной установкой."; color: #f3c477; font-size: 12px; wrap: word-wrap; }
-                                    if root.preview-new && !root.preview-install-busy : Text { text: "Приложение завершится и откроется снова. При ошибке проверки запуска предыдущие файлы восстанавливаются."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
-                                    if root.preview-new && !root.preview-install-busy : CheckBox { text: "Подтверждаю полное обновление и перезапуск"; checked <=> root.preview-confirm; enabled: root.ready && !root.admin && !root.running && !root.tun-active && !root.tun-pending && !root.busy && !root.preview-busy && !root.update-busy; }
-                                    Button { text: root.preview-install-busy ? "Подготавливается полное обновление…" : "Скачать и установить полное обновление"; primary: true; enabled: root.preview-can-install; clicked => {root.install-preview();} }
-                                }
-                                if root.preview-install-status != "" : Text { text: root.preview-install-status; color: root.preview-install-busy ? #f3c477 : #ff9a9e; font-size: 12px; wrap: word-wrap; }
                             }
                         }
                         Rectangle { background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 9px; vertical-stretch: 0;
@@ -646,8 +645,8 @@ export component AppWindow inherits Window {
                                 Text { text: "Типы обновлений"; color: #edf5fd; font-size: 17px; font-weight: 650; }
                                 Text { text: "Интерфейс Rust · совместимая замена"; color: #84e2c1; font-size: 13px; font-weight: 650; wrap: word-wrap; }
                                 Text { text: root.tun-active ? "TUN активен. Проверка, загрузка и совместимая замена интерфейса не требуют остановки VPN." : "Проверка, загрузка и совместимая замена интерфейса не требуют перезапуска сетевых ядер."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
-                                Text { text: "Владелец сессии и сетевые ядра · отдельно"; color: #f3c477; font-size: 13px; font-weight: 650; wrap: word-wrap; }
-                                Text { text: "Эта вкладка не обновляет владельца сессии, Mihomo или Xray. Новая версия владельца либо ядра может потребовать отдельного перезапуска приложения и разрыва подключения. Отсутствие совместимой версии здесь не означает отсутствие полного нового релиза."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+                                Text { text: "Полный Rust Preview · только при остановленной сессии"; color: #f3c477; font-size: 13px; font-weight: 650; wrap: word-wrap; }
+                                Text { text: "Полный пакет заменяет владельца сессии и интерфейс после остановки TUN и ядер. Установленные Mihomo и Xray не заменяются. Совместимое обновление интерфейса остаётся отдельным и не требует остановки TUN."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
                             }
                         }
                     }
