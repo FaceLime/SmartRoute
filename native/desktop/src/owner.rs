@@ -40,6 +40,7 @@ impl Model {
             tun: self.tun,
             pending: self.pending,
             admin: smartroute_native::elevation::elevated().unwrap_or(false),
+            full_update: true,
         }
     }
     fn observe(&mut self, vault: &Vault, event: &Event) -> bool {
@@ -127,6 +128,7 @@ pub fn run(
     state: State,
     initial_status: String,
     auto_connect: bool,
+    startup_ack: Option<(&str,bool)>,
 ) -> Result<()> {
     let mut model = Model {
         revision: 0,
@@ -156,6 +158,11 @@ pub fn run(
             }
         }
     };
+    if let Some((nonce,smoke))=startup_ack {
+        if auto_connect {peer.retire();let _=cmd.send(Command::Shutdown);let _=worker.join();return Err(Error::Insecure)}
+        if let Err(e)=crate::full_update::ack(nonce){peer.retire();let _=cmd.send(Command::Shutdown);let _=worker.join();return Err(e)}
+        if smoke {peer.retire();let _=cmd.send(Command::Shutdown);return worker.join().map_err(|_|Error::Recovery)}
+    }
     if auto_connect {
         let p = model.state.native_tun.unwrap_or_default();
         if cmd
@@ -169,6 +176,9 @@ pub fn run(
     }
     let (update_tx, updates) = mpsc::channel();
     let mut update_busy = false;
+    let (full_tx,full_rx)=mpsc::channel::<Result<crate::full_update::PreparedHelper>>();
+    let mut full_busy=false;
+    let mut full_handoff=None;
     let mut offer: Option<Offer> = None;
     let mut deferred: Option<Request> = None;
     let (refresh_tx, refresh_rx) = mpsc::channel::<(
@@ -184,6 +194,7 @@ pub fn run(
                 return Ok(());
             }
             while let Ok(event) = events.try_recv() {
+                if matches!(event,Event::FullUpdateReady(..)){continue}
                 if matches!(&event, Event::Running(true, _) | Event::TunRunning(..)) {
                     let _ = cmd.send(Command::CheckCores);
                 }
@@ -218,7 +229,7 @@ pub fn run(
                     }
                 }
             }
-            if !refresh_busy && !model.pending && !model.busy && !update_busy {
+            if !refresh_busy && !model.pending && !model.busy && !update_busy && !full_busy {
                 let now = smartroute_native::history::now();
                 if let Some(sub) = model.state.subs.iter().find(|s| {
                     s.auto
@@ -241,6 +252,29 @@ pub fn run(
             }
             if worker.is_finished() {
                 return Err(Error::Recovery);
+            }
+            while let Ok(res)=full_rx.try_recv(){
+                match res{
+                    Ok(h) if !model.running&&!model.tun&&!model.pending&&!model.busy&&!refresh_busy&&!update_busy=>{
+                        if !peer.alive(){return Ok(())}
+                        // Authoritative worker gate immediately before shutdown.
+                        if full_ready(&cmd,&events,&mut model,&vault,&peer)? {
+                            let _=peer.send(Response::Event(Event::PreviewInstallStatus(true,"Пакет проверен. Завершение владельца; начнётся замена с резервной копией…".into())));
+                            full_handoff=Some(h);
+                            return Ok(())
+                        }
+                        full_busy=false;
+                        peer.send(Response::Event(Event::PreviewInstallStatus(false,"Установка отменена: остановка ядра или восстановление сети не подтверждены".into())))?;
+                    }
+                    Ok(_)=>{
+                        full_busy=false;
+                        peer.send(Response::Event(Event::PreviewInstallStatus(false,"Установка отменена: состояние сессии изменилось".into())))?;
+                    }
+                    Err(e)=>{
+                        full_busy=false;
+                        peer.send(Response::Event(Event::PreviewInstallStatus(false,format!("Не удалось проверить и подготовить полный пакет ({e:?}); файлы не изменены"))))?;
+                    }
+                }
             }
             while let Ok(res) = updates.try_recv() {
                 update_busy = false;
@@ -289,7 +323,7 @@ pub fn run(
             match req {
                 Request::Close => return Ok(()),
                 Request::Save(id, rev, state) => {
-                    let r = if rev != model.revision {
+                    let r = if full_busy || rev != model.revision {
                         Err(Error::Conflict)
                     } else {
                         vault.save(&state).map(|_| {
@@ -301,9 +335,10 @@ pub fn run(
                     peer.send(Response::Saved(id, r))?;
                 }
                 Request::Work(work) => {
-                    if matches!(work, Command::Shutdown) {
+                    if matches!(work, Command::Shutdown | Command::FullUpdateReady(_)) {
                         return Err(Error::Insecure);
                     }
+                    if full_busy {continue}
                     // Prevent uncontrolled injection of unsaved draft state into the session.
                     let work = match work {
                         Command::Start(_) => Command::Start(model.state.clone()),
@@ -319,7 +354,7 @@ pub fn run(
                     cmd.send(work).map_err(|_| Error::Io)?;
                 }
                 Request::Elevation(connect) => {
-                    if model.running || model.pending || model.busy || update_busy {
+                    if model.running || model.pending || model.busy || update_busy || full_busy {
                         peer.send(Response::Event(Event::Failed(Error::Conflict)))?;
                         continue;
                     }
@@ -336,7 +371,7 @@ pub fn run(
                     }
                 }
                 Request::CheckUpdate => {
-                    if update_busy {
+                    if update_busy || full_busy {
                         continue;
                     }
                     update_busy = true;
@@ -350,7 +385,7 @@ pub fn run(
                     });
                 }
                 Request::ApplyUpdate(version, pref) => {
-                    if update_busy
+                    if update_busy || full_busy
                         || model.busy
                         || model.pending
                         || offer.as_ref().is_none_or(|o| o.version() != version)
@@ -374,6 +409,23 @@ pub fn run(
                         )));
                     });
                 }
+                Request::ApplyPreview(version,sha)=>{
+                    if full_busy || update_busy || refresh_busy ||model.busy||model.running||model.tun||model.pending
+                        || version<=selected.as_ref().map(VerifiedUi::version).unwrap_or(VERSION)
+                    {
+                        peer.send(Response::Event(Event::PreviewInstallStatus(false,"Остановите TUN, ядра и все текущие операции перед полным обновлением".into())))?;
+                        continue
+                    }
+                    if !full_ready(&cmd,&events,&mut model,&vault,&peer)?{
+                        peer.send(Response::Event(Event::PreviewInstallStatus(false,"Нельзя обновлять: остановка ядра или восстановление сети не подтверждены. Проверьте раздел «Данные»".into())))?;
+                        continue
+                    }
+                    full_busy=true;
+                    let root=root.clone();
+                    let tx=full_tx.clone();
+                    peer.send(Response::Event(Event::PreviewInstallStatus(true,"Проверяются официальные метаданные, загружается ZIP и проверяется SHA-256…".into())))?;
+                    std::thread::spawn(move||{let _=tx.send(crate::full_update::prepare(&root,version,&sha));});
+                }
                 Request::Quiesced(_) => (),
                 Request::Ready(..) | Request::Shown(..) => return Err(Error::Insecure),
             }
@@ -388,7 +440,33 @@ pub fn run(
     if joined.is_err() {
         return Err(Error::Recovery);
     }
+    if let Some(h)=full_handoff {
+        result?;
+        if !smartroute_native::update::full::no_recovery_marker(&data){return Err(Error::Recovery)}
+        drop(vault);
+        return h.authorize()
+    }
     result
+}
+// The gate is queued behind every existing worker command. The worker itself
+// checks owned session, pending plan, auto-recovery and on-disk recovery marker.
+fn full_ready(cmd:&mpsc::Sender<Command>,events:&mpsc::Receiver<Event>,model:&mut Model,vault:&Vault,peer:&Peer)->Result<bool>{
+    static SEQ:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+    let id=SEQ.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+    cmd.send(Command::FullUpdateReady(id)).map_err(|_|Error::Io)?;
+    let start=std::time::Instant::now();
+    loop{
+        let Some(left)=Duration::from_secs(5).checked_sub(start.elapsed()) else{return Ok(false)};
+        match events.recv_timeout(left){
+            Ok(Event::FullUpdateReady(n,ready)) if n==id=>return Ok(ready && !model.running&&!model.tun&&!model.pending&&!model.busy),
+            Ok(Event::FullUpdateReady(..))=>continue,
+            Ok(event)=>{
+                if model.observe(vault,&event){peer.send(Response::Event(Event::StateReplaced(model.state.clone(),model.revision,String::new())))?;}
+                peer.send(Response::Event(event))?;
+            }
+            Err(_)=>return Ok(false),
+        }
+    }
 }
 /// Disposable CI verifies two separate child handshakes with one network
 /// session, including a persistent HTTP CONNECT socket that survives handoff.

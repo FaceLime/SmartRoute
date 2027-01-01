@@ -15,6 +15,7 @@ slint::include_modules!();
 mod ipc;
 mod owner;
 mod worker;
+mod full_update;
 use worker::{Command, Event};
 struct Runtime {
     state: State,
@@ -1038,6 +1039,15 @@ fn record_icon_snapshot(ui: &AppWindow, label: &str, disabled: bool) {
         assert_row(&refresh,"refresh",8.0,8.0);
     }
 }
+fn record_update_snapshot(ui:&AppWindow,label:&str){
+    let snapshot=ui.window().take_snapshot().expect("update screenshot");
+    let (w,h)=(snapshot.width() as usize,snapshot.height() as usize);
+    assert!(w>0&&h>0);
+    if let Some(dir)=std::env::var_os("SMARTROUTE_UI_SMOKE_DIR"){
+        let path=std::path::PathBuf::from(dir).join(format!("updates-{label}.bmp"));
+        write_smoke_bmp(&path,w,h,snapshot.as_bytes()).unwrap();
+    }
+}
 fn write_smoke_bmp(path: &std::path::Path, width: usize, height: usize, rgba: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let stride=(width*3+3)&!3;
@@ -1078,6 +1088,7 @@ fn app(
         ui.set_tun_active(c.hello.tun);
         ui.set_tun_pending(c.hello.pending);
         ui.set_admin(c.hello.admin);
+        ui.set_preview_supported(c.hello.full_update);
     }
     ui.set_status(txt(initial_status));
     ui.set_version_label(txt(ipc::VERSION.to_string()));
@@ -1362,7 +1373,7 @@ fn app(
         let c = connection.client.clone();
         ui.on_check_update(move || {
             if let Some(ui) = weak.upgrade() {
-                if ui.get_update_busy() || ui.get_preview_busy() {
+                if ui.get_update_busy() || ui.get_preview_busy() || ui.get_preview_install_busy() {
                     return;
                 }
                 // Owner protocol and compatible UI handoff stay unchanged.
@@ -1374,8 +1385,9 @@ fn app(
                     ui.set_update_busy(false);
                     ui.set_update_status(txt("Не удалось передать запрос владельцу сессии"));
                 }
-                // Independent notification-only check. At most one preview
-                // request chain per UI session, never download/execute a ZIP.
+                // Metadata check stays independent from full installation.
+                ui.set_preview_confirm(false);
+                ui.set_preview_install_status(txt(""));
                 ui.set_preview_busy(true);
                 ui.set_preview_new(false);
                 ui.set_preview_version(txt(""));
@@ -1440,6 +1452,23 @@ fn app(
                 } else {
                     ui.set_update_status(txt("Некорректная версия совместимого интерфейса"));
                 }
+            }
+        });
+
+        let weak=ui.as_weak();
+        let c=connection.client.clone();
+        ui.on_install_preview(move||{
+            if let Some(ui)=weak.upgrade(){
+                if !ui.get_preview_can_install(){return}
+                let Ok(version)=smartroute_native::update::Version::parse(&ui.get_preview_version()) else{return};
+                let sha=ui.get_preview_sha().to_string();
+                if c.send(ipc::Request::ApplyPreview(version,sha)).is_ok(){
+                    ui.set_preview_confirm(false);
+                    ui.set_preview_install_busy(true);
+                    ui.set_preview_install_status(txt("Начата подготовка полного обновления…"));
+                    ui.set_ready(false);
+                    ui.set_busy(true);
+                }else{ui.set_preview_install_status(txt("Владелец сессии недоступен"));}
             }
         });
 
@@ -1809,6 +1838,8 @@ fn app(
                                 | Event::BackgroundProbe(..)
                                 | Event::UpdateStatus(_)
                                 | Event::UpdateOffer(..)
+                                | Event::PreviewInstallStatus(..)
+                                | Event::FullUpdateReady(..)
                                 | Event::StateReplaced(..)
                                 | Event::CoreAvailability(..)
                                 | Event::ScanStarted
@@ -1866,6 +1897,14 @@ fn app(
                                 ui.set_update_busy(false);
                                 ui.set_update_status(txt(s));
                             }
+                            Event::PreviewInstallStatus(busy,s)=>{
+                                ui.set_preview_install_busy(busy);
+                                ui.set_preview_install_status(txt(s));
+                                ui.set_ready(!busy);
+                                ui.set_busy(busy);
+                                if !busy{ui.set_preview_confirm(false);}
+                            }
+                            Event::FullUpdateReady(..)=>(),
                             Event::Done(s) => ui.set_status(txt(s)),
                             Event::Inventory(scan) => {
                                 let mut r = r.borrow_mut();
@@ -2129,15 +2168,34 @@ fn app(
                         ui.set_preview_release_url(txt("https://github.com/FaceLime/SmartRoute/releases/tag/v0.4.0-rust-preview"));
                         ui.set_preview_sha(txt("a".repeat(64)));
                         ui.set_preview_size(txt("12.0 МиБ"));
+                        ui.set_preview_supported(true);
+                        ui.set_preview_confirm(true);
+                        assert!(!ui.get_preview_can_install()); // Active TUN and running core
                     }
                     24 => {
                         ui.window().set_size(slint::LogicalSize::new(694.0,556.0));
+                        ui.set_running(false);
+                        ui.set_tun_active(false);
+                        assert!(ui.get_preview_can_install());
+                        ui.set_preview_confirm(false);
+                        assert!(!ui.get_preview_can_install());
+                        ui.set_preview_confirm(true);
+                        ui.set_tun_pending(true);
+                        assert!(!ui.get_preview_can_install());
+                        ui.set_tun_pending(false);
+                        ui.set_preview_supported(false);
+                        assert!(!ui.get_preview_can_install());
+                        ui.set_preview_supported(true);
+                        ui.set_preview_install_busy(true);
+                        assert!(!ui.get_preview_can_install());
+                        ui.set_preview_install_busy(false);
                         ui.set_update_busy(true);
                         ui.set_preview_busy(true);
                     }
                     25 => {
                         ui.set_update_busy(false);
                         ui.set_preview_busy(false);
+                        ui.set_preview_confirm(false);
                         ui.set_update_offer(txt(""));
                         ui.set_update_notes(txt(""));
                         ui.set_update_status(txt("Совместимого нового Rust-интерфейса нет"));
@@ -2168,6 +2226,17 @@ fn app(
                     29 => { ui.set_page(6); }
                     30 => { ui.set_page(8); ui.set_test_view(0); ui.set_busy(true); }
                     31 => { record_icon_snapshot(&ui,"disabled",true); ui.set_busy(false); }
+                    32 => {
+                        ui.set_page(7);ui.set_settings_section(1);
+                        ui.set_preview_new(true);ui.set_preview_version(txt("0.4.0"));ui.set_preview_supported(true);ui.set_preview_confirm(true);
+                        ui.set_preview_status(txt("Доступен новый полный Rust Preview"));ui.set_preview_release_url(txt("https://github.com/FaceLime/SmartRoute/releases/tag/v0.4.0-rust-preview"));
+                        ui.set_preview_sha(txt("a".repeat(64)));ui.set_preview_size(txt("12.0 МиБ"));
+                        ui.window().set_size(slint::LogicalSize::new(2048.0,1110.0));
+                        assert!(ui.get_preview_can_install());
+                    }
+                    33 => { record_update_snapshot(&ui,"wide");ui.window().set_size(slint::LogicalSize::new(694.0,556.0)); }
+                    34 => { record_update_snapshot(&ui,"narrow");assert!(ui.get_preview_can_install());ui.set_preview_install_busy(true);ui.set_preview_install_status(txt("Проверяется полный пакет…")); }
+                    35 => {assert!(!ui.get_preview_can_install());record_update_snapshot(&ui,"busy");}
                     _ => { let _ = slint::quit_event_loop(); }
                 }
             }
@@ -2198,6 +2267,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return app(runtime(State::initial(), None), "Проверка окна", true, None);
     }
     let exe = std::env::current_exe()?;
+    if args == ["--full-update-helper"] || args==["--full-update-smoke-helper"] {return full_update::helper(&exe,args==["--full-update-smoke-helper"]).map_err(Into::into);}
+    if args.len()==3 && args[0]=="--full-update-health" {
+        return full_update::health_entry(&exe,args[1].to_str().ok_or("Invalid version")?,args[2].to_str().ok_or("Invalid nonce")?).map_err(Into::into);
+    }
+    if args == ["--full-update-smoke-hold"] {return full_update::smoke_hold(&exe).map_err(Into::into);}
+    if args == ["--full-update-smoke"] {return full_update::smoke(&exe).map_err(Into::into);}
     if args == ["--owner-smoke"] {
         return owner::smoke(&exe, false).map_err(Into::into);
     }
@@ -2234,10 +2309,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parent()
         .ok_or("Missing application directory")?
         .join("data");
+    let full_restart=args.len()==3 && (args[0]=="--full-update-restart" || args[0]=="--full-update-smoke-restart");
+    let mut startup_ack=None;
+    let mut startup_status=None;
+    if full_restart {
+        let nonce=args[1].to_str().ok_or("Invalid nonce")?;
+        let status=args[2].to_str().ok_or("Invalid status")?;
+        let smoke=args[0]=="--full-update-smoke-restart";
+        if !full_update::valid_restart(nonce,status)||(smoke&&!full_update::smoke_root(exe.parent().ok_or("Missing root")?)){return Err("Invalid update restart".into())}
+        startup_ack=Some((nonce,smoke));
+        startup_status=Some(if status=="rollback"{"Обновление не прошло проверку; предыдущая версия восстановлена"}else{"Полное обновление установлено. TUN выключен"});
+    }
     let auto_connect =
         args.len() == 3 && args[0] == "--elevated-user" && args[2] == "--connect-tun";
     let restart = (args.len() == 2 && args[0] == "--elevated-user") || auto_connect;
-    if !args.is_empty() && !restart {
+    if !args.is_empty() && !restart && !full_restart {
         return Err("Unsupported invocation".into());
     }
     if restart
@@ -2252,6 +2338,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None,
         );
     }
+    if args.is_empty(){smartroute_native::update::full::cleanup_completed(exe.parent().ok_or("Missing root")?);}
     let mut opened = Vault::open(&data);
     if restart {
         let start = std::time::Instant::now();
@@ -2272,13 +2359,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if auto_connect {
                     "Проверка TUN после повышения прав".into()
                 } else {
-                    "Локальные данные загружены".into()
+                    startup_status.unwrap_or("Локальные данные загружены").into()
                 },
                 auto_connect,
+                startup_ack,
             )
             .map_err(Into::into),
+            Err(e) if full_restart=>Err(e.into()),
             Err(e) => app(runtime(State::initial(), None), &error(e), false, None),
         },
+        Err(e) if full_restart=>Err(e.into()),
         Err(e) => app(runtime(State::initial(), None), &error(e), false, None),
     }
 }

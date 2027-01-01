@@ -303,6 +303,12 @@ export component AppWindow inherits Window {
     in property <string> preview-release-url;
     in property <string> preview-sha;
     in property <string> preview-size;
+    in property <bool> preview-supported;
+    in property <bool> preview-install-busy;
+    in property <string> preview-install-status;
+    in-out property <bool> preview-confirm;
+    out property <bool> preview-can-install: root.preview-supported && root.preview-new && root.ready && !root.busy && !root.running && !root.tun-active && !root.tun-pending && !root.update-busy && !root.preview-busy && !root.preview-install-busy && root.preview-confirm;
+    callback install-preview();
     callback auto-refresh(string,bool);
     callback save-settings(); callback save-tun-options(); callback edit-group(string,int,string,bool,bool); callback add-rule(string,string,string,bool); callback remove-rule(string);
     callback scan-apps(); callback choose-app(string,int); callback confirm-app(bool); callback history(); callback export-diagnostics(); callback import-history(string); callback recover(); callback check-all();
@@ -588,8 +594,8 @@ export component AppWindow inherits Window {
                                 Text { text: root.update-busy ? (root.update-offer == "" ? "Проверяются официальные метаданные GitHub…" : "Проверяется и подготавливается файл интерфейса…") : root.update-status == "" ? "Нажмите «Проверить обновления»." : root.update-status; color: root.update-busy ? #f3c477 : root.update-status == "Новая версия доступна" ? #84e2c1 : root.update-status == "" || root.update-status == "Совместимого нового Rust-интерфейса нет" ? #a4b7ca : #f3c477; font-size: 13px; wrap: word-wrap; }
                                 Text { text: "Загрузка: " + (root.update-source == 1 ? "GitHub с резервным зеркалом" : root.update-source == 2 ? "gh-proxy.com" : "официальный GitHub"); color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
                                 HorizontalLayout { spacing: 8px;
-                                    Button { text: "Проверить обновления"; enabled: root.ready && !root.update-busy && !root.preview-busy; clicked => { root.check-update(); } }
-                                    Button { text: root.update-offer != "" ? "Установить " + root.update-offer : "Установить"; primary: true; enabled: root.ready && !root.busy && !root.tun-pending && !root.update-busy && !root.preview-busy && root.update-offer != ""; clicked => { root.apply-update(root.update-offer,root.update-source); } }
+                                    Button { text: "Проверить обновления"; enabled: root.ready && !root.update-busy && !root.preview-busy && !root.preview-install-busy; clicked => { root.preview-confirm=false; root.check-update(); } }
+                                    Button { text: root.update-offer != "" ? "Установить " + root.update-offer : "Установить"; primary: true; enabled: root.ready && !root.busy && !root.tun-pending && !root.update-busy && !root.preview-busy && !root.preview-install-busy && root.update-offer != ""; clicked => { root.apply-update(root.update-offer,root.update-source); } }
                                 }
                                 if root.update-offer != "" && (root.busy || root.tun-pending) : Text { text: "Завершите текущую команду, чтобы установить обновление."; color: #f3c477; font-size: 12px; wrap: word-wrap; }
                             }
@@ -601,21 +607,29 @@ export component AppWindow inherits Window {
                                     if root.preview-version != "" : Text { text: root.preview-version; color: root.preview-new ? #84e2c1 : #a4b7ca; font-size: 18px; font-weight: 750; wrap: word-wrap; }
                                 }
                                 Text { text: root.preview-busy ? "Проверяется список официальных релизов GitHub…" : root.preview-status == "" ? "Ещё не проверялся." : root.preview-status; color: root.preview-busy ? #f3c477 : root.preview-version != "" ? (root.preview-new ? #84e2c1 : #a4b7ca) : root.preview-status == "" ? #a4b7ca : #f3c477; font-size: 12px; wrap: word-wrap; }
-                                Text { text: "Отдельный портативный ZIP с владельцем сессии и интерфейсом. Сравнение — с версией текущего интерфейса. Автоматическая установка полного пакета не выполняется."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+                                Text { text: "Полный портативный пакет заменяет владельца сессии и интерфейс. Настройки, подписки и установленные ядра остаются в папке data. TUN не включается автоматически после перезапуска."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
                                 if root.preview-release-url != "" : VerticalLayout { spacing: 4px;
                                     Text { text: "Официальная страница релиза · " + root.preview-size; color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
                                     LineEdit { text: root.preview-release-url; read-only: true; }
                                     Text { text: "SHA-256 архива по метаданным GitHub"; color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
                                     LineEdit { text: root.preview-sha; read-only: true; }
-                                    Text { text: "Скопируйте ссылку при необходимости. Замена полного пакета может потребовать отдельного перезапуска и отключения TUN."; color: #f3c477; font-size: 11px; wrap: word-wrap; }
+                                    Text { text: "Загрузка полного пакета — только официальный GitHub с проверкой SHA-256 и состава архива."; color: #f3c477; font-size: 11px; wrap: word-wrap; }
                                 }
+                                if root.preview-new && !root.preview-supported : Text { text: "Владелец сессии не поддерживает полную установку. Скопируйте ссылку на релиз и обновите вручную один раз."; color: #f3c477; font-size: 12px; wrap: word-wrap; }
+                                if root.preview-new && root.preview-supported && !root.preview-install-busy : VerticalLayout { spacing: 6px;
+                                    if root.running || root.tun-active || root.tun-pending : Text { text: "Остановите TUN и ядра перед полной установкой."; color: #f3c477; font-size: 12px; wrap: word-wrap; }
+                                    Text { text: "Приложение завершится и откроется снова. При ошибке проверки запуска предыдущие файлы восстанавливаются."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+                                    CheckBox { text: "Подтверждаю полное обновление и перезапуск"; checked <=> root.preview-confirm; enabled: root.ready && !root.running && !root.tun-active && !root.tun-pending && !root.busy && !root.preview-busy && !root.update-busy; }
+                                    Button { text: "Скачать и установить полное обновление"; primary: true; enabled: root.preview-can-install; clicked => {root.install-preview();} }
+                                }
+                                if root.preview-install-status != "" : Text { text: root.preview-install-status; color: #f3c477; font-size: 12px; wrap: word-wrap; }
                             }
                         }
                         Rectangle { background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 9px; vertical-stretch: 0;
                             VerticalLayout { padding: 12px; spacing: 8px;
                                 Text { text: "Источник загрузки"; color: #edf5fd; font-size: 17px; font-weight: 650; }
                                 HorizontalLayout { alignment: start;
-                                    ComboBox { width: 238px; model: ["GitHub (официальный)","Авто: GitHub → зеркало","Зеркало gh-proxy.com"]; current-index: root.update-source; enabled: !root.update-busy && !root.preview-busy; selected => { root.update-source = self.current-index; } }
+                                    ComboBox { width: 238px; model: ["GitHub (официальный)","Авто: GitHub → зеркало","Зеркало gh-proxy.com"]; current-index: root.update-source; enabled: !root.update-busy && !root.preview-busy && !root.preview-install-busy; selected => { root.update-source = self.current-index; } }
                                 }
                                 Text { text: "Метаданные версии и SHA-256 всегда получаются по HTTPS с официального GitHub. Зеркало используется только для скачивания файла интерфейса; SHA-256 проверяется независимо от источника."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
                             }

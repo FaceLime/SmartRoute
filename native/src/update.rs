@@ -347,10 +347,9 @@ pub fn discover(current: Version) -> Result<Option<Offer>> {
         _ => Err(Error::Io),
     }
 }
-// Full portable Rust preview releases are NOT compatible UI updates.  Keep
-// their discovery/type separate so the ZIP can never enter stage(), activate()
-// or an owner handoff.  The notification exposes only a canonical release page
-// and the digest from GitHub metadata; the ZIP is never downloaded here.
+// Full portable preview offers stay separate from the compatible GUI channel.
+// A full update requires explicit offline session shutdown and a local helper.
+pub mod full;
 const PREVIEW_PAGE_SIZE: usize = 50;
 const PREVIEW_MAX_PAGES: usize = 3;
 #[derive(Clone, Debug, PartialEq, Eq)]

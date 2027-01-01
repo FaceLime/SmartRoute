@@ -17,7 +17,7 @@ use std::{
     thread,
     time::Duration,
 };
-pub const VERSION: Version = Version(0, 3, 4);
+pub const VERSION: Version = Version(0, 3, 5);
 const MAX_FRAME: usize = smartroute_native::state::VAULT_LIMIT + 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 pub struct Hello {
@@ -33,6 +33,8 @@ pub struct Hello {
     pub tun: bool,
     pub pending: bool,
     pub admin: bool,
+    #[serde(default)]
+    pub full_update: bool,
 }
 #[derive(Serialize, Deserialize)]
 pub enum Request {
@@ -44,6 +46,7 @@ pub enum Request {
     Elevation(bool),
     CheckUpdate,
     ApplyUpdate(Version, Preference),
+    ApplyPreview(Version, String),
     Close,
 }
 #[derive(Serialize, Deserialize)]

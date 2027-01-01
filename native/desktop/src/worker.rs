@@ -36,6 +36,7 @@ pub enum Command {
     Select(String, String),
     Probe(String, String, u32),
     ProbeNode(String, u32),
+    FullUpdateReady(u64),
     Shutdown,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -45,6 +46,8 @@ pub enum Event {
     ScanStarted,
     UpdateOffer(String, String),
     UpdateStatus(String),
+    PreviewInstallStatus(bool, String),
+    FullUpdateReady(u64, bool),
     Freeze(String),
     Resume,
     Retire,
@@ -86,6 +89,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
         let mut batch = std::collections::VecDeque::<(String, String, u32)>::new();
 
         let mut prepared: Option<PreparedTun> = None;
+        let mut stop_uncertain = false;
         let mut last_recovery: Option<std::time::Instant> = None;
         let mut recovery: Option<(
             State,
@@ -591,6 +595,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                                 },
                                 Ok(()) => Event::Stopped,
                                 Err(e) => {
+                                    stop_uncertain=true;
                                     diagnostic.error=Some(e);
                                     diagnostic.rollback_confirmed=Some(false);
                                     Event::TunStopped("TUN остановлен, восстановление сети не подтверждено".into())
@@ -661,6 +666,9 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                     },
                     None => Event::Failed(Error::Missing),
                 },
+                Command::FullUpdateReady(id) => Event::FullUpdateReady(id,full_update_ready(
+                    session.is_some(), prepared.is_some()||pending_state.is_some(), recovery.is_some(),
+                    stop_uncertain, batch.is_empty(), &data)),
                 Command::Shutdown => break,
             };
             if let (Some(h), Some(action)) = (history.as_ref(), action) {
@@ -1092,4 +1100,22 @@ mod gemini_diagnostic_labels {
         api.reason=Some("http_forbidden".into());
         assert!(probe_detail(&api).starts_with("Доступ ограничен; регион не подтверждён"));
     }
+}
+
+fn full_update_ready(running:bool,pending:bool,recovering:bool,uncertain:bool,batch_empty:bool,data:&std::path::Path)->bool{
+    !running && !pending && !recovering && !uncertain && batch_empty
+        && smartroute_native::update::full::no_recovery_marker(data)
+}
+#[cfg(test)]
+#[test]
+fn full_update_refuses_active_pending_recovery_uncertain_or_marker(){
+    let p=std::env::temp_dir().join(format!("sr-full-ready-{}",uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir(&p).unwrap();
+    assert!(full_update_ready(false,false,false,false,true,&p));
+    for (a,b,c,d,e) in [(true,false,false,false,true),(false,true,false,false,true),(false,false,true,false,true),(false,false,false,true,true),(false,false,false,false,false)]{
+        assert!(!full_update_ready(a,b,c,d,e,&p));
+    }
+    std::fs::write(p.join("tun-recovery.json"),b"marker").unwrap();
+    assert!(!full_update_ready(false,false,false,false,true,&p));
+    std::fs::remove_dir_all(&p).unwrap();
 }

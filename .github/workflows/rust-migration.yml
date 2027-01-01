@@ -80,6 +80,7 @@ jobs:
             if (!(Test-Path -LiteralPath (Join-Path $env:SMARTROUTE_UI_SMOKE_DIR "test-$case.bmp"))) { throw "Missing $case UI smoke screenshot" }
             if (!(Test-Path -LiteralPath (Join-Path $env:SMARTROUTE_UI_SMOKE_DIR "test-$case-bounds.txt"))) { throw "Missing $case icon bounds" }
           }
+          foreach ($case in @('wide','narrow','busy')) { if (!(Test-Path -LiteralPath (Join-Path $env:SMARTROUTE_UI_SMOKE_DIR "updates-$case.bmp"))) { throw "Missing updates $case UI smoke screenshot" } }
           Write-Host "WINDOW_RENDERED_VECTOR_ICONS_AND_TOP_BOTTOM_BORDERS_CONFIRMED"
           $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exec))
           $pe = [BitConverter]::ToInt32($bytes, 0x3c)
@@ -89,6 +90,13 @@ jobs:
           if (!$p.WaitForExit(60000)) { $p.Kill(); throw 'Native owner handoff did not exit' }
           if ($p.ExitCode -ne 0) { throw 'Native owner handoff or isolated session continuity failed' }
           Write-Host "OWNER_HANDOFF_AND_ISOLATED_CORE_AND_PERSISTENT_SOCKET_CONFIRMED"
+          $updateLog = Join-Path $env:SMARTROUTE_UI_SMOKE_DIR 'full-update-smoke.txt'
+          $p = Start-Process -FilePath $exec -ArgumentList '--full-update-smoke' -RedirectStandardError $updateLog -PassThru
+          $finished = $p.WaitForExit(220000)
+          if (!$finished) { $p.Kill() }
+          if (Test-Path $updateLog) { Get-Content $updateLog }
+          if (!$finished -or $p.ExitCode -ne 0) { throw 'Full portable update transaction, ACL/data retention or rollback failed' }
+          Write-Host "FULL_UPDATE_REAL_WINDOWS_OWNER_EXIT_GUI_HANDSHAKE_DATA_ACL_AND_ROLLBACK_CONFIRMED"
           $env:SMARTROUTE_DISPOSABLE_TUN_TEST = '1'
           $p = Start-Process -FilePath $exec -ArgumentList '--owner-tun-smoke' -PassThru
           if (!$p.WaitForExit(60000)) { $p.Kill(); throw 'Native TUN owner handoff did not exit' }
@@ -144,67 +152,3 @@ jobs:
           $env:SMARTROUTE_DISPOSABLE_TUN_TEST = '1'
           cargo test --locked --test windows_tun_smoke -- --nocapture
 
-  release-rust-preview:
-    # Explicit, one-off preview publication; never touches Python stable releases.
-    if: github.event.head_commit.message == 'Publish SmartRoute Rust 0.3.0 preview'
-    needs: [backend, windows, windows-tun-smoke]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Retrieve exact tested Windows artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: SmartRoute-Rust-Preview-Windows-x64
-          path: release-input
-      - name: Verify and package preview
-        run: |
-          python3 - <<'PY'
-          import hashlib, pathlib, struct, zipfile
-          root = pathlib.Path('release-input')
-          paths = {p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()}
-          expected = {'SmartRoute.exe','SHA256SUMS.txt','README.txt','LICENSES/Slint-GPL-3.0-only.txt','LICENSES/Slint-Royalty-free-2.0.md'}
-          assert paths == expected, 'Unexpected artifact contents'
-          for path in paths:
-              assert not (root/path).is_symlink()
-          exe = (root/'SmartRoute.exe').read_bytes()
-          assert hashlib.sha256(exe).hexdigest() == (root/'SHA256SUMS.txt').read_text().split()[0]
-          pe = struct.unpack_from('<I',exe,60)[0]
-          assert exe[:2] == b'MZ' and exe[pe:pe+4] == b'PE\x00\x00'
-          assert struct.unpack_from('<H',exe,pe+4)[0] == 0x8664
-          assert struct.unpack_from('<H',exe,pe+24+68)[0] == 2
-          out = pathlib.Path('SmartRoute-Rust-0.3.0-Preview-Windows-x64.zip')
-          with zipfile.ZipFile(out,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:
-              for path in sorted(paths):
-                  z.write(root/path, 'SmartRoute-Rust/'+path)
-          with zipfile.ZipFile(out) as z:
-              assert z.testzip() is None
-              assert z.read('SmartRoute-Rust/SmartRoute.exe') == exe
-          digest = hashlib.sha256(out.read_bytes()).hexdigest()
-          pathlib.Path(str(out)+'.sha256').write_text(f'{digest}  {out.name}\n',encoding='ascii')
-          print('VERIFIED_RELEASE_ZIP_SHA256',digest)
-          PY
-      - name: Publish separate Rust preview (not latest)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cat > notes.md <<'EOF'
-          ## SmartRoute 0.3.0 — Rust Preview (Windows x64)
-          
-          Отдельная предварительная нативная сборка Rust + Slint. Стабильная Python-ветка и её релизы не заменяются.
-          
-          - Портативный SmartRoute.exe, без Python и WebView в рантайме.
-          - Раздельный владелец сессии и интерфейс; обновление совместимого интерфейса не требует перезапуска ядер.
-          - Проверки TUN/DNS, восстановление сети, импорт подписок, управление маршрутами и диагностика.
-          - Проверена сборка Windows x64, ограниченные права доступа, тестовый шифрованный маршрут, переключение интерфейса и восстановление тестового TUN в CI.
-          
-          **Важно:** это preview, не стабильный релиз. Реальные сторонние подписки не входят в пакет и не проверялись. Распакуйте в отдельную папку, не заменяя текущую Python-установку. Не запускайте системный TUN параллельно с другим активным VPN. Обновление самого владельца сессии или ядер может потребовать отдельного перезапуска.
-          
-          SmartRoute не предоставляет VPN-ключи, подписки или доступ к VPN-провайдерам. Официальные ядра загружаются программой при необходимости с проверкой SHA-256.
-          EOF
-          gh release create v0.3.0-rust-preview \
-            SmartRoute-Rust-0.3.0-Preview-Windows-x64.zip \
-            SmartRoute-Rust-0.3.0-Preview-Windows-x64.zip.sha256 \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "SmartRoute 0.3.0 Rust Preview" --notes-file notes.md \
-            --prerelease --latest=false
