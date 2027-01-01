@@ -96,7 +96,7 @@ impl Probe {
             {
                 return evidence(Responded, S::ExpectedResponse);
             }
-            if status == "uncertain" && reason == "http_region_denied" && code == 403 {
+            if status == "uncertain" && reason == "http_region_denied" && matches!(code, 403 | 301 | 302 | 303 | 307 | 308) {
                 return evidence(Responded, S::RegionalRestriction);
             }
             if code == 451

@@ -82,6 +82,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
         let mut scan_at = std::time::Instant::now() - Duration::from_secs(60);
         let scanning = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut scheduler = Scheduler::default();
+        let mut countries = CountryCache::default();
         let mut batch = std::collections::VecDeque::<(String, String, u32)>::new();
 
         let mut prepared: Option<PreparedTun> = None;
@@ -202,6 +203,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                             pending_state = None;
                             prepared = None;
                             batch.clear();
+                            countries.clear();
                             if event_tx.send(Event::TunStopped(format!("{msg} · причина: {observation:?}"))).is_err() {
                                 break;
                             }
@@ -283,7 +285,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                                 }
                                 measured
                                     .insert((g.clone(), n.clone()), (p.clone(), std::time::Instant::now()));
-                                manual_probe_label(s, &g, &n, &p, t, history.as_ref())
+                                manual_probe_label(s, &g, &n, &p, t, history.as_ref(), &mut countries)
                             };
                             let _ = event_tx.send(Event::BackgroundProbe(g, label));
                         } else {
@@ -292,7 +294,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                     } else if let (Some(s), Some(state), Some(h)) =
                         (session.as_mut(), active_state.as_mut(), history.as_ref())
                     {
-                        if let Some(event) = scheduler.tick(s, state, h) {
+                        if let Some(event) = scheduler.tick(s, state, h, &countries) {
                             let _ = event_tx.send(event);
                         }
                     }
@@ -304,6 +306,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                 Command::Stop | Command::Start(_) | Command::PrepareTun(..) | Command::Shutdown
             ) {
                 batch.clear();
+                countries.clear();
                 recovery = None;
                 last_recovery = None;
             }
@@ -611,7 +614,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                             (g.clone(), n.clone()),
                             (p.clone(), std::time::Instant::now()),
                         );
-                        let detail = manual_probe_label(s, &g, &n, &p, t, history.as_ref());
+                        let detail = manual_probe_label(s, &g, &n, &p, t, history.as_ref(), &mut countries);
                         Event::Probe(g, detail)
                         }
                         Err(e) => Event::Failed(e),
@@ -722,14 +725,73 @@ fn scan_async(tx: &Sender<Event>, running: &std::sync::Arc<std::sync::atomic::At
         running.store(false, Ordering::Release);
     });
 }
+
+
+type CountryEstimate = (String, &'static str);
+#[derive(Default)]
+struct CountryCache {
+    rows: std::collections::BTreeMap<(String,String), (Option<CountryEstimate>, std::time::Instant)>,
+}
+impl CountryCache {
+    fn clear(&mut self) { self.rows.clear(); }
+    fn key(group: &str, node: &str) -> (String,String) {
+        let scope = match group { "anthropic" | "chatgpt" | "openai" => group, _ => "generic" };
+        (scope.to_owned(), node.to_owned())
+    }
+    fn cached(&self, group: &str, node: &str) -> Option<&Option<CountryEstimate>> {
+        self.rows.get(&Self::key(group,node)).filter(|(_, when)| when.elapsed() < Duration::from_secs(60)).map(|(value, _)| value)
+    }
+    fn get(&mut self, s: &mut CoreSession, group: &str, node: &str, timeout: u32) -> Option<CountryEstimate> {
+        if let Some(value) = self.cached(group,node) { return value.clone(); }
+        if self.rows.len() >= 512 { self.clear(); }
+        let value = s.probe_exit_country(group, node, Duration::from_secs(u64::from(timeout.clamp(2, 5))));
+        self.rows.insert(Self::key(group,node), (value.clone(), std::time::Instant::now()));
+        value
+    }
+}
+fn with_country(mut label: String, country: Option<&CountryEstimate>) -> String {
+    if let Some((code, source)) = country {
+        label.push_str("\nСтрана по IP (");
+        label.push_str(source);
+        label.push_str(")\nВыход: ");
+        label.push_str(code);
+    } else { label.push_str("\nВыход: —"); }
+    label
+}
 /// The web result remains the first/authoritative label for the card and
 /// routing policy. The API result only provides additional connectivity evidence.
-fn manual_probe_label(s: &mut CoreSession, group: &str, node: &str, web: &Probe, timeout: u32, history: Option<&History>) -> String {
-    let label = probe_label(web);
-    if group != "anthropic" { return label; }
-    let api = s.probe_anthropic_api(node, Duration::from_secs(u64::from(timeout.clamp(2, 5))));
-    if let Some(h) = history { let _ = h.event(Action::AnthropicApiProbe, probe_outcome(&api)); }
-    format!("{label} · Claude Web\nAPI (без ключа): {}", probe_label(&api))
+/// Country is the approximate exit IP's location from a separate Cloudflare
+/// trace, and is never substituted for service-specific regional evidence.
+fn manual_probe_label(s: &mut CoreSession, group: &str, node: &str, web: &Probe, timeout: u32, history: Option<&History>, countries: &mut CountryCache) -> String {
+    let mut label = probe_label(web);
+    if group == "chatgpt" {
+        let check = s.probe_chatgpt_region(node, Duration::from_secs(u64::from(timeout.clamp(2, 5))));
+        if check.evidence().service_status == ServiceStatus::RegionalRestriction {
+            label = format!("{} · признак от сервиса\nHTTPS Web: {}", probe_label(&check), label);
+        } else {
+            // No country error is not proof of login or service availability.
+            label.push_str("\nРегиональный признак ChatGPT не подтверждён; показан HTTPS-тест.");
+        }
+        if let Some(h) = history { let _ = h.event(Action::Probe, probe_outcome(&check)); }
+    }
+    if group == "anthropic" {
+        let api = s.probe_anthropic_api(node, Duration::from_secs(u64::from(timeout.clamp(2, 5))));
+        if let Some(h) = history { let _ = h.event(Action::AnthropicApiProbe, probe_outcome(&api)); }
+        label = format!("{label} · Claude Web\nAPI (без ключа): {}", probe_label(&api));
+    }
+    // Only the explicit manual test performs geolocation. No IP or
+    // country is stored to disk; cache is session-scoped for batch efficiency.
+    let country = countries.get(s, group, node, timeout);
+    // Date-bound advisory only: IP country is not proof of user location or
+    // account eligibility. Never use a static country table for auto-switch.
+    if group == "anthropic" && web.evidence().service_status != ServiceStatus::RegionalRestriction {
+        if let Some((code, source)) = country.as_ref() {
+            if *source == "Claude Web" && ["AF","BY","CN","CU","HK","IR","KP","MO","RU","SY"].contains(&code.as_str()) {
+                label = format!("Регион? · IP не входит в опубликованный список (12.11.2026)\nHTTPS Web: {label}");
+            }
+        }
+    }
+    with_country(label, country.as_ref())
 }
 fn probe_outcome(p: &Probe) -> Outcome {
     match p.evidence().service_status {
@@ -780,7 +842,7 @@ struct Scheduler {
     last_change: std::collections::BTreeMap<String, f64>,
 }
 impl Scheduler {
-    fn tick(&mut self, session: &mut CoreSession, state: &mut State, h: &History) -> Option<Event> {
+    fn tick(&mut self, session: &mut CoreSession, state: &mut State, h: &History, countries: &CountryCache) -> Option<Event> {
         use smartroute_native::{
             history::now,
             policy::{self, Reachability},
@@ -942,7 +1004,7 @@ impl Scheduler {
             }
             // A reserve candidate is not the selected route. Do not display its
             // result on the active service card unless selection was confirmed.
-            return (n == current).then(|| Event::BackgroundProbe(g.clone(), probe_label(&p)));
+            return (n == current).then(|| Event::BackgroundProbe(g.clone(), with_country(probe_label(&p), countries.cached(g,&n).and_then(|v| v.as_ref()))));
         }
         None
     }

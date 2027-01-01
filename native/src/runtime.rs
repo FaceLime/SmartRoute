@@ -795,6 +795,52 @@ impl CoreSession {
         }
         self.probe_target(node, "https://api.anthropic.com/v1/models", "401", timeout)
     }
+    /// Service-specific ChatGPT region check. Only explicit country evidence
+    /// matters; this undocumented endpoint must never replace the generic
+    /// website check when unavailable or when its response changes.
+    pub fn probe_chatgpt_region(&mut self, node: &str, timeout: Duration) -> crate::policy::Probe {
+        if node == "REJECT" || !self.running()
+            || !self.allowed.get("SR-chatgpt").is_some_and(|s| s.contains(node))
+        { return crate::probe::outcome("error", "probe_selector_failed", None, None); }
+        self.probe_target(node, "https://api.openai.com/compliance/cookie_requirements", "200", timeout)
+    }
+    /// Get best-effort IP country using a dedicated authenticated probe selector.
+    /// This does not read or change the production selector or store a raw IP.
+    pub fn probe_exit_country(&mut self, group: &str, node: &str, timeout: Duration) -> Option<(String, &'static str)> {
+        if node == "REJECT" || !self.running()
+            || !self.allowed.get(&format!("SR-{group}")).is_some_and(|s| s.contains(node))
+        { return None; }
+        let port = *self.compiled.ports.probes.first()?;
+        let path = "/proxies/SR-probe-0";
+        let select = |s: &Self, n: &str| -> Result<()> {
+            s.api(Method::PUT, path, Some(json!({"name":n})))?;
+            if s.api(Method::GET, path, None)?["now"].as_str() != Some(n) {
+                return Err(Error::Conflict);
+            }
+            Ok(())
+        };
+        select(self, "REJECT").ok()?;
+        if select(self, node).is_err() {
+            let _ = select(self, "REJECT");
+            return None;
+        }
+        // Prefer the service\'s own Cloudflare trace where supported. If it
+        // is not available, mark the separate generic IP estimate distinctly.
+        let generic = "https://cloudflare.com/cdn-cgi/trace";
+        let (target, source) = match group {
+            "anthropic" => ("https://claude.ai/cdn-cgi/trace", "Claude Web"),
+            "chatgpt" => ("https://chatgpt.com/cdn-cgi/trace", "ChatGPT Web"),
+            "openai" => ("https://api.openai.com/cdn-cgi/trace", "OpenAI API"),
+            _ => (generic, "Cloudflare"),
+        };
+        let result = crate::probe::geo_country(port, &self.compiled.secret, target, timeout)
+            .map(|code| (code, source))
+            .or_else(|| if target != generic {
+                crate::probe::geo_country(port, &self.compiled.secret, generic, timeout).map(|code| (code, "Cloudflare"))
+            } else { None });
+        select(self, "REJECT").ok()?;
+        result
+    }
     /// Explicit node-only latency/HTTPS test via the fixed default test target.
     /// The isolated authenticated probe selector must contain the node; no
     /// production service selector or route is changed.

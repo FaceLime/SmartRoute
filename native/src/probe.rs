@@ -4,7 +4,7 @@
 use crate::policy::Probe;
 use reqwest::{
     blocking::{Client, Response},
-    header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, SERVER},
+    header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, SERVER},
     redirect::Policy,
 };
 use std::{
@@ -106,6 +106,35 @@ fn region_denial(mut response: Response, timeout: Duration) -> bool {
     }
     std::str::from_utf8(&body).is_ok_and(visible_region_marker)
 }
+/// A redirect from Claude Web to its official unsupported-region notice
+/// is service-specific evidence (rather than a guessed HTTP 403 meaning).
+/// Never follow the redirect or transfer credentials.
+fn claude_region_redirect(origin: &url::Url, code: u16, location: &str) -> bool {
+    if origin.scheme() != "https" || origin.host_str() != Some("claude.ai")
+        || !matches!(code, 301 | 302 | 303 | 307 | 308) { return false; }
+    origin.join(location).ok().is_some_and(|url| url.scheme()=="https"
+        && matches!(url.host_str(), Some("anthropic.com" | "www.anthropic.com" | "claude.com" | "www.claude.com"))
+        && url.username().is_empty() && url.password().is_none()
+        && url.port_or_known_default() == Some(443)
+        && url.path().trim_end_matches('/') == "/app-unavailable-in-region")
+}
+/// Optional, service-owned endpoint may disappear or change shape. Treat
+/// only a bounded structured unsupported-country response as evidence.
+fn openai_region_json(body: &[u8]) -> bool {
+    if body.len() > BODY_LIMIT { return false; }
+    serde_json::from_slice::<serde_json::Value>(body).ok()
+        .and_then(|v| v.pointer("/error/code").and_then(|c| c.as_str()).map(str::to_owned))
+        .is_some_and(|code| matches!(code.as_str(), "unsupported_country" | "unsupported_country_region_territory"))
+}
+fn openai_region_response(mut response: Response) -> bool {
+    if !response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json")))
+        || response.content_length().is_some_and(|len| len > BODY_LIMIT as u64)
+    { return false; }
+    let mut body = Vec::new();
+    if response.by_ref().take((BODY_LIMIT+1) as u64).read_to_end(&mut body).is_err() { return false; }
+    openai_region_json(&body)
+}
 fn expected(code: u16, spec: &str) -> bool {
     spec.split('/').any(|p| {
         let (l, h) = p.split_once('-').unwrap_or((p, p));
@@ -123,7 +152,7 @@ fn classify(code: u16, region: bool, spec: &str, delay: Option<f64>) -> Probe {
     if code == 451 {
         return outcome("uncertain", "http_legal_restriction", delay, codeopt);
     }
-    if code == 403 && region {
+    if region && matches!(code, 403 | 301 | 302 | 303 | 307 | 308) {
         return outcome("uncertain", "http_region_denied", delay, codeopt);
     }
     if code == 403 {
@@ -204,13 +233,85 @@ pub(crate) fn https(port: u16, secret: &str, target: &str, spec: &str, timeout: 
     };
     let delay = Some(started.elapsed().as_millis().max(1) as f64);
     let code = response.status().as_u16();
-    let region = code == 403 && region_denial(response, timeout);
+    let explicit_redirect = response.headers().get(LOCATION).and_then(|v| v.to_str().ok())
+        .is_some_and(|location| claude_region_redirect(response.url(), code, location));
+    let openai_endpoint = response.url().host_str() == Some("api.openai.com") && response.url().path() == "/compliance/cookie_requirements";
+    let region = explicit_redirect || (code == 403 && if openai_endpoint { openai_region_response(response) } else { region_denial(response, timeout) });
     classify(code, region, spec, delay)
+}
+
+const GEO_BODY_LIMIT: usize = 4096;
+fn trace_country(body: &str) -> Option<String> {
+    // ISO 3166-1 alpha-2, plus Kosovo's widely used XK. Never mistake the
+    // Cloudflare data-center code (colo), raw IP, XX, or Tor marker for a country.
+    const CODES: &str = "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS XK YE YT ZA ZM ZW";
+    let mut loc = None;
+    for line in body.lines() {
+        if let Some(value) = line.strip_prefix("loc=") {
+            if loc.is_some() || !CODES.split_whitespace().any(|c| c == value) {
+                return None;
+            }
+            loc = Some(value.to_owned());
+        }
+    }
+    loc
+}
+/// Optional explicit diagnostic of the exit IP's approximate country. The
+/// authenticated probe selector must already point at the selected route.
+/// No response bytes, raw IP, headers, or other geolocation are retained.
+pub(crate) fn geo_country(port: u16, secret: &str, target: &str, timeout: Duration) -> Option<String> {
+    if !matches!(target, "https://cloudflare.com/cdn-cgi/trace" | "https://claude.ai/cdn-cgi/trace" | "https://chatgpt.com/cdn-cgi/trace" | "https://api.openai.com/cdn-cgi/trace") { return None; }
+    let proxy = reqwest::Proxy::https(format!("http://127.0.0.1:{port}")).ok()?
+        .basic_auth("smartroute", secret);
+    let timeout = timeout.clamp(Duration::from_secs(2), Duration::from_secs(5));
+    let client = Client::builder().no_proxy().proxy(proxy)
+        .redirect(Policy::none()).connect_timeout(timeout).timeout(timeout)
+        .user_agent("SmartRoute-HTTPS-Probe/1").build().ok()?;
+    // This is the official Cloudflare trace endpoint. Use loc (IP country),
+    // not colo (data center). DNS/TLS verification remains enabled.
+    let response = client.get(target)
+        .header("Accept", "text/plain").header("Accept-Encoding", "identity")
+        .send().ok()?;
+    if response.status().as_u16() != 200
+        || !response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("text/plain")))
+        || response.content_length().is_some_and(|len| len > GEO_BODY_LIMIT as u64)
+    { return None; }
+    let mut bytes = Vec::new();
+    response.take((GEO_BODY_LIMIT + 1) as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > GEO_BODY_LIMIT { return None; }
+    trace_country(std::str::from_utf8(&bytes).ok()?)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::policy::{Reachability, ServiceStatus};
+    #[test]
+    fn openai_requires_explicit_structured_country_error() {
+        assert!(openai_region_json(br#"{"error":{"code":"unsupported_country_region_territory"}}"#));
+        assert!(openai_region_json(br#"{"error":{"code":"unsupported_country"}}"#));
+        assert!(!openai_region_json(br#"{"error":{"message":"unsupported_country","code":"permission_error"}}"#));
+        assert!(!openai_region_json(br#"{"message":"unsupported_country"}"#));
+    }
+    #[test]
+    fn exact_claude_region_redirect_only() {
+        let origin = url::Url::parse("https://claude.ai/").unwrap();
+        assert!(claude_region_redirect(&origin, 302, "https://claude.com/app-unavailable-in-region"));
+        assert!(claude_region_redirect(&origin, 302, "https://www.anthropic.com/app-unavailable-in-region"));
+        for location in ["https://claude.com.evil.invalid/app-unavailable-in-region", "http://claude.com/app-unavailable-in-region", "https://claude.com/login", "https://claude.com:444/app-unavailable-in-region", "https://claude.com@evil.invalid/app-unavailable-in-region"] {
+            assert!(!claude_region_redirect(&origin, 302, location));
+        }
+        assert!(!claude_region_redirect(&url::Url::parse("https://example.com").unwrap(), 302, "https://claude.com/app-unavailable-in-region"));
+        assert_eq!(classify(302, true, "200-399", None).evidence().service_status, ServiceStatus::RegionalRestriction);
+    }
+    #[test]
+    fn trace_only_retains_valid_country() {
+        assert_eq!(trace_country("ip=203.0.113.1\ncolo=SJC\nloc=FI\n"), Some("FI".into()));
+        assert_eq!(trace_country("loc=PL\nip=2001:db8::1\n"), Some("PL".into()));
+        for invalid in ["colo=SJC", "loc=XX", "loc=T1", "loc=ZZ", "loc=foo", "loc=FI\nloc=US", "loc=FI<script>"] {
+            assert_eq!(trace_country(invalid), None);
+        }
+    }
     #[test]
     fn http_codes() {
         for code in [403, 429, 451] {

@@ -58,7 +58,9 @@ fn mode(m: Mode) -> &'static str {
     }
 }
 fn probe_kind(s: &str) -> i32 {
-    if s.starts_with("Ответ соответствует") {
+    if s.starts_with("Ответ соответствует ожидаемому: API требует авторизацию") || s.starts_with("Регион?") {
+        4
+    } else if s.starts_with("Ответ соответствует") {
         1
     } else if s.starts_with("Региональное ограничение") {
         2
@@ -78,13 +80,348 @@ fn probe_kind(s: &str) -> i32 {
         0
     }
 }
+// Mark James' public-domain FAMFAMFAM flag icons, arranged as a sprite by
+// https://github.com/tkrotoff/famfamfam_flags (README: any purpose, no
+// attribution requirement). Crop offsets come from its famfamfam-flags.css.
+// ISO alpha-2 filtering prevents interpreting arbitrary aliases as countries.
+// No country is derived from the node label. Older or missing flag artwork
+// is deliberately omitted rather than shown as though up to date.
+fn flag_cell(country: &str) -> (i32,i32,i32,i32) {
+    match country {
+        "AD" => (208, 121, 16, 11),
+        "AE" => (208, 110, 16, 11),
+        "AG" => (208, 88, 16, 11),
+        "AI" => (208, 77, 16, 11),
+        "AL" => (208, 66, 16, 11),
+        "AM" => (208, 55, 16, 11),
+        "AO" => (208, 33, 16, 11),
+        "AR" => (208, 22, 16, 11),
+        "AS" => (208, 11, 16, 11),
+        "AT" => (208, 0, 16, 11),
+        "AU" => (192, 188, 16, 11),
+        "AW" => (176, 188, 16, 11),
+        "AX" => (160, 188, 16, 11),
+        "AZ" => (144, 188, 16, 11),
+        "BA" => (128, 188, 16, 11),
+        "BB" => (112, 188, 16, 11),
+        "BD" => (96, 188, 16, 11),
+        "BE" => (80, 188, 16, 11),
+        "BF" => (64, 188, 16, 11),
+        "BG" => (48, 188, 16, 11),
+        "BH" => (32, 188, 16, 11),
+        "BI" => (16, 188, 16, 11),
+        "BJ" => (0, 188, 16, 11),
+        "BL" => (176, 44, 16, 11),
+        "BM" => (192, 176, 16, 11),
+        "BN" => (192, 165, 16, 11),
+        "BO" => (192, 154, 16, 11),
+        "BQ" => (192, 143, 16, 11),
+        "BR" => (192, 132, 16, 11),
+        "BS" => (192, 121, 16, 11),
+        "BT" => (192, 110, 16, 11),
+        "BV" => (0, 110, 16, 11),
+        "BW" => (192, 99, 16, 11),
+        "BY" => (192, 88, 16, 11),
+        "BZ" => (192, 77, 16, 11),
+        "CA" => (192, 66, 16, 11),
+        "CC" => (192, 44, 16, 11),
+        "CD" => (192, 33, 16, 11),
+        "CF" => (192, 22, 16, 11),
+        "CG" => (192, 11, 16, 11),
+        "CH" => (208, 143, 11, 11),
+        "CI" => (192, 0, 16, 11),
+        "CK" => (176, 177, 16, 11),
+        "CL" => (160, 177, 16, 11),
+        "CM" => (144, 177, 16, 11),
+        "CN" => (128, 177, 16, 11),
+        "CO" => (112, 177, 16, 11),
+        "CR" => (96, 177, 16, 11),
+        "CU" => (64, 177, 16, 11),
+        "CV" => (48, 177, 16, 11),
+        "CW" => (32, 177, 16, 11),
+        "CX" => (16, 177, 16, 11),
+        "CY" => (0, 177, 16, 11),
+        "CZ" => (176, 166, 16, 11),
+        "DE" => (160, 166, 16, 11),
+        "DJ" => (144, 166, 16, 11),
+        "DK" => (128, 166, 16, 11),
+        "DM" => (112, 166, 16, 11),
+        "DO" => (96, 166, 16, 11),
+        "DZ" => (80, 166, 16, 11),
+        "EC" => (64, 166, 16, 11),
+        "EE" => (48, 166, 16, 11),
+        "EG" => (32, 166, 16, 11),
+        "EH" => (16, 166, 16, 11),
+        "ER" => (176, 154, 16, 11),
+        "ES" => (176, 143, 16, 11),
+        "ET" => (176, 132, 16, 11),
+        "FI" => (176, 99, 16, 11),
+        "FJ" => (176, 88, 16, 11),
+        "FK" => (176, 77, 16, 11),
+        "FM" => (176, 66, 16, 11),
+        "FO" => (176, 55, 16, 11),
+        "FR" => (176, 44, 16, 11),
+        "GA" => (176, 33, 16, 11),
+        "GB" => (176, 22, 16, 11),
+        "GD" => (176, 11, 16, 11),
+        "GE" => (176, 0, 16, 11),
+        "GF" => (176, 44, 16, 11),
+        "GG" => (160, 155, 16, 11),
+        "GH" => (144, 155, 16, 11),
+        "GI" => (128, 155, 16, 11),
+        "GL" => (112, 155, 16, 11),
+        "GM" => (96, 155, 16, 11),
+        "GN" => (80, 155, 16, 11),
+        "GP" => (64, 155, 16, 11),
+        "GQ" => (48, 155, 16, 11),
+        "GR" => (32, 155, 16, 11),
+        "GS" => (16, 155, 16, 11),
+        "GT" => (0, 155, 16, 11),
+        "GU" => (160, 141, 16, 11),
+        "GW" => (160, 130, 16, 11),
+        "GY" => (160, 119, 16, 11),
+        "HK" => (160, 108, 16, 11),
+        "HM" => (192, 188, 16, 11),
+        "HN" => (160, 97, 16, 11),
+        "HR" => (160, 86, 16, 11),
+        "HT" => (160, 75, 16, 11),
+        "HU" => (160, 64, 16, 11),
+        "ID" => (160, 53, 16, 11),
+        "IE" => (160, 42, 16, 11),
+        "IL" => (160, 31, 16, 11),
+        "IM" => (160, 22, 16, 9),
+        "IN" => (160, 11, 16, 11),
+        "IO" => (160, 0, 16, 11),
+        "IQ" => (144, 144, 16, 11),
+        "IR" => (128, 144, 16, 11),
+        "IS" => (112, 144, 16, 11),
+        "IT" => (96, 144, 16, 11),
+        "JE" => (80, 144, 16, 11),
+        "JM" => (64, 144, 16, 11),
+        "JO" => (48, 144, 16, 11),
+        "JP" => (32, 144, 16, 11),
+        "KE" => (16, 144, 16, 11),
+        "KG" => (0, 144, 16, 11),
+        "KH" => (144, 132, 16, 11),
+        "KI" => (144, 121, 16, 11),
+        "KM" => (144, 110, 16, 11),
+        "KN" => (144, 99, 16, 11),
+        "KP" => (144, 88, 16, 11),
+        "KR" => (144, 77, 16, 11),
+        "KW" => (144, 66, 16, 11),
+        "KY" => (144, 55, 16, 11),
+        "KZ" => (144, 44, 16, 11),
+        "LA" => (144, 33, 16, 11),
+        "LB" => (144, 22, 16, 11),
+        "LC" => (144, 11, 16, 11),
+        "LI" => (144, 0, 16, 11),
+        "LK" => (128, 132, 16, 11),
+        "LR" => (112, 132, 16, 11),
+        "LS" => (96, 132, 16, 11),
+        "LT" => (80, 132, 16, 11),
+        "LU" => (64, 132, 16, 11),
+        "LV" => (48, 132, 16, 11),
+        "MA" => (16, 132, 16, 11),
+        "MC" => (128, 121, 16, 11),
+        "MD" => (112, 121, 16, 11),
+        "ME" => (0, 132, 16, 12),
+        "MF" => (176, 44, 16, 11),
+        "MG" => (96, 121, 16, 11),
+        "MH" => (80, 121, 16, 11),
+        "MK" => (64, 121, 16, 11),
+        "ML" => (48, 121, 16, 11),
+        "MN" => (16, 121, 16, 11),
+        "MO" => (0, 121, 16, 11),
+        "MP" => (128, 110, 16, 11),
+        "MQ" => (128, 99, 16, 11),
+        "MS" => (128, 77, 16, 11),
+        "MT" => (128, 66, 16, 11),
+        "MU" => (128, 55, 16, 11),
+        "MV" => (128, 44, 16, 11),
+        "MX" => (128, 22, 16, 11),
+        "MY" => (128, 11, 16, 11),
+        "MZ" => (128, 0, 16, 11),
+        "NA" => (112, 110, 16, 11),
+        "NC" => (96, 110, 16, 11),
+        "NE" => (80, 110, 16, 11),
+        "NF" => (64, 110, 16, 11),
+        "NG" => (48, 110, 16, 11),
+        "NI" => (32, 110, 16, 11),
+        "NL" => (16, 110, 16, 11),
+        "NO" => (0, 110, 16, 11),
+        "NP" => (208, 132, 9, 11),
+        "NR" => (112, 99, 16, 11),
+        "NU" => (112, 88, 16, 11),
+        "NZ" => (112, 77, 16, 11),
+        "OM" => (112, 66, 16, 11),
+        "PA" => (112, 55, 16, 11),
+        "PE" => (112, 44, 16, 11),
+        "PF" => (112, 33, 16, 11),
+        "PG" => (112, 22, 16, 11),
+        "PH" => (112, 11, 16, 11),
+        "PK" => (112, 0, 16, 11),
+        "PL" => (96, 99, 16, 11),
+        "PM" => (80, 99, 16, 11),
+        "PN" => (64, 99, 16, 11),
+        "PR" => (48, 99, 16, 11),
+        "PS" => (32, 99, 16, 11),
+        "PT" => (16, 99, 16, 11),
+        "PW" => (0, 99, 16, 11),
+        "PY" => (96, 88, 16, 11),
+        "QA" => (80, 88, 16, 11),
+        "RE" => (176, 44, 16, 11),
+        "RO" => (64, 88, 16, 11),
+        "RS" => (48, 88, 16, 11),
+        "RU" => (32, 88, 16, 11),
+        "RW" => (16, 88, 16, 11),
+        "SA" => (0, 88, 16, 11),
+        "SB" => (96, 77, 16, 11),
+        "SC" => (96, 66, 16, 11),
+        "SD" => (96, 44, 16, 11),
+        "SE" => (96, 33, 16, 11),
+        "SG" => (96, 22, 16, 11),
+        "SH" => (96, 11, 16, 11),
+        "SI" => (96, 0, 16, 11),
+        "SJ" => (0, 110, 16, 11),
+        "SK" => (80, 77, 16, 11),
+        "SL" => (64, 77, 16, 11),
+        "SM" => (48, 77, 16, 11),
+        "SN" => (32, 77, 16, 11),
+        "SO" => (16, 77, 16, 11),
+        "SR" => (0, 77, 16, 11),
+        "SS" => (80, 66, 16, 11),
+        "ST" => (80, 55, 16, 11),
+        "SV" => (80, 44, 16, 11),
+        "SX" => (80, 33, 16, 11),
+        "SY" => (80, 22, 16, 11),
+        "SZ" => (80, 11, 16, 11),
+        "TC" => (80, 0, 16, 11),
+        "TD" => (64, 66, 16, 11),
+        "TF" => (48, 66, 16, 11),
+        "TG" => (32, 66, 16, 11),
+        "TH" => (16, 66, 16, 11),
+        "TJ" => (0, 66, 16, 11),
+        "TK" => (64, 55, 16, 11),
+        "TL" => (48, 55, 16, 11),
+        "TM" => (32, 55, 16, 11),
+        "TN" => (16, 55, 16, 11),
+        "TO" => (0, 55, 16, 11),
+        "TR" => (64, 44, 16, 11),
+        "TT" => (64, 33, 16, 11),
+        "TV" => (64, 22, 16, 11),
+        "TW" => (64, 11, 16, 11),
+        "TZ" => (64, 0, 16, 11),
+        "UA" => (48, 44, 16, 11),
+        "UG" => (32, 44, 16, 11),
+        "UM" => (16, 44, 16, 11),
+        "US" => (16, 44, 16, 11),
+        "UY" => (0, 44, 16, 11),
+        "UZ" => (48, 33, 16, 11),
+        "VA" => (48, 22, 16, 11),
+        "VC" => (48, 11, 16, 11),
+        "VE" => (48, 0, 16, 11),
+        "VG" => (32, 33, 16, 11),
+        "VI" => (16, 33, 16, 11),
+        "VN" => (0, 33, 16, 11),
+        "VU" => (32, 22, 16, 11),
+        "WF" => (0, 22, 16, 11),
+        "WS" => (32, 11, 16, 11),
+        "YE" => (32, 0, 16, 11),
+        "YT" => (16, 11, 16, 11),
+        "ZA" => (0, 11, 16, 11),
+        "ZM" => (16, 0, 16, 11),
+        "ZW" => (0, 0, 16, 11),
+        _ => (0,0,0,0),
+    }
+}
+fn exit_country(result: &str) -> &str {
+    // The owner appends only a safe two-letter geolocation code; older
+    // compatible owners omit the suffix. Never infer IP location from labels.
+    let Some(country) = result.lines().find_map(|line| line.strip_prefix("Выход: ")) else {
+        return "—";
+    };
+    if country.len() == 2 && country.bytes().all(|b| b.is_ascii_uppercase())
+        && !matches!(country, "XX" | "ZZ")
+    {
+        country
+    } else {
+        "—"
+    }
+}
+fn compact_probe(result: &str) -> String {
+    let line = result.lines().next().unwrap_or("");
+    if line.starts_with("Регион?") { return "Регион?".into(); }
+    if line.starts_with("REJECT") { return "Заблокирован".into(); }
+    let http = line.split('·').find_map(|piece| {
+        piece.trim().strip_prefix("HTTP ")?.parse::<u16>().ok()
+    });
+    let delay = line.split('·').find_map(|piece| {
+        piece.trim().strip_suffix(" мс")?.parse::<u64>().ok()
+    });
+    match probe_kind(line) {
+        1 => delay.map(|d| format!("{d} мс")).unwrap_or_else(|| "Доступен".into()),
+        2 => "Регион".into(),
+        3 if line.starts_with("Сетевое соединение") => "Нет связи".into(),
+        3 => http.map(|h| format!("HTTP {h}")).unwrap_or_else(|| "Ошибка".into()),
+        4 => match http {
+            Some(401) => "401 · Вход".into(),
+            Some(403) => "403 · Доступ".into(),
+            Some(429) => "429 · Лимит".into(),
+            Some(451) => "451 · Запрет".into(),
+            Some(405) => "405 · Метод".into(),
+            Some(h) => format!("HTTP {h}"),
+            None => "Ограничение".into(),
+        },
+        _ if line == "Не проверен" || line.is_empty() => "Не проверен".into(),
+        _ => "Не завершён".into(),
+    }
+}
+fn set_probe_result(row: &mut GroupRow, result: &str) {
+    row.result = txt(result);
+    row.result_kind = probe_kind(result);
+    row.compact_result = txt(compact_probe(result));
+    let country = exit_country(result);
+    row.country_code = txt(country);
+    let (x,y,w,h) = flag_cell(country);
+    row.flag_x = x;
+    row.flag_y = y;
+    row.flag_width = w;
+    row.flag_height = h;
+}
+#[cfg(test)]
+mod service_card_tests {
+    use super::*;
+    #[test]
+    fn cards_show_only_confirmed_exit_country() {
+        let ok = "Ответ соответствует ожидаемому · HTTP 200 · 142 мс · 17:20:30\nВыход: FI";
+        assert_eq!(compact_probe(ok), "142 мс");
+        assert_eq!(exit_country(ok), "FI");
+        assert_eq!(flag_cell("FI"), (176,99,16,11));
+        assert_eq!(flag_cell("CH"), (208,143,11,11));
+        assert_eq!(exit_country("Ответ соответствует ожидаемому · HTTP 204 · 9 мс"), "—");
+        assert_eq!(exit_country("HTTP 403\nВыход: —"), "—");
+        assert_eq!(exit_country("HTTP 403\nВыход: US IP address"), "—");
+        assert_eq!(exit_country("HTTP 403\nВыход: zz"), "—");
+        assert_eq!(exit_country("HTTP 403\nВыход: ZZ"), "—");
+        assert_eq!(flag_cell("—"), (0,0,0,0));
+    }
+    #[test]
+    fn card_status_does_not_conflate_login_with_region() {
+        assert_eq!(compact_probe("Требуется авторизация · HTTP 401 · 101 мс\nВыход: PL"), "401 · Вход");
+        assert_eq!(compact_probe("Доступ ограничен · HTTP 403 · 93 мс"), "403 · Доступ");
+        assert_eq!(compact_probe("Слишком много запросов · HTTP 429"), "429 · Лимит");
+        assert_eq!(compact_probe("Региональное ограничение · HTTP 403"), "Регион");
+        assert_eq!(compact_probe("Регион? · IP не входит в опубликованный список"), "Регион?");
+        assert_eq!(compact_probe("Ответ соответствует ожидаемому: API требует авторизацию · HTTP 401 · 101 мс"), "401 · Вход");
+        assert_eq!(compact_probe("Сетевое соединение не подтверждено"), "Нет связи");
+    }
+}
 fn update_probe(ui: &AppWindow, id: &str, result: &str) {
     let model = ui.get_groups();
     for i in 0..model.row_count() {
         if let Some(mut row) = model.row_data(i) {
             if row.id.as_str() == id {
-                row.result = txt(result);
-                row.result_kind = probe_kind(result);
+                set_probe_result(&mut row, result);
                 model.set_row_data(i, row);
                 break;
             }
@@ -230,7 +567,7 @@ fn render(ui: &AppWindow, state: &State, results: &std::collections::BTreeMap<St
                 .iter()
                 .map(|id| txt(labels.get(id.as_str()).copied().unwrap_or(id)))
                 .collect::<Vec<_>>();
-            GroupRow {
+            let mut row = GroupRow {
                 id: txt(&p.0),
                 name: txt(&p.1),
                 mode: txt(mode(g.mode)),
@@ -241,17 +578,10 @@ fn render(ui: &AppWindow, state: &State, results: &std::collections::BTreeMap<St
                 region: txt(&g.region),
                 allow_direct: g.allow_direct,
                 paused: g.paused,
-                result: txt(results
-                    .get(&p.0)
-                    .map(String::as_str)
-                    .unwrap_or("Не проверен")),
-                result_kind: probe_kind(
-                    results
-                        .get(&p.0)
-                        .map(String::as_str)
-                        .unwrap_or("Не проверен"),
-                ),
-            }
+                ..Default::default()
+            };
+            set_probe_result(&mut row, results.get(&p.0).map(String::as_str).unwrap_or("Не проверен"));
+            row
         })
         .collect::<Vec<_>>();
     sync_rows(
@@ -1365,13 +1695,12 @@ fn app(
                 row.options = ModelRc::new(VecModel::from(vec![row.route.clone(), txt("DIRECT")]));
                 row.selected_index = 0;
                 let label = match i % 4 {
-                    0 => "Ответ соответствует ожидаемому · HTTP 200 · 142 мс",
-                    1 => "Требуется авторизация · HTTP 401 · 101 мс",
-                    2 => "Доступ ограничен · HTTP 403 · 93 мс",
-                    _ => "Региональное ограничение · HTTP 403 · 88 мс",
+                    0 => "Ответ соответствует ожидаемому · HTTP 200 · 142 мс · 17:20:30\nВыход: FI",
+                    1 => "Требуется авторизация · HTTP 401 · 101 мс\nВыход: PL",
+                    2 => "Доступ ограничен · HTTP 403 · 93 мс\nВыход: CH",
+                    _ => "Региональное ограничение · HTTP 403 · 88 мс\nВыход: —",
                 };
-                row.result = txt(label);
-                row.result_kind = probe_kind(label);
+                set_probe_result(&mut row, label);
                 group_model.set_row_data(i, row);
             }
         }
@@ -1385,6 +1714,10 @@ fn app(
                     0..=8 => ui.set_page(i),
                     9 => {
                         ui.window().set_size(slint::LogicalSize::new(1120.0, 760.0));
+                        ui.set_page(8);
+                    }
+                    10 => {
+                        ui.window().set_size(slint::LogicalSize::new(1380.0, 800.0));
                         ui.set_page(8);
                     }
                     _ => { let _ = slint::quit_event_loop(); }

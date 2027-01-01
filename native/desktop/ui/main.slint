@@ -4,7 +4,7 @@ export struct NodeRow { id: string, name: string, protocol: string, backend: str
 export struct AppRow { id: string, name: string, state: string, options: [string], selected-index: int, available: bool }
 export struct EventRow { timestamp: string, action: string, outcome: string }
 export struct RuleRow { id: string, kind: string, value: string, group: string }
-export struct GroupRow { mode-index: int, region: string, allow-direct: bool, paused: bool, id: string, name: string, mode: string, route: string, options: [string], selected-index: int, result: string, result-kind: int }
+export struct GroupRow { mode-index: int, region: string, allow-direct: bool, paused: bool, id: string, name: string, mode: string, route: string, options: [string], selected-index: int, result: string, result-kind: int, compact-result: string, country-code: string, flag-x: int, flag-y: int, flag-width: int, flag-height: int }
 component Metric inherits Rectangle {
     in property <string> caption;
     in property <int> value;
@@ -28,6 +28,8 @@ component ServiceCard inherits Rectangle {
     in property <bool> busy;
     in property <bool> tun-pending;
     in property <bool> show-result: true;
+    in property <bool> compact-view: false;
+    in-out property <bool> details-open: false;
     in-out property <bool> expanded: false;
     callback choose(int);
     callback probe();
@@ -44,8 +46,24 @@ component ServiceCard inherits Rectangle {
             Rectangle { width: 23px; height: 23px; border-radius: 11px; background: root.group.result-kind == 1 ? #184b40 : root.group.result-kind == 3 ? #532c36 : root.group.result-kind == 0 ? #283b50 : #53432a;
                 Text { text: root.group.result-kind == 1 ? "✓" : root.group.result-kind == 2 ? "◎" : root.group.result-kind == 3 ? "×" : root.group.result-kind == 4 ? "!" : "○"; horizontal-alignment: center; vertical-alignment: center; font-weight: 700; color: root.group.result-kind == 1 ? #84e2c1 : root.group.result-kind == 3 ? #ff8992 : root.group.result-kind == 0 ? #a4b7ca : #f3c477; }
             }
-            Text { text: root.group.result; color: root.group.result-kind == 1 ? #84e2c1 : root.group.result-kind == 3 ? #ff8992 : root.group.result-kind == 0 ? #a4b7ca : #f3c477; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; }
+            Text { text: root.compact-view ? root.group.compact-result : root.group.result; color: root.group.result-kind == 1 ? #84e2c1 : root.group.result-kind == 3 ? #ff8992 : root.group.result-kind == 0 ? #a4b7ca : #f3c477; font-size: 12px; font-weight: 650; wrap: word-wrap; horizontal-stretch: 1; }
+            if root.compact-view : Rectangle { width: 61px; height: 24px; background: #1d3043; border-width: 1px; border-color: #40556c; border-radius: 6px;
+                HorizontalLayout { padding: 4px; spacing: 4px;
+                    if root.group.flag-width > 0 && root.group.flag-height > 0 : Image {
+                        // Bundled public-domain sprite, not an OS-dependent emoji.
+                        source: @image-url("country-flags.png");
+                        source-clip-x: root.group.flag-x; source-clip-y: root.group.flag-y;
+                        source-clip-width: root.group.flag-width; source-clip-height: root.group.flag-height;
+                        width: 22px; height: 15px; image-fit: contain; image-rendering: pixelated;
+                    }
+                    if root.group.flag-width == 0 : Rectangle { width: 22px; height: 15px; background: #526170; border-radius: 2px; }
+                    Text { text: root.group.country-code; color: #edf5fd; font-size: 12px; font-weight: 650; horizontal-alignment: center; vertical-alignment: center; }
+                }
+            }
         }
+        if root.compact-view : Button { text: root.details-open ? "Свернуть" : "Маршрут и сведения"; clicked => { root.details-open = !root.details-open; } }
+        if !root.compact-view || root.details-open : VerticalLayout { spacing: 5px;
+        if root.compact-view : Text { text: root.group.result; color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
         Text { text: "Стратегия: " + root.group.mode + (root.group.region != "" ? " · заданный регион " + root.group.region : ""); color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
         Text { text: "Маршрут: " + root.group.route; color: #edf5fd; font-size: 12px; wrap: word-wrap; }
         HorizontalLayout { spacing: 7px;
@@ -56,15 +74,12 @@ component ServiceCard inherits Rectangle {
         }
         if root.expanded : VerticalLayout { spacing: 6px;
             Text { text: root.running ? "Стратегия меняется при отключённом ядре. Выбор доступного маршрута выше работает без остановки TUN." : "Настройте стратегию и сохраните её."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
-            HorizontalLayout { spacing: 6px;
-                mode-box := ComboBox { model:["DIRECT","VPN","Сначала DIRECT","Сначала VPN","Задержка","Стабильный","Закреплён","Регион","Авто","REJECT"]; current-index: root.group.mode-index; min-width: 130px; horizontal-stretch: 1; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; }
-                region-box := LineEdit { text: root.group.region; placeholder-text: "Регион"; min-width: 80px; horizontal-stretch: 1; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; }
-            }
-            HorizontalLayout { spacing: 6px;
-                direct-box := CheckBox { text: "Разрешить DIRECT"; checked: root.group.allow-direct; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; }
-                pause-box := CheckBox { text: "Пауза"; checked: root.group.paused; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; }
-            }
+            mode-box := ComboBox { model:["DIRECT","VPN","Сначала DIRECT","Сначала VPN","Задержка","Стабильный","Закреплён","Регион","Авто","REJECT"]; current-index: root.group.mode-index; min-width: 110px; horizontal-stretch: 1; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; }
+            region-box := LineEdit { text: root.group.region; placeholder-text: "Регион"; min-width: 80px; horizontal-stretch: 1; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; }
+            direct-box := CheckBox { text: "Разрешить DIRECT"; checked: root.group.allow-direct; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; }
+            pause-box := CheckBox { text: "Пауза"; checked: root.group.paused; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; }
             Button { text: "Сохранить стратегию"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; clicked => { root.strategy(mode-box.current-index,region-box.text,direct-box.checked,pause-box.checked); } }
+        }
         }
     }
 }
@@ -84,6 +99,7 @@ export component AppWindow inherits Window {
     in property <bool> admin: false; callback elevate();
     in property <bool> busy: false; in property <bool> running: false; in property <string> readiness: "";
     in property <string> status: ""; in property <bool> ready: false; in property <bool> import-ready: false; in property <bool> import-partial:false; in-out property <bool> accept-partial:false;
+    in property <int> test-columns: root.width >= 1250px ? 3 : root.width >= 880px ? 2 : 1;
     in-out property <int> page: 0; in-out property <string> subscription-name: "Подписка"; in-out property <string> links: ""; in-out property <string> legacy-path: "";
     in property <[AppRow]> apps; in property <[EventRow]> entries; in property <string> apps-note; in property <bool> app-confirm; in property <string> report-path; in-out property <string> history-path;
     in-out property <bool> auto-check; in-out property <int> active-secs; in-out property <int> reserve-secs; in-out property <int> timeout-secs; in-out property <int> cooldown-secs; in-out property <int> error-limit; in-out property <int> success-limit;
@@ -160,27 +176,28 @@ export component AppWindow inherits Window {
                 if root.page == 3 : Button { text: "Открыть тест сервисов"; clicked => { root.page = 8; } }
                 if root.page == 8 : VerticalLayout { spacing: 5px;
                     Button { text: "↻ Проверить все сервисы"; primary: true; enabled: root.ready && root.running && !root.busy && !root.tun-pending; clicked => { root.check-all(); } }
-                    Text { text: root.running ? "Проверки используют выбранные маршруты. HTTP-ограничение само по себе не означает недоступность сети." : "Для проверок сначала подключите ядро или TUN."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+                    Text { text: root.running ? "Страна выхода по IP · задержка HTTPS, не ICMP. HTTP-ограничение само по себе не означает недоступность сети." : "Для проверок сначала подключите ядро или TUN."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
                 }
                 PageScroll { vertical-stretch: 1;
                     VerticalLayout { spacing: 7px; alignment: start; padding-right: 7px;
-                        if root.width < 1060px || root.page == 3 : VerticalLayout { spacing: 7px;
+                        if root.page == 3 : VerticalLayout { spacing: 7px;
                             for g in root.groups : ServiceCard { group: g; ready: root.ready; running: root.running; busy: root.busy; tun-pending: root.tun-pending;
-                            choose(index) => { root.choose-route(g.id,index); }
-                            probe => { root.probe-group(g.id); }
-                            strategy(index,region,direct,paused) => { root.edit-group(g.id,index,region,direct,paused); } }
+                                    choose(index) => { root.choose-route(g.id,index); }
+                                    probe => { root.probe-group(g.id); }
+                                    strategy(index,region,direct,paused) => { root.edit-group(g.id,index,region,direct,paused); } }
                         }
-                        if root.width >= 1060px && root.page == 8 : VerticalLayout { spacing: 7px;
-                            for row in Math.ceil(root.groups.length / 2) : HorizontalLayout { spacing: 7px;
-                                ServiceCard { horizontal-stretch: 1; group: root.groups[row*2]; ready: root.ready; running: root.running; busy: root.busy; tun-pending: root.tun-pending;
-                            choose(index) => { root.choose-route(root.groups[row*2].id,index); }
-                            probe => { root.probe-group(root.groups[row*2].id); }
-                            strategy(index,region,direct,paused) => { root.edit-group(root.groups[row*2].id,index,region,direct,paused); } }
-                                if row*2+1 < root.groups.length : ServiceCard { horizontal-stretch: 1; group: root.groups[row*2+1]; ready: root.ready; running: root.running; busy: root.busy; tun-pending: root.tun-pending;
-                            choose(index) => { root.choose-route(root.groups[row*2+1].id,index); }
-                            probe => { root.probe-group(root.groups[row*2+1].id); }
-                            strategy(index,region,direct,paused) => { root.edit-group(root.groups[row*2+1].id,index,region,direct,paused); } }
-                                if row*2+1 >= root.groups.length : Rectangle { horizontal-stretch: 1; }
+                        if root.page == 8 : VerticalLayout { spacing: 7px;
+                            for row in Math.ceil(root.groups.length / (root.test-columns * 1.0)) : HorizontalLayout { spacing: 7px;
+                                for col in root.test-columns : VerticalLayout {
+                                    horizontal-stretch: 1; alignment: start;
+                                    if row*root.test-columns+col < root.groups.length : ServiceCard {
+                                        compact-view: true;
+                                        group: root.groups[row*root.test-columns+col]; ready: root.ready; running: root.running; busy: root.busy; tun-pending: root.tun-pending;
+                                    choose(index) => { root.choose-route(root.groups[row*root.test-columns+col].id,index); }
+                                    probe => { root.probe-group(root.groups[row*root.test-columns+col].id); }
+                                    strategy(index,region,direct,paused) => { root.edit-group(root.groups[row*root.test-columns+col].id,index,region,direct,paused); }
+                                    }
+                                }
                             }
                         }
                     }

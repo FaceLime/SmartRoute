@@ -1,6 +1,15 @@
 //! Explicitly opt-in, disposable Windows CI only. No private subscription,
 //! no VPN endpoint connection, and never run on the user's computer. The
 //! profile is DIRECT by explicit policy, synthetic encrypted candidate unused.
+
+// A harmless child of the test executable, named like a VPN GUI fixture so
+// the real Windows process enumerator sees it. No network activity is performed.
+#[cfg(windows)]
+#[test]
+#[ignore]
+fn inert_vpn_process_fixture() {
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}
 #[cfg(windows)]
 #[test]
 fn disposable_windows_tun_capture_and_restore() {
@@ -15,6 +24,7 @@ fn disposable_windows_tun_capture_and_restore() {
     };
     use std::{
         path::Path,
+        process::{Child, Command, Stdio},
         time::{Duration, Instant},
     };
     if std::env::var("SMARTROUTE_DISPOSABLE_TUN_TEST")
@@ -59,6 +69,31 @@ fn disposable_windows_tun_capture_and_restore() {
         plan.summary().blocked_groups.is_empty() && plan.summary().unverified_groups.is_empty()
     );
     let plan = plan.confirm(false, false, false).unwrap();
+    // Process-only appearance between review and activation must not stale a
+    // safe topology. Launch our own inert child, never a real installed VPN.
+    struct InertChild(Child);
+    impl Drop for InertChild {
+        fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+    }
+    let fixture = data.join("clash-verge-fixture.exe");
+    std::fs::copy(std::env::current_exe().unwrap(), &fixture).unwrap();
+    let launch = || {
+        let c = Command::new(&fixture)
+            .args(["--ignored", "--exact", "inert_vpn_process_fixture"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let guard = InertChild(c);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let advisory = windows_network::assess(&windows_network::read_snapshot(&[]).unwrap());
+            if advisory.warnings.iter().any(|w| w.pid == Some(guard.0.id())) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "inert VPN process not detected");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        guard
+    };
+    let inert = launch();
     let started = Instant::now();
     let session = CoreSession::start_tun(plan, &data, &core, None);
     match session {
@@ -69,8 +104,16 @@ fn disposable_windows_tun_capture_and_restore() {
                 "DISPOSABLE_TUN_CAPTURE_CONFIRMED elapsed_ms={}",
                 started.elapsed().as_millis()
             );
-            std::thread::sleep(Duration::from_millis(300));
+            assert!(s.system_readiness().unwrap().warnings.iter().any(|w| w.pid == Some(inert.0.id())));
+            drop(inert);
+            assert_eq!(s.system_observation(), windows_network::Observation::Ready);
+            // Launching a new process while TUN is verified is only a warning.
+            let inert = launch();
+            assert_eq!(s.system_observation(), windows_network::Observation::Ready);
+            assert!(s.system_readiness().unwrap().warnings.iter().any(|w| w.pid == Some(inert.0.id())));
+            println!("DISPOSABLE_TUN_PROCESS_ONLY_CHURN_CONFIRMED");
             s.stop().expect("rollback verification");
+            drop(inert);
             println!("DISPOSABLE_TUN_RESTORATION_CONFIRMED");
         }
         Err(e) => {
@@ -82,6 +125,12 @@ fn disposable_windows_tun_capture_and_restore() {
             panic!("TUN activation failed on disposable runner");
         }
     }
+    assert!(!data.join("tun-recovery.json").exists());
+    let again = PreparedTun::prepare(&state, Dns::Cloudflare, false, |_, _| false).unwrap().confirm(false, false, false).unwrap();
+    let second = CoreSession::start_tun(again, &data, &core, None).expect("reconnect after inert VPN process closed");
+    assert_eq!(second.system_observation(), windows_network::Observation::Ready);
+    second.stop().expect("second rollback verification");
+    println!("DISPOSABLE_TUN_RECONNECT_CONFIRMED");
     assert!(!data.join("tun-recovery.json").exists());
     assert!(
         windows_network::assess(&windows_network::read_snapshot(&[]).unwrap())
