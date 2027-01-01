@@ -670,7 +670,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                     Event::Failed(_) => Outcome::Error,
                     _ if diagnostic.error.is_some() => Outcome::Error,
                     Event::TunPrepared(_) => Outcome::Uncertain,
-                    _ if diagnostic.readiness.as_ref().is_some_and(|r| !r.blockers.is_empty() || !r.warnings.is_empty()) => Outcome::Uncertain,
+                    Event::Readiness(_) if diagnostic.readiness.as_ref().is_some_and(|r| !r.blockers.is_empty() || !r.warnings.is_empty()) => Outcome::Uncertain,
                     _ => Outcome::Ok,
                 };
                 if let Some((g,n))=route_context.as_ref(){

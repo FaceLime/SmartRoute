@@ -1191,10 +1191,55 @@ fn app(
         let c = connection.client.clone();
         ui.on_check_update(move || {
             if let Some(ui) = weak.upgrade() {
+                if ui.get_update_busy() || ui.get_preview_busy() {
+                    return;
+                }
+                // Owner protocol and compatible UI handoff stay unchanged.
                 ui.set_update_busy(true);
                 ui.set_update_offer(txt(""));
+                ui.set_update_notes(txt(""));
+                ui.set_update_status(txt("Проверяются официальные метаданные GitHub…"));
                 if c.send(ipc::Request::CheckUpdate).is_err() {
                     ui.set_update_busy(false);
+                    ui.set_update_status(txt("Не удалось передать запрос владельцу сессии"));
+                }
+                // Independent notification-only check. At most one preview
+                // request chain per UI session, never download/execute a ZIP.
+                ui.set_preview_busy(true);
+                ui.set_preview_new(false);
+                ui.set_preview_version(txt(""));
+                ui.set_preview_release_url(txt(""));
+                ui.set_preview_sha(txt(""));
+                ui.set_preview_size(txt(""));
+                ui.set_preview_status(txt("Проверяется список официальных релизов GitHub…"));
+                let preview_weak = ui.as_weak();
+                if std::thread::Builder::new().name("sr-preview-check".into()).spawn(move || {
+                    let result = smartroute_native::update::discover_preview();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = preview_weak.upgrade() {
+                            ui.set_preview_busy(false);
+                            match result {
+                                Ok(Some(p)) => {
+                                    let newer = p.version() > ipc::VERSION;
+                                    ui.set_preview_new(newer);
+                                    ui.set_preview_version(txt(p.version().to_string()));
+                                    ui.set_preview_release_url(txt(p.release_page()));
+                                    ui.set_preview_sha(txt(p.sha256()));
+                                    ui.set_preview_size(txt(format!("{:.1} МиБ", p.size() as f64 / (1024.0 * 1024.0))));
+                                    ui.set_preview_status(txt(if newer {
+                                        "Доступен новый полный Rust Preview"
+                                    } else {
+                                        "Более нового полного Preview относительно интерфейса нет"
+                                    }));
+                                }
+                                Ok(None) => ui.set_preview_status(txt("Подтверждённый полный Rust Preview для этой архитектуры не найден")),
+                                Err(_) => ui.set_preview_status(txt("Не удалось проверить официальные метаданные полного Rust Preview")),
+                            }
+                        }
+                    });
+                }).is_err() {
+                    ui.set_preview_busy(false);
+                    ui.set_preview_status(txt("Не удалось запустить проверку полного Rust Preview"));
                 }
             }
         });
@@ -1203,6 +1248,9 @@ fn app(
         ui.on_apply_update(move |version, source| {
             if let Some(ui) = weak.upgrade() {
                 use smartroute_native::update::{Mirror, Preference, Source, Version};
+                if ui.get_update_busy() || ui.get_preview_busy() {
+                    return;
+                }
                 if let Ok(v) = Version::parse(&version) {
                     let pref = Preference {
                         source: match source {
@@ -1213,9 +1261,13 @@ fn app(
                         mirror: Mirror::GhProxyCom,
                     };
                     ui.set_update_busy(true);
+                    ui.set_update_status(txt("Проверяется и подготавливается обновление интерфейса…"));
                     if c.send(ipc::Request::ApplyUpdate(v, pref)).is_err() {
                         ui.set_update_busy(false);
+                        ui.set_update_status(txt("Не удалось передать запрос установки владельцу сессии"));
                     }
+                } else {
+                    ui.set_update_status(txt("Некорректная версия совместимого интерфейса"));
                 }
             }
         });
@@ -1841,7 +1893,8 @@ fn app(
         }).collect::<Vec<_>>())));
         ui.set_entries(ModelRc::new(VecModel::from(vec![EventRow {
             timestamp:txt("01.01.2027 18:36:40"), action:txt("Проверка сервиса: Steam · DIRECT · HTTP 200 · TCP+TLS 61 мс · HTTPS 329 мс"), outcome:txt("ok")
-        },EventRow { timestamp:txt("01.01.2027 18:36:41"),action:txt("Проверка: Claude Web · региональное ограничение"),outcome:txt("uncertain") }])));
+        },EventRow { timestamp:txt("01.01.2027 18:36:41"),action:txt("Проверка: Claude Web · региональное ограничение"),outcome:txt("uncertain") },
+        EventRow { timestamp:txt("01.01.2027 18:36:42"), action:txt("TUN не запущен · диагностическая запись\nЭтап: проверка маршрутов\nОшибка: конфликт сетевой конфигурации\nНаблюдение: маршрут по умолчанию не подтверждён; проверены адаптер, DNS и состояние пересылки пакетов\nВосстановление исходной сети: подтверждено"),outcome:txt("error") }])));
         let group_model = ui.get_groups();
         for i in 0..group_model.row_count() {
             if let Some(mut row) = group_model.row_data(i) {
@@ -1880,6 +1933,55 @@ fn app(
                     20 => { ui.set_apps_view(1); }
                     21 => { ui.set_page(6); }
                     22 => { ui.set_page(7); }
+                    23 => {
+                        ui.set_settings_section(1);
+                        ui.set_update_source(1);
+                        ui.set_update_offer(txt("0.3.9"));
+                        ui.set_update_status(txt("Новая версия доступна"));
+                        ui.set_update_notes(txt("Синтетическое примечание об обновлении интерфейса.\nДлительное описание для проверки переноса строки."));
+                        ui.set_preview_version(txt("0.4.0"));
+                        ui.set_preview_new(true);
+                        ui.set_preview_status(txt("Доступен новый полный Rust Preview"));
+                        ui.set_preview_release_url(txt("https://github.com/FaceLime/SmartRoute/releases/tag/v0.4.0-rust-preview"));
+                        ui.set_preview_sha(txt("a".repeat(64)));
+                        ui.set_preview_size(txt("12.0 МиБ"));
+                    }
+                    24 => {
+                        ui.window().set_size(slint::LogicalSize::new(694.0,556.0));
+                        ui.set_update_busy(true);
+                        ui.set_preview_busy(true);
+                    }
+                    25 => {
+                        ui.set_update_busy(false);
+                        ui.set_preview_busy(false);
+                        ui.set_update_offer(txt(""));
+                        ui.set_update_notes(txt(""));
+                        ui.set_update_status(txt("Совместимого нового Rust-интерфейса нет"));
+                        ui.set_preview_new(false);
+                        ui.set_preview_version(txt(""));
+                        ui.set_preview_release_url(txt(""));
+                        ui.set_preview_sha(txt(""));
+                        ui.set_preview_size(txt(""));
+                        ui.set_preview_status(txt("Не удалось проверить официальные метаданные полного Rust Preview"));
+                    }
+                    26 => {
+                        ui.set_page(1);
+                        ui.set_remote_mode(true);
+                        ui.set_links(txt("https://example.invalid/subscription"));
+                    }
+                    27 => {
+                        ui.set_remote_mode(false);
+                        ui.set_links(txt("vless://…\nss://…\nhy2://…"));
+                        ui.set_import_expanded(true);
+                    }
+                    28 => {
+                        ui.set_import_expanded(false);
+                        assert_eq!(ui.get_links().as_str(), "vless://…\nss://…\nhy2://…");
+                        ui.set_page(7);
+                        assert_eq!(ui.get_settings_section(), 1);
+                        assert_eq!(ui.get_update_source(), 1);
+                    }
+                    29 => { ui.set_page(6); }
                     _ => { let _ = slint::quit_event_loop(); }
                 }
             }

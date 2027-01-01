@@ -223,21 +223,25 @@ component EventStatus inherits Rectangle {
 }
 component JournalRow inherits Rectangle {
     in property <EventRow> entry;
+    in property <bool> single-row: self.width >= 650px && root.entry.action.character-count <= 150;
     min-width: 260px; preferred-width: 750px; max-width: 1140px;
-    min-height: self.width >= 650px ? 37px : 52px;
+    min-height: root.single-row ? 37px : 52px;
     vertical-stretch: 0;
     background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 6px;
-    if root.width >= 650px : HorizontalLayout { padding: 6px; spacing: 9px;
-        Text { text: root.entry.timestamp; color: #a4b7ca; font-size: 11px; width: 175px; wrap: word-wrap; vertical-alignment: center; }
-        Text { text: root.entry.action; color: #edf5fd; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-        EventStatus { outcome: root.entry.outcome; }
-    }
-    if root.width < 650px : VerticalLayout { padding: 6px; spacing: 3px;
-        HorizontalLayout { spacing: 6px;
+    // Unconditional layout is important for the older Slint layout edition:
+    // a Rectangle ignores standalone conditional children when deriving its
+    // preferred size. Let the text/layout grow, never set a fixed row height.
+    VerticalLayout { padding: 6px; spacing: 3px; alignment: start;
+        if root.single-row : HorizontalLayout { spacing: 9px;
+            Text { text: root.entry.timestamp; color: #a4b7ca; font-size: 11px; width: 175px; wrap: word-wrap; vertical-alignment: center; }
+            Text { text: root.entry.action; color: #edf5fd; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+            EventStatus { outcome: root.entry.outcome; }
+        }
+        if !root.single-row : HorizontalLayout { spacing: 6px;
             Text { text: root.entry.timestamp; color: #a4b7ca; font-size: 11px; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
             EventStatus { outcome: root.entry.outcome; }
         }
-        Text { text: root.entry.action; color: #edf5fd; font-size: 12px; wrap: word-wrap; }
+        if !root.single-row : Text { text: root.entry.action; color: #edf5fd; font-size: 12px; wrap: word-wrap; vertical-alignment: top; }
     }
 }
 export component AppWindow inherits Window {
@@ -250,6 +254,7 @@ export component AppWindow inherits Window {
     in property <int> subscriptions; in property <int> available-nodes; in property <int> count-nodes; in property <int> mihomo; in property <int> xray; in property <int> count-groups;
     in property <[SubscriptionRow]> subs;
     in-out property <bool> remote-mode: false;
+    in-out property <bool> import-expanded: false;
     in property <[NodeRow]> nodes; in property <[GroupRow]> groups;
     in-out property <bool> auto-recover:true;
     in-out property <bool> quad9: false; in-out property <bool> hybrid: true; in property <bool> tun-active: false; in property <bool> tun-pending: false;
@@ -269,6 +274,17 @@ export component AppWindow inherits Window {
     in-out property <bool> auto-check; in-out property <int> active-secs; in-out property <int> reserve-secs; in-out property <int> timeout-secs; in-out property <int> cooldown-secs; in-out property <int> error-limit; in-out property <int> success-limit;
     in property <[RuleRow]> rules; in-out property <string> rule-kind: "DOMAIN-SUFFIX"; in-out property <string> rule-value; in-out property <string> rule-group: "default"; in-out property <bool> direct-rule: false;
     in property <bool> update-busy; in property <string> update-offer; in property <string> update-notes; in property <string> update-status; callback check-update(); callback apply-update(string,int);
+    // Session-local selection; navigating between settings pages preserves
+    // both the active subsection and the download-source preference.
+    in-out property <int> settings-section: 0;
+    in-out property <int> update-source: 0;
+    in property <bool> preview-busy;
+    in property <bool> preview-new;
+    in property <string> preview-version;
+    in property <string> preview-status;
+    in property <string> preview-release-url;
+    in property <string> preview-sha;
+    in property <string> preview-size;
     callback auto-refresh(string,bool);
     callback save-settings(); callback save-tun-options(); callback edit-group(string,int,string,bool,bool); callback add-rule(string,string,string,bool); callback remove-rule(string);
     callback scan-apps(); callback choose-app(string,int); callback confirm-app(bool); callback history(); callback export-diagnostics(); callback import-history(string); callback recover(); callback check-all();
@@ -298,7 +314,7 @@ export component AppWindow inherits Window {
             }
         }
         VerticalLayout { padding: 18px; spacing: 10px;
-            Text { text: root.page == 0 ? "Обзор" : root.page == 1 ? "Подписки" : root.page == 2 ? "Серверы" : root.page == 3 ? "Маршрутизация" : root.page == 5 ? "Приложения" : root.page == 6 ? "Журнал" : root.page == 7 ? "Настройки" : root.page == 8 ? "Тест сервисов" : "Данные и перенос"; color: #edf5fd; font-size: 26px; font-weight: 750; }
+            Text { text: root.page == 0 ? "Обзор" : root.page == 1 ? "Подписки" : root.page == 2 ? "Серверы" : root.page == 3 ? "Маршрутизация" : root.page == 5 ? "Приложения" : root.page == 6 ? "Журнал" : root.page == 7 ? (root.settings-section == 1 ? "Обновления" : "Настройки") : root.page == 8 ? "Тест сервисов" : "Данные и перенос"; color: #edf5fd; font-size: 26px; font-weight: 750; }
             Rectangle { min-height: 56px; vertical-stretch: 0; background: root.tun-active ? #132e2d : #1d252c; border-radius: 10px; border-width: 1px; border-color: root.tun-active ? #296b58 : #465363;
                 VerticalLayout { padding: 9px; Text { text: root.tun-active ? "TUN активен · системные маршруты проверены" : "Нативная сборка в разработке · TUN не активен"; font-weight: 650; color: root.tun-active ? #84e2c1 : #a4b7ca; font-size: 13px; wrap: word-wrap; } Text { text: root.status; color: #a4b7ca; font-size: 11px; wrap: word-wrap; } }
             }
@@ -314,18 +330,36 @@ export component AppWindow inherits Window {
                         Button { text: root.tun-active ? "Отключить TUN / DNS" : "Подключить TUN / DNS"; primary: true; enabled: root.ready && !root.busy && !root.tun-pending; clicked => {if root.tun-active {root.toggle-core();}else{root.prepare-tun();}} }
                     }
                 }
-                HorizontalLayout { spacing: 8px; Button { text: "Тест сервисов"; clicked => { root.page = 8; } } Button { text: "Настройки ядра"; clicked => { root.page = 7; } } }
+                HorizontalLayout { spacing: 8px; Button { text: "Тест сервисов"; clicked => { root.page = 8; } } Button { text: "Настройки ядра"; clicked => { root.settings-section = 0; root.page = 7; } } }
                 HorizontalLayout {spacing:8px; Text {text:root.core-checked ? (root.mihomo-installed ? "Mihomo ✓" : "Mihomo не установлен") : "Mihomo: проверяется"; color:root.mihomo-installed ? #84e2c1 : #a4b7ca; wrap: word-wrap;} Text {text:root.core-checked ? (root.xray-installed ? "Xray ✓" : "Xray не установлен") : "Xray: проверяется";color:root.xray-installed ? #84e2c1 : #a4b7ca; wrap: word-wrap;} }
                 if root.tun-pending : HorizontalLayout { spacing: 8px; Button { text: "Принять предупреждения и включить"; primary: true; enabled: !root.busy; clicked => { root.confirm-tun(); } } Button { text: "Отмена"; enabled: !root.busy; clicked => { root.cancel-tun(); } } }
                 if root.readiness != "" : Rectangle { background: #141f2e; border-radius: 8px; VerticalLayout { padding: 10px; spacing: 5px; Text { text: "Последняя проверка Windows"; color: #edf5fd; font-weight: 650; } Text { text: root.readiness; color: #a4b7ca; wrap: word-wrap; } } }
             }}
             if root.page == 1 : PageScroll { vertical-stretch: 1; max-width: 950px; VerticalLayout { spacing: 8px; alignment: start; padding-right: 7px;
-                Text { text: "Импорт URI / Base64"; color: #edf5fd; font-size: 18px; font-weight: 650; }
-                LineEdit { text <=> root.subscription-name; placeholder-text: "Название подписки"; }
-                CheckBox { text: "Загрузить HTTPS-подписку"; checked <=> root.remote-mode; enabled: root.ready && !root.busy && !root.running && !root.tun-pending; }
-                TextEdit { text <=> root.links; enabled: root.ready; height: 120px; }
-                Text { text: "Неподдерживаемые параметры не удаляются из узлов. Отклонённые записи можно пропустить только по явному подтверждению."; color: #a4b7ca; wrap: word-wrap; font-size: 12px; }
-                HorizontalLayout { spacing: 8px; Button { text: "Проверить"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending && root.links != ""; clicked => { if root.remote-mode { root.fetch-subscription(root.links); } else { root.preview-import(root.links); } } } Button { text: root.import-partial ? "Сохранить принятые узлы" : "Сохранить"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending && root.import-ready && (!root.import-partial || root.accept-partial) && root.links != ""; primary: true; clicked => { root.save-import(root.subscription-name,root.links); } } }
+                Text { text: "Добавить подписку или сервер"; color: #edf5fd; font-size: 18px; font-weight: 650; wrap: word-wrap; }
+                LineEdit { text <=> root.subscription-name; placeholder-text: "Название подписки / сервера"; }
+                HorizontalLayout { spacing: 7px;
+                    CheckBox { text: "HTTPS-ссылка на подписку"; checked <=> root.remote-mode; enabled: root.ready && !root.busy && !root.running && !root.tun-pending; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: root.import-expanded ? "Свернуть поле" : "Развернуть поле"; clicked => { root.import-expanded = !root.import-expanded; } }
+                }
+                // One editable multiline buffer for both modes: even if a
+                // user switches modes or collapses the field, pasted lists
+                // and encoded data stay intact, with scrolling available.
+                TextEdit {
+                    text <=> root.links;
+                    enabled: root.ready;
+                    height: root.import-expanded ? 122px : root.remote-mode ? 47px : 66px;
+                    placeholder-text: root.remote-mode ? "https://example.invalid/subscription" : "vless://…\nss://… или Base64-список";
+                }
+                if root.remote-mode : Text { text: "Адрес HTTPS-подписки: https://example.invalid/subscription — условный пример."; color: #a4b7ca; wrap: word-wrap; font-size: 11px; }
+                if !root.remote-mode : VerticalLayout { spacing: 3px;
+                    Text { text: "URI: vless://…  vmess://…  ss://…  trojan://…  hysteria2://…"; color: #a4b7ca; wrap: word-wrap; font-size: 11px; }
+                    Text { text: "Также hy2://… · tuic://… · anytls://… · socks5://… · http(s)://… . Несколько URI — по строке; Base64 — целиком."; color: #a4b7ca; wrap: word-wrap; font-size: 11px; }
+                }
+                if root.running : Text { text: "Ввод можно подготовить сейчас; проверка и сохранение доступны при остановленном ядре."; color: #f3c477; wrap: word-wrap; font-size: 11px; }
+                Text { text: "Неподдерживаемые параметры не удаляются. Пропуск отклонённых записей требует подтверждения."; color: #a4b7ca; wrap: word-wrap; font-size: 11px; }
+                HorizontalLayout { spacing: 8px; Button { text: root.remote-mode ? "Проверить ссылку" : "Проверить список"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending && root.links != ""; clicked => { if root.remote-mode { root.fetch-subscription(root.links); } else { root.preview-import(root.links); } } } Button { text: root.import-partial ? "Сохранить принятые узлы" : "Сохранить"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending && root.import-ready && (!root.import-partial || root.accept-partial) && root.links != ""; primary: true; clicked => { root.save-import(root.subscription-name,root.links); } } }
                 if root.import-partial : CheckBox {text:"Подтверждаю пропуск отклонённых записей";checked <=> root.accept-partial;}
                 VerticalLayout { spacing: 5px; alignment: start; for s in root.subs : Rectangle { min-height: 100px; background: #141f2e; border-radius: 6px; VerticalLayout { padding: 8px; spacing: 5px; Text { text: s.name; color: #edf5fd; wrap: word-wrap; font-weight: 600; } Text {text:s.summary;color:#a4b7ca;font-size:12px;wrap:word-wrap;} HorizontalLayout { spacing: 6px; CheckBox {text:"Авто";checked:s.auto-refresh;enabled:s.remote && root.ready && !root.busy && !root.tun-pending;toggled=>{root.auto-refresh(s.id,self.checked);}} Button { text: "Обновить"; enabled: s.remote && !root.busy && !root.running && !root.tun-pending; clicked => { root.refresh-subscription(s.id); } } Button { text: "Удалить"; enabled: !root.busy && !root.running && !root.tun-pending; clicked => { root.remove-subscription(s.id); } } } } } }
             }}
@@ -422,7 +456,12 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            if root.page == 7 : PageScroll { vertical-stretch: 1; max-width: 920px;
+            if root.page == 7 : VerticalLayout { spacing: 7px; max-width: 920px;
+                HorizontalLayout { spacing: 7px; alignment: start;
+                    Button { text: "Основные"; width: 132px; primary: root.settings-section == 0; clicked => { root.settings-section = 0; } }
+                    Button { text: root.update-offer != "" || root.preview-new ? "Обновления ●" : "Обновления"; width: 148px; primary: root.settings-section == 1; clicked => { root.settings-section = 1; } }
+                }
+                if root.settings-section == 0 : PageScroll { vertical-stretch: 1; max-width: 920px;
                 VerticalLayout { alignment: start; spacing: 8px; padding-right: 7px;
                     Rectangle { background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 9px; vertical-stretch: 0;
                         VerticalLayout { padding: 12px; spacing: 8px;
@@ -441,21 +480,6 @@ export component AppWindow inherits Window {
                             }
                             CheckBox { text: "Восстанавливать TUN при безопасном сетевом сбое"; checked <=> root.auto-recover; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; toggled => { root.save-tun-options(); } }
                             HorizontalLayout { alignment: start; Button { text: "Проверить Windows"; width: 180px; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; clicked => { root.check-windows(); root.page = 0; } } }
-                        }
-                    }
-                    Rectangle { background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 9px; vertical-stretch: 0;
-                        VerticalLayout { padding: 12px; spacing: 8px;
-                            Text { text: "Обновление интерфейса"; color: #edf5fd; font-size: 17px; font-weight: 650; }
-                            Text { text: "Совместимые обновления интерфейса устанавливаются отдельно от владельца сессии и сетевых ядер. Новая версия владельца или ядер требует отдельного перезапуска."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
-                            HorizontalLayout { spacing: 7px; alignment: start;
-                                Button { text: "Проверить обновления"; width: 172px; enabled: root.ready && !root.update-busy; clicked => { root.check-update(); } }
-                                source-box := ComboBox { width: 200px; model: ["GitHub (официальный)","Авто + gh-proxy","gh-proxy.com"]; current-index: 0; }
-                            }
-                            if root.update-offer != "" : HorizontalLayout { alignment: start;
-                                Button { text: "Установить " + root.update-offer; enabled: root.ready && !root.busy && !root.tun-pending && !root.update-busy && root.update-offer != ""; clicked => { root.apply-update(root.update-offer,source-box.current-index); } }
-                            }
-                            if root.update-status != "" : Text { text: root.update-status; color: #84e2c1; wrap: word-wrap; font-size: 12px; }
-                            if root.update-notes != "" : Text { text: root.update-notes; color: #a4b7ca; wrap: word-wrap; font-size: 12px; }
                         }
                     }
                     Rectangle { background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 9px; vertical-stretch: 0;
@@ -510,6 +534,80 @@ export component AppWindow inherits Window {
                                         Button { text: "Удалить"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; clicked => { root.remove-rule(rule.id); } }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+                if root.settings-section == 1 : PageScroll { vertical-stretch: 1; max-width: 920px;
+                    VerticalLayout { alignment: start; spacing: 8px; padding-right: 7px;
+                        HorizontalLayout { spacing: 8px;
+                            Rectangle { min-height: 84px; background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 9px;
+                                VerticalLayout { padding: 11px; spacing: 4px;
+                                    Text { text: "Текущая версия"; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+                                    Text { text: root.version-label; color: #edf5fd; font-size: 23px; font-weight: 750; wrap: word-wrap; }
+                                    Text { text: "Rust · интерфейс"; color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
+                                }
+                            }
+                            Rectangle { min-height: 84px; background: #141f2e; border-width: 1px; border-color: root.update-offer != "" ? #296b58 : #293d51; border-radius: 9px;
+                                VerticalLayout { padding: 11px; spacing: 4px;
+                                    Text { text: "Совместимая версия"; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+                                    Text { text: root.update-offer != "" ? root.update-offer : root.update-busy ? "Проверка…" : root.update-status == "" ? "Не проверена" : root.update-status == "Совместимого нового Rust-интерфейса нет" ? "Нет совместимых" : "—"; color: root.update-offer != "" ? #84e2c1 : #a4b7ca; font-size: 20px; font-weight: 700; wrap: word-wrap; }
+                                    Text { text: "Только интерфейс"; color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
+                                }
+                            }
+                        }
+                        Rectangle { background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 9px; vertical-stretch: 0;
+                            VerticalLayout { padding: 12px; spacing: 8px;
+                                Text { text: "Проверка и установка"; color: #edf5fd; font-size: 17px; font-weight: 650; }
+                                Text { text: root.update-busy ? (root.update-offer == "" ? "Проверяются официальные метаданные GitHub…" : "Проверяется и подготавливается файл интерфейса…") : root.update-status == "" ? "Нажмите «Проверить обновления»." : root.update-status; color: root.update-busy ? #f3c477 : root.update-status == "Новая версия доступна" ? #84e2c1 : root.update-status == "" || root.update-status == "Совместимого нового Rust-интерфейса нет" ? #a4b7ca : #f3c477; font-size: 13px; wrap: word-wrap; }
+                                Text { text: "Загрузка: " + (root.update-source == 1 ? "GitHub с резервным зеркалом" : root.update-source == 2 ? "gh-proxy.com" : "официальный GitHub"); color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
+                                HorizontalLayout { spacing: 8px;
+                                    Button { text: "Проверить обновления"; enabled: root.ready && !root.update-busy && !root.preview-busy; clicked => { root.check-update(); } }
+                                    Button { text: root.update-offer != "" ? "Установить " + root.update-offer : "Установить"; primary: true; enabled: root.ready && !root.busy && !root.tun-pending && !root.update-busy && !root.preview-busy && root.update-offer != ""; clicked => { root.apply-update(root.update-offer,root.update-source); } }
+                                }
+                                if root.update-offer != "" && (root.busy || root.tun-pending) : Text { text: "Завершите текущую команду, чтобы установить обновление."; color: #f3c477; font-size: 12px; wrap: word-wrap; }
+                            }
+                        }
+                        Rectangle { background: #141f2e; border-width: 1px; border-color: root.preview-new ? #296b58 : #293d51; border-radius: 9px; vertical-stretch: 0;
+                            VerticalLayout { padding: 12px; spacing: 7px;
+                                HorizontalLayout { spacing: 8px;
+                                    Text { text: "Полный Rust Preview"; color: #edf5fd; font-size: 17px; font-weight: 650; wrap: word-wrap; horizontal-stretch: 1; }
+                                    if root.preview-version != "" : Text { text: root.preview-version; color: root.preview-new ? #84e2c1 : #a4b7ca; font-size: 18px; font-weight: 750; wrap: word-wrap; }
+                                }
+                                Text { text: root.preview-busy ? "Проверяется список официальных релизов GitHub…" : root.preview-status == "" ? "Ещё не проверялся." : root.preview-status; color: root.preview-busy ? #f3c477 : root.preview-version != "" ? (root.preview-new ? #84e2c1 : #a4b7ca) : root.preview-status == "" ? #a4b7ca : #f3c477; font-size: 12px; wrap: word-wrap; }
+                                Text { text: "Отдельный портативный ZIP с владельцем сессии и интерфейсом. Сравнение — с версией текущего интерфейса. Автоматическая установка полного пакета не выполняется."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+                                if root.preview-release-url != "" : VerticalLayout { spacing: 4px;
+                                    Text { text: "Официальная страница релиза · " + root.preview-size; color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
+                                    LineEdit { text: root.preview-release-url; read-only: true; }
+                                    Text { text: "SHA-256 архива по метаданным GitHub"; color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
+                                    LineEdit { text: root.preview-sha; read-only: true; }
+                                    Text { text: "Скопируйте ссылку при необходимости. Замена полного пакета может потребовать отдельного перезапуска и отключения TUN."; color: #f3c477; font-size: 11px; wrap: word-wrap; }
+                                }
+                            }
+                        }
+                        Rectangle { background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 9px; vertical-stretch: 0;
+                            VerticalLayout { padding: 12px; spacing: 8px;
+                                Text { text: "Источник загрузки"; color: #edf5fd; font-size: 17px; font-weight: 650; }
+                                HorizontalLayout { alignment: start;
+                                    ComboBox { width: 238px; model: ["GitHub (официальный)","Авто: GitHub → зеркало","Зеркало gh-proxy.com"]; current-index: root.update-source; enabled: !root.update-busy && !root.preview-busy; selected => { root.update-source = self.current-index; } }
+                                }
+                                Text { text: "Метаданные версии и SHA-256 всегда получаются по HTTPS с официального GitHub. Зеркало используется только для скачивания файла интерфейса; SHA-256 проверяется независимо от источника."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+                            }
+                        }
+                        if root.update-offer != "" && root.update-notes != "" : Rectangle { background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 9px; vertical-stretch: 0;
+                            VerticalLayout { padding: 12px; spacing: 7px;
+                                Text { text: "Что нового · " + root.update-offer; color: #edf5fd; font-size: 17px; font-weight: 650; wrap: word-wrap; }
+                                Text { text: root.update-notes; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+                            }
+                        }
+                        Rectangle { background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 9px; vertical-stretch: 0;
+                            VerticalLayout { padding: 12px; spacing: 7px;
+                                Text { text: "Типы обновлений"; color: #edf5fd; font-size: 17px; font-weight: 650; }
+                                Text { text: "Интерфейс Rust · совместимая замена"; color: #84e2c1; font-size: 13px; font-weight: 650; wrap: word-wrap; }
+                                Text { text: root.tun-active ? "TUN активен. Проверка, загрузка и совместимая замена интерфейса не требуют остановки VPN." : "Проверка, загрузка и совместимая замена интерфейса не требуют перезапуска сетевых ядер."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+                                Text { text: "Владелец сессии и сетевые ядра · отдельно"; color: #f3c477; font-size: 13px; font-weight: 650; wrap: word-wrap; }
+                                Text { text: "Эта вкладка не обновляет владельца сессии, Mihomo или Xray. Новая версия владельца либо ядра может потребовать отдельного перезапуска приложения и разрыва подключения. Отсутствие совместимой версии здесь не означает отсутствие полного нового релиза."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
                             }
                         }
                     }

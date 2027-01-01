@@ -347,6 +347,205 @@ pub fn discover(current: Version) -> Result<Option<Offer>> {
         _ => Err(Error::Io),
     }
 }
+// Full portable Rust preview releases are NOT compatible UI updates.  Keep
+// their discovery/type separate so the ZIP can never enter stage(), activate()
+// or an owner handoff.  The notification exposes only a canonical release page
+// and the digest from GitHub metadata; the ZIP is never downloaded here.
+const PREVIEW_PAGE_SIZE: usize = 50;
+const PREVIEW_MAX_PAGES: usize = 3;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewOffer {
+    version: Version,
+    size: u64,
+    sha: String,
+    release_page: String,
+}
+impl PreviewOffer {
+    pub fn version(&self) -> Version {
+        self.version
+    }
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+    pub fn sha256(&self) -> &str {
+        &self.sha
+    }
+    pub fn release_page(&self) -> &str {
+        &self.release_page
+    }
+}
+fn preview_tag(version: Version) -> String {
+    format!("v{version}-rust-preview")
+}
+fn preview_zip_name(version: Version, arch: &str) -> String {
+    format!("SmartRoute-Rust-{version}-Preview-Windows-{arch}.zip")
+}
+fn merge_preview(best: &mut Option<PreviewOffer>, candidate: PreviewOffer) -> Result<()> {
+    if let Some(old) = best.as_ref() {
+        if old.version == candidate.version && old != &candidate {
+            return Err(Error::Conflict);
+        }
+        if old.version >= candidate.version {
+            return Ok(());
+        }
+    }
+    *best = Some(candidate);
+    Ok(())
+}
+fn parse_preview_page(raw: &[u8], arch: &str) -> Result<(usize, Option<PreviewOffer>)> {
+    if raw.len() > MAX_META {
+        return Err(Error::Limit);
+    }
+    let releases: Vec<serde_json::Value> =
+        serde_json::from_slice(raw).map_err(|_| Error::Invalid)?;
+    if releases.len() > PREVIEW_PAGE_SIZE {
+        return Err(Error::Limit);
+    }
+    let count = releases.len();
+    let mut best = None;
+    for release in releases {
+        let Some(tag) = release.get("tag_name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(number) = tag.strip_prefix('v').and_then(|x| x.strip_suffix("-rust-preview")) else {
+            continue;
+        };
+        let Ok(version) = Version::parse(number) else {
+            continue;
+        };
+        if tag != preview_tag(version)
+            || release.get("draft").and_then(|v| v.as_bool()) != Some(false)
+            || release.get("prerelease").and_then(|v| v.as_bool()) != Some(true)
+        {
+            continue;
+        }
+        let assets = release.get("assets").and_then(|v| v.as_array()).ok_or(Error::Invalid)?;
+        if assets.len() > 128 {
+            return Err(Error::Limit);
+        }
+        let name = preview_zip_name(version, arch);
+        let mut matches = assets.iter().filter(|asset| {
+            asset.get("name").and_then(|v| v.as_str()) == Some(name.as_str())
+        });
+        let Some(asset) = matches.next() else {
+            // A preview without the exact package for our architecture is
+            // not an available portable update for this machine.
+            continue;
+        };
+        if matches.next().is_some() {
+            return Err(Error::Invalid);
+        }
+        let expected_url = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
+        let release_page = format!("https://github.com/{REPO}/releases/tag/{tag}");
+        if asset.get("browser_download_url").and_then(|v| v.as_str()) != Some(expected_url.as_str())
+            || release.get("html_url").and_then(|v| v.as_str()) != Some(release_page.as_str())
+            || asset.get("state").and_then(|v| v.as_str()) != Some("uploaded")
+        {
+            return Err(Error::Insecure);
+        }
+        let size = asset.get("size").and_then(|v| v.as_u64())
+            .filter(|n| *n > 0 && *n <= MAX_BINARY as u64).ok_or(Error::Limit)?;
+        let sha = asset.get("digest").and_then(|v| v.as_str())
+            .and_then(|v| v.strip_prefix("sha256:"))
+            .filter(|v| hex_digest(v)).ok_or(Error::Insecure)?.to_owned();
+        merge_preview(&mut best, PreviewOffer { version, size, sha, release_page })?;
+    }
+    Ok((count, best))
+}
+/// Official HTTPS metadata only, no redirect, no mirror and no installation.
+/// Bound pages, bytes and time.  An incomplete list is an error, not "none".
+pub fn discover_preview() -> Result<Option<PreviewOffer>> {
+    let arch = architecture()?;
+    let c = Client::builder()
+        .user_agent("SmartRoute-native-updater/1")
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(20))
+        .redirect(Policy::none())
+        .build().map_err(|_| Error::Io)?;
+    let mut best = None;
+    for page in 1..=PREVIEW_MAX_PAGES {
+        let url = format!("https://api.github.com/repos/{REPO}/releases?per_page={PREVIEW_PAGE_SIZE}&page={page}");
+        let r = c.get(url).header("Accept", "application/vnd.github+json").send()
+            .map_err(|_| Error::Io)?;
+        if !r.status().is_success() {
+            return Err(Error::Io);
+        }
+        // Never follow URLs supplied by a Link header: construct the next
+        // official API URL ourselves. Presence of rel=next only signals that
+        // this metadata list has another page.
+        let has_next = r.headers().get("link").and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("rel=\"next\""));
+        let (count, offer) = parse_preview_page(&bounded_read(r, MAX_META)?, arch)?;
+        if let Some(candidate) = offer {
+            merge_preview(&mut best, candidate)?;
+        }
+        if count < PREVIEW_PAGE_SIZE && !has_next {
+            return Ok(best);
+        }
+    }
+    Err(Error::Limit)
+}
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    fn preview_fixture(version: Version, arch: &str) -> serde_json::Value {
+        let tag = preview_tag(version);
+        let name = preview_zip_name(version, arch);
+        serde_json::json!({
+            "draft": false, "prerelease": true,
+            "tag_name": tag,
+            "html_url": format!("https://github.com/{REPO}/releases/tag/{tag}"),
+            "assets": [{
+                "name": name, "state": "uploaded", "size": 1024,
+                "digest": format!("sha256:{}", "a".repeat(64)),
+                "browser_download_url": format!("https://github.com/{REPO}/releases/download/{tag}/{name}"),
+            }]
+        })
+    }
+    fn parse(rows: Vec<serde_json::Value>) -> Result<Option<PreviewOffer>> {
+        parse_preview_page(&serde_json::to_vec(&rows).unwrap(), "x64").map(|(_, v)| v)
+    }
+    #[test]
+    fn exact_preview_package_and_semver_order() {
+        let stable = serde_json::json!({"tag_name":"v9.9.9","draft":false,"prerelease":false});
+        let v = Version(0, 3, 10);
+        let o = parse(vec![preview_fixture(Version(0,3,9),"x64"), stable, preview_fixture(v,"x64")]).unwrap().unwrap();
+        assert_eq!(o.version(), v);
+        assert_eq!(o.size(), 1024);
+        assert_eq!(o.sha256(), "a".repeat(64));
+        assert_eq!(o.release_page(), "https://github.com/FaceLime/SmartRoute/releases/tag/v0.3.10-rust-preview");
+    }
+    #[test]
+    fn ignores_wrong_arch_draft_stable_and_noncanonical_version() {
+        let mut draft = preview_fixture(Version(0,3,4),"x64");
+        draft["draft"] = true.into();
+        let mut stable = preview_fixture(Version(0,3,5),"x64");
+        stable["prerelease"] = false.into();
+        let mut malformed = preview_fixture(Version(0,3,6),"x64");
+        malformed["tag_name"] = "v0.03.6-rust-preview".into();
+        assert!(parse(vec![draft, stable, malformed, preview_fixture(Version(0,3,7),"arm64")]).unwrap().is_none());
+    }
+    #[test]
+    fn rejects_untrusted_preview_metadata() {
+        let fixture = preview_fixture(Version(0,3,4),"x64");
+        for (field, bad) in [
+            ("browser_download_url", serde_json::json!("https://mirror.invalid/evil.zip")),
+            ("digest", serde_json::json!("")),
+            ("state", serde_json::json!("new")),
+            ("size", serde_json::json!(0)),
+        ] {
+            let mut d = fixture.clone();
+            d["assets"][0][field] = bad;
+            assert!(parse(vec![d]).is_err());
+        }
+        let mut evil = fixture.clone();
+        evil["html_url"] = "https://mirror.invalid/evil".into();
+        assert!(parse(vec![evil]).is_err());
+        let mut duplicate = fixture.clone();
+        duplicate["assets"].as_array_mut().unwrap().push(fixture["assets"][0].clone());
+        assert!(parse(vec![duplicate]).is_err());
+    }
+}
 fn validate_offer(offer: &Offer) -> Result<()> {
     if offer.arch != architecture()?
         || offer.url != canonical_url(offer.version, &offer.arch)

@@ -181,6 +181,7 @@ impl DiagnosticContext {
         self.elapsed_ms.is_none_or(|t|t<=3_600_000)
             && self.capture_ms.is_none_or(|t|t<=3_600_000)
             && self.readiness.as_ref().is_none_or(|r|r.blockers.len()<=13 && r.warnings.len()<=13)
+            && self.route_review.as_ref().is_none_or(|r|r.eligible_nodes<=250_000 && r.xray_resolved<=250_000 && r.unverified_groups<=100 && r.blocked_groups<=100)
             && (self.error.is_some() || self.observation.is_some() || self.elapsed_ms.is_some()
                 || self.capture_ms.is_some() || self.rollback_confirmed.is_some()
                 || self.original_stage.is_some() || self.original_error.is_some()
@@ -206,7 +207,7 @@ impl EventContext {
 }
 pub fn event_local_time(timestamp: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(timestamp).ok()
-        .map(|date|date.with_timezone(&chrono::Local).format("%d.%m.%Y %H:%M:%S").to_string())
+        .map(|date|date.with_timezone(&chrono::Local).format("%d.%m.%Y %H:%M:%S%.3f").to_string())
         .unwrap_or_else(||timestamp.to_owned())
 }
 pub struct History {
@@ -375,7 +376,7 @@ impl History {
                 && ["ok", "error", "uncertain", "cancelled"].contains(&o.as_str())
                 && t.is_finite()
             {
-                if let Some(date) = chrono::DateTime::from_timestamp(t as i64, 0) {
+                if let Some(date) = chrono::DateTime::from_timestamp_millis((t*1000.).floor() as i64) {
                     let raw=raw_context.as_deref().filter(|s|s.len()<=4096);
                     out.push(Entry {
                         timestamp: date.to_rfc3339(),

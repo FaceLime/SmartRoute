@@ -44,3 +44,7 @@ The service test keeps its selected-route authenticated HTTPS request, TLS verif
 ## Startup diagnostics
 
 The portable journal preserves bounded typed error, preparation stage, capture observation, operation and capture-wait duration, readiness categories, route-review counts, and confirmed rollback or recovery scheduling separately. Old entries remain readable without invented details. Diagnostic export includes only these categories and counts; never core stdout, IPs, credentials, adapter names, PIDs, or node identifiers. No network safety checks or activation timeouts are relaxed by the logging changes.
+
+## 0.3.3 preview: settings and import
+
+Settings separates general options from updates. Full Rust preview release availability is checked against official GitHub metadata only; manually install the full ZIP separately, because session-owner changes cannot be applied by GUI-only handoff. Subscription import uses a compact expandable multiline field with examples of supported HTTPS, URI and Base64 formats.
