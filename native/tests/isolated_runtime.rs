@@ -54,6 +54,8 @@ fn actual_cores_and_hot_selector() {
             loop {
                 match server.accept() {
                     Ok((mut s, _)) => {
+                        // Windows accepted sockets inherit the listener's nonblocking mode.
+                        s.set_nonblocking(false).unwrap();
                         s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                         let mut b = [0; 4096];
                         let _ = s.read(&mut b);
@@ -184,6 +186,9 @@ fn encrypted_shadowsocks_local_roundtrip() {
         loop {
             match fixture.accept() {
                 Ok((mut stream, _)) => {
+                    // Windows accepted sockets inherit nonblocking mode from the listener.
+                    // The accept loop is nonblocking, but this SOCKS handshake has a read timeout.
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(3)))
                         .unwrap();
