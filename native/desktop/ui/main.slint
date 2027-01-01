@@ -307,7 +307,7 @@ export component AppWindow inherits Window {
     in property <bool> preview-install-busy;
     in property <string> preview-install-status;
     in-out property <bool> preview-confirm;
-    out property <bool> preview-can-install: root.preview-supported && root.preview-new && root.ready && !root.busy && !root.running && !root.tun-active && !root.tun-pending && !root.update-busy && !root.preview-busy && !root.preview-install-busy && root.preview-confirm;
+    out property <bool> preview-can-install: root.preview-supported && root.preview-new && !root.admin && root.ready && !root.busy && !root.running && !root.tun-active && !root.tun-pending && !root.update-busy && !root.preview-busy && !root.preview-install-busy && root.preview-confirm;
     callback install-preview();
     callback auto-refresh(string,bool);
     callback save-settings(); callback save-tun-options(); callback edit-group(string,int,string,bool,bool); callback add-rule(string,string,string,bool); callback remove-rule(string);
@@ -617,9 +617,10 @@ export component AppWindow inherits Window {
                                 }
                                 if root.preview-new && !root.preview-supported : Text { text: "Владелец сессии не поддерживает полную установку. Скопируйте ссылку на релиз и обновите вручную один раз."; color: #f3c477; font-size: 12px; wrap: word-wrap; }
                                 if root.preview-new && root.preview-supported && !root.preview-install-busy : VerticalLayout { spacing: 6px;
+                                    if root.admin : Text { text: "Для полного обновления остановите TUN, закройте SmartRoute и запустите без прав администратора."; color: #f3c477; font-size: 12px; wrap: word-wrap; }
                                     if root.running || root.tun-active || root.tun-pending : Text { text: "Остановите TUN и ядра перед полной установкой."; color: #f3c477; font-size: 12px; wrap: word-wrap; }
                                     Text { text: "Приложение завершится и откроется снова. При ошибке проверки запуска предыдущие файлы восстанавливаются."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
-                                    CheckBox { text: "Подтверждаю полное обновление и перезапуск"; checked <=> root.preview-confirm; enabled: root.ready && !root.running && !root.tun-active && !root.tun-pending && !root.busy && !root.preview-busy && !root.update-busy; }
+                                    CheckBox { text: "Подтверждаю полное обновление и перезапуск"; checked <=> root.preview-confirm; enabled: root.ready && !root.admin && !root.running && !root.tun-active && !root.tun-pending && !root.busy && !root.preview-busy && !root.update-busy; }
                                     Button { text: "Скачать и установить полное обновление"; primary: true; enabled: root.preview-can-install; clicked => {root.install-preview();} }
                                 }
                                 if root.preview-install-status != "" : Text { text: root.preview-install-status; color: #f3c477; font-size: 12px; wrap: word-wrap; }

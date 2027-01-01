@@ -2177,6 +2177,9 @@ fn app(
                         ui.set_running(false);
                         ui.set_tun_active(false);
                         assert!(ui.get_preview_can_install());
+                        ui.set_admin(true);
+                        assert!(!ui.get_preview_can_install());
+                        ui.set_admin(false);
                         ui.set_preview_confirm(false);
                         assert!(!ui.get_preview_can_install());
                         ui.set_preview_confirm(true);

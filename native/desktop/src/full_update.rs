@@ -159,6 +159,7 @@ pub fn helper(exe:&Path,smoke:bool)->Result<()>{
     let root=full::stage_root(exe)?;
     let stage=exe.parent().ok_or(Error::Invalid)?;
     if smoke&&!full::smoke_root(&root){return Err(Error::Insecure)}
+    if !smoke&&smartroute_native::elevation::elevated().unwrap_or(true){return Err(Error::Access)}
     let mut input=std::io::stdin().lock();
     let hello=line(&mut input)?;
     let fields=hello.split(' ').collect::<Vec<_>>();

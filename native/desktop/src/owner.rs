@@ -410,6 +410,10 @@ pub fn run(
                     });
                 }
                 Request::ApplyPreview(version,sha)=>{
+                    if !full_update_token_allowed(smartroute_native::elevation::elevated()){
+                        peer.send(Response::Event(Event::PreviewInstallStatus(false,"Для полного обновления закройте SmartRoute после остановки TUN и запустите обычным способом, без прав администратора".into())))?;
+                        continue
+                    }
                     if full_busy || update_busy || refresh_busy ||model.busy||model.running||model.tun||model.pending
                         || version<=selected.as_ref().map(VerifiedUi::version).unwrap_or(VERSION)
                     {
@@ -447,6 +451,14 @@ pub fn run(
         return h.authorize()
     }
     result
+}
+fn full_update_token_allowed(elevated:Result<bool>)->bool{matches!(elevated,Ok(false))}
+#[cfg(test)]
+#[test]
+fn full_update_rejects_elevated_or_unknown_token(){
+    assert!(full_update_token_allowed(Ok(false)));
+    assert!(!full_update_token_allowed(Ok(true)));
+    assert!(!full_update_token_allowed(Err(Error::Access)));
 }
 // The gate is queued behind every existing worker command. The worker itself
 // checks owned session, pending plan, auto-recovery and on-disk recovery marker.

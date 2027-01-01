@@ -1,14 +1,14 @@
 name: Validate native Rust migration
 on:
   push:
-    branches: [rust-migration]
+    branches: [rust-migration, rust-full-updater-035]
     paths:
       - native/**
       - .github/workflows/rust-migration.yml
 permissions:
   contents: read
 concurrency:
-  group: smartroute-rust-migration
+  group: smartroute-rust-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   backend:
