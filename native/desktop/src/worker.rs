@@ -281,7 +281,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                                 );
                                 if let Some(h) = history.as_ref() {
                                     let _ = h.record(&g, &n, &p, smartroute_native::history::now());
-                                    let _ = h.event(Action::Probe, probe_outcome(&p));
+                                    let _ = h.event_probe(Action::Probe, probe_outcome(&p), &g, &n, &p);
                                 }
                                 measured
                                     .insert((g.clone(), n.clone()), (p.clone(), std::time::Instant::now()));
@@ -310,6 +310,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                 recovery = None;
                 last_recovery = None;
             }
+            let route_context = match &cmd { Command::Select(g,n)=>Some((g.clone(),n.clone())), _=>None };
             let action = match &cmd {
                 Command::Install(_) => Some(Action::CoreInstall),
                 Command::Start(_) => Some(Action::IsolatedStart),
@@ -595,7 +596,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                         let p = s.probe_node(&n, Duration::from_secs(u64::from(t.clamp(2, 30))));
                         if let Some(h) = history.as_ref() {
                             let _ = h.record("default", &n, &p, smartroute_native::history::now());
-                            let _ = h.event(Action::Probe, probe_outcome(&p));
+                            let _ = h.event_probe(Action::NodeProbe, probe_outcome(&p), "default", &n, &p);
                         }
                         Event::NodeProbe(n, probe_label(&p))
                     }
@@ -608,7 +609,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                         let p = s.probe_preset(&g, &n, Duration::from_secs(u64::from(t.clamp(2, 20))));
                         if let Some(h) = history.as_ref() {
                             let _ = h.record(&g, &n, &p, smartroute_native::history::now());
-                            let _ = h.event(Action::Probe, probe_outcome(&p));
+                            let _ = h.event_probe(Action::Probe, probe_outcome(&p), &g, &n, &p);
                         }
                         measured.insert(
                             (g.clone(), n.clone()),
@@ -624,14 +625,12 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                 Command::Shutdown => break,
             };
             if let (Some(h), Some(action)) = (history.as_ref(), action) {
-                let _ = h.event(
-                    action,
-                    match &event {
-                        Event::Failed(_) => Outcome::Error,
-                        Event::TunPrepared(_) => Outcome::Uncertain,
-                        _ => Outcome::Ok,
-                    },
-                );
+                let outcome = match &event {
+                    Event::Failed(_) => Outcome::Error,
+                    Event::TunPrepared(_) => Outcome::Uncertain,
+                    _ => Outcome::Ok,
+                };
+                if let Some((g,n))=route_context.as_ref(){ let _=h.event_route(action,outcome,g,n); } else { let _=h.event(action,outcome); }
             }
             if event_tx.send(event).is_err() {
                 break;
@@ -772,11 +771,11 @@ fn manual_probe_label(s: &mut CoreSession, group: &str, node: &str, web: &Probe,
             // No country error is not proof of login or service availability.
             label.push_str("\nРегиональный признак ChatGPT не подтверждён; показан HTTPS-тест.");
         }
-        if let Some(h) = history { let _ = h.event(Action::Probe, probe_outcome(&check)); }
+        if let Some(h) = history { let _ = h.event_probe(Action::ChatgptRegionProbe, probe_outcome(&check), group, node, &check); }
     }
     if group == "anthropic" {
         let api = s.probe_anthropic_api(node, Duration::from_secs(u64::from(timeout.clamp(2, 5))));
-        if let Some(h) = history { let _ = h.event(Action::AnthropicApiProbe, probe_outcome(&api)); }
+        if let Some(h) = history { let _ = h.event_probe(Action::AnthropicApiProbe, probe_outcome(&api), group, node, &api); }
         label = format!("{label} · Claude Web\nAPI (без ключа): {}", probe_label(&api));
     }
     // Only the explicit manual test performs geolocation. No IP or
@@ -800,7 +799,7 @@ fn probe_outcome(p: &Probe) -> Outcome {
         _ => Outcome::Uncertain,
     }
 }
-fn probe_label(p: &Probe) -> String {
+pub(crate) fn probe_detail(p: &Probe) -> String {
     let evidence = p.evidence();
     let label = match evidence.service_status {
         ServiceStatus::ExpectedResponse if p.http_code == Some(401) => "Ответ соответствует ожидаемому: API требует авторизацию",
@@ -825,17 +824,20 @@ fn probe_label(p: &Probe) -> String {
         }
     };
     format!(
-        "{}{}{} · {}",
+        "{}{}{}{}",
         label,
         p.http_code
             .map(|n| format!(" · HTTP {n}"))
             .unwrap_or_default(),
-        p.delay
-            .map(|v| format!(" · {} мс", v as u64))
+        p.connect_delay
+            .map(|v| format!(" · TCP+TLS {} мс", v as u64))
             .unwrap_or_default(),
-        smartroute_native::history::local_time_label()
+        p.delay
+            .map(|v| format!(" · HTTPS {} мс", v as u64))
+            .unwrap_or_default(),
     )
 }
+fn probe_label(p: &Probe) -> String { format!("{} · {}",probe_detail(p),smartroute_native::history::local_time_label()) }
 #[derive(Default)]
 struct Scheduler {
     cursor: usize,
@@ -920,14 +922,7 @@ impl Scheduler {
                 Duration::from_secs(u64::from(state.settings.timeout.min(5))),
             );
             let _ = h.record(g, &n, &p, now());
-            let _ = h.event(
-                Action::Probe,
-                if p.evidence().service_status == ServiceStatus::ExpectedResponse {
-                    Outcome::Ok
-                } else {
-                    Outcome::Uncertain
-                },
-            );
+            let _ = h.event_probe(Action::Probe, probe_outcome(&p), g, &n, &p);
             // Only recent authenticated positive alternatives qualify. Region repair never
             // uses ordinary HTTP 403, legal restrictions, CONNECT failures or DIRECT.
             let mut hist = std::collections::BTreeMap::new();
@@ -988,7 +983,7 @@ impl Scheduler {
                         if let Some(v) = state.groups.get_mut(g) {
                             v.selected = target.clone();
                         }
-                        let _ = h.event(Action::AutoSwitch, Outcome::Ok);
+                        let _ = h.event_route(Action::AutoSwitch, Outcome::Ok, g, &target);
                         return Some(Event::AutoSelected(
                             g.clone(),
                             target,

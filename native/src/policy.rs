@@ -73,6 +73,9 @@ pub struct Probe {
     pub http_code: Option<u16>,
     #[serde(default)]
     pub delay: Option<f64>,
+    /// Successful route connection establishment (CONNECT + TLS), not ICMP RTT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_delay: Option<f64>,
 }
 impl Probe {
     pub fn evidence(&self) -> Evidence {
@@ -441,6 +444,7 @@ mod tests {
             reason: Some(reason.into()),
             http_code: code,
             delay: Some(50.),
+            connect_delay: None,
         }
     }
     #[test]

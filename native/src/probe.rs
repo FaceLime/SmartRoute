@@ -8,17 +8,79 @@ use reqwest::{
     redirect::Policy,
 };
 use std::{
+    future::Future,
     io::Read,
-    sync::OnceLock,
+    pin::Pin,
+    sync::{Arc, OnceLock, atomic::{AtomicU64, Ordering}},
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 const BODY_LIMIT: usize = 16 * 1024;
+
+/// Observe reqwest's actual connector, not the loopback socket in isolation.
+/// For HTTPS via a local HTTP proxy its successful future includes CONNECT
+/// and the authenticated TLS handshake to the origin. A raw proxy CONNECT
+/// response alone may be optimistic; never call this ICMP or TCP RTT.
+/// Only a single successful connection is attributable to this fresh request.
+#[derive(Clone, Default)]
+struct ConnectTiming {
+    micros: Arc<AtomicU64>,
+    successes: Arc<AtomicU64>,
+}
+impl ConnectTiming {
+    fn record(&self, time: Duration) {
+        self.micros.store(time.as_micros().clamp(1, u64::MAX as u128) as u64, Ordering::Release);
+        self.successes.fetch_add(1, Ordering::AcqRel);
+    }
+    fn milliseconds(&self) -> Option<f64> {
+        if self.successes.load(Ordering::Acquire) != 1 { return None; }
+        let micros = self.micros.load(Ordering::Acquire);
+        (micros > 0).then_some(((micros as f64) / 1000.0).ceil())
+    }
+}
+#[derive(Clone)]
+struct TimedConnector<S> {
+    inner: S,
+    timing: ConnectTiming,
+}
+impl<S> tower::Layer<S> for ConnectTiming {
+    type Service = TimedConnector<S>;
+    fn layer(&self, inner: S) -> Self::Service {
+        TimedConnector { inner, timing: self.clone() }
+    }
+}
+impl<S, Request> tower::Service<Request> for TimedConnector<S>
+where
+    S: tower::Service<Request>,
+    S::Future: Send + 'static,
+    S::Response: 'static,
+    S::Error: 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output=Result<Self::Response,Self::Error>> + Send>>;
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(),Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+    fn call(&mut self, request: Request) -> Self::Future {
+        let started = Instant::now();
+        let response = self.inner.call(request);
+        let timing = self.timing.clone();
+        Box::pin(async move {
+            let result = response.await;
+            if result.is_ok() { timing.record(started.elapsed()); }
+            result
+        })
+    }
+}
+
 pub(crate) fn outcome(status: &str, reason: &str, delay: Option<f64>, code: Option<u16>) -> Probe {
     Probe {
         status: status.into(),
         reason: Some(reason.into()),
         http_code: code,
         delay,
+        connect_delay: None,
     }
 }
 fn visible_region_marker(body: &str) -> bool {
@@ -195,7 +257,9 @@ pub(crate) fn https(port: u16, secret: &str, target: &str, spec: &str, timeout: 
         Ok(p) => p,
         Err(_) => return outcome("error", "probe_internal_error", None, None),
     };
+    let timing = ConnectTiming::default();
     let client = match Client::builder()
+        .connector_layer(timing.clone())
         .no_proxy()
         .proxy(proxy)
         .redirect(Policy::none())
@@ -217,7 +281,7 @@ pub(crate) fn https(port: u16, secret: &str, target: &str, spec: &str, timeout: 
     {
         Ok(r) => r,
         Err(e) => {
-            return outcome(
+            let mut failure = outcome(
                 "fail",
                 if e.is_timeout() {
                     "network_timeout"
@@ -228,16 +292,20 @@ pub(crate) fn https(port: u16, secret: &str, target: &str, spec: &str, timeout: 
                 },
                 None,
                 None,
-            )
+            );
+            failure.connect_delay = timing.milliseconds();
+            return failure;
         }
     };
-    let delay = Some(started.elapsed().as_millis().max(1) as f64);
+    let delay = Some((started.elapsed().as_micros() as f64 / 1000.0).ceil().max(1.0));
     let code = response.status().as_u16();
     let explicit_redirect = response.headers().get(LOCATION).and_then(|v| v.to_str().ok())
         .is_some_and(|location| claude_region_redirect(response.url(), code, location));
     let openai_endpoint = response.url().host_str() == Some("api.openai.com") && response.url().path() == "/compliance/cookie_requirements";
     let region = explicit_redirect || (code == 403 && if openai_endpoint { openai_region_response(response) } else { region_denial(response, timeout) });
-    classify(code, region, spec, delay)
+    let mut probe = classify(code, region, spec, delay);
+    probe.connect_delay = timing.milliseconds().filter(|v| delay.is_some_and(|total| *v <= total));
+    probe
 }
 
 const GEO_BODY_LIMIT: usize = 4096;
@@ -286,6 +354,42 @@ pub(crate) fn geo_country(port: u16, secret: &str, target: &str, timeout: Durati
 mod tests {
     use super::*;
     use crate::policy::{Reachability, ServiceStatus};
+    #[test]
+    fn connector_timing_excludes_origin_response_wait() {
+        use std::{io::Write, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") && header.len() < 4096 {
+                let mut byte = [0u8;1]; socket.read_exact(&mut byte).unwrap(); header.push(byte[0]);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK").unwrap();
+        });
+        let timing = ConnectTiming::default();
+        let client = Client::builder().no_proxy().connector_layer(timing.clone())
+            .timeout(Duration::from_secs(3)).build().unwrap();
+        let start = Instant::now();
+        let result = client.get(format!("http://{addr}/")).send().unwrap();
+        let total = start.elapsed().as_secs_f64()*1000.0;
+        assert_eq!(result.status().as_u16(),200);
+        let connect = timing.milliseconds().expect("actual connector timed");
+        assert!(total >= connect + 150.0, "connector must exclude origin wait");
+        assert_eq!(result.text().unwrap(),"OK");
+        server.join().unwrap();
+    }
+    #[test]
+    fn multi_connection_time_is_unattributable() {
+        let timing=ConnectTiming::default();
+        assert_eq!(timing.milliseconds(),None);
+        timing.record(Duration::from_millis(12));
+        assert_eq!(timing.milliseconds(),Some(12.));
+        timing.record(Duration::from_millis(20));
+        assert_eq!(timing.milliseconds(),None);
+    }
     #[test]
     fn openai_requires_explicit_structured_country_error() {
         assert!(openai_region_json(br#"{"error":{"code":"unsupported_country_region_territory"}}"#));

@@ -17,7 +17,7 @@ use std::{
     thread,
     time::Duration,
 };
-pub const VERSION: Version = Version(0, 3, 1);
+pub const VERSION: Version = Version(0, 3, 2);
 const MAX_FRAME: usize = smartroute_native::state::VAULT_LIMIT + 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 pub struct Hello {

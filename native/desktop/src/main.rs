@@ -355,11 +355,20 @@ fn compact_probe(result: &str) -> String {
     let http = line.split('·').find_map(|piece| {
         piece.trim().strip_prefix("HTTP ")?.parse::<u16>().ok()
     });
+    let connect = line.split('·').find_map(|piece| {
+        piece.trim().strip_prefix("TCP+TLS ")?.strip_suffix(" мс")?.parse::<u64>().ok()
+    });
     let delay = line.split('·').find_map(|piece| {
-        piece.trim().strip_suffix(" мс")?.parse::<u64>().ok()
+        let piece=piece.trim();
+        piece.strip_prefix("HTTPS ").unwrap_or(piece).strip_suffix(" мс")?.parse::<u64>().ok()
     });
     match probe_kind(line) {
-        1 => delay.map(|d| format!("{d} мс")).unwrap_or_else(|| "Доступен".into()),
+        1 => match (connect,delay) {
+            (Some(c), Some(d)) => format!("TLS {c} · HTTPS {d} мс"),
+            (None, Some(d)) => format!("HTTPS {d} мс"),
+            (Some(c), None) => format!("TLS {c} мс"),
+            _ => "Доступен".into(),
+        },
         2 => "Регион".into(),
         3 if line.starts_with("Сетевое соединение") => "Нет связи".into(),
         3 => http.map(|h| format!("HTTP {h}")).unwrap_or_else(|| "Ошибка".into()),
@@ -375,6 +384,53 @@ fn compact_probe(result: &str) -> String {
         _ if line == "Не проверен" || line.is_empty() => "Не проверен".into(),
         _ => "Не завершён".into(),
     }
+}
+fn journal_action(entry: &smartroute_native::history::Entry, state: &State) -> String {
+    let base = match entry.action.as_str() {
+        "core_install" => "Установка сетевого ядра",
+        "isolated_start" => "Запуск ядра без TUN",
+        "tun_prepare" => "Подготовка системного подключения",
+        "tun_start" => "Включение TUN",
+        "tun_start_preflight" => "TUN: проверка готовности",
+        "tun_start_recovery_marker" => "TUN: проверка восстановления",
+        "tun_start_compile" => "TUN: создание конфигурации",
+        "tun_start_core_bootstrap" => "TUN: запуск ядра",
+        "tun_start_post_bootstrap" => "TUN: проверка адаптеров",
+        "tun_start_route_selection" => "TUN: проверка маршрутов",
+        "tun_start_enable" => "TUN: включение адаптера",
+        "tun_start_capture" => "TUN: проверка перехвата трафика",
+        "tun_start_rollback" => "TUN: откат сети",
+        "tun_stop_observation" => "TUN: изменение сети",
+        "stop" => "Остановка / восстановление сети",
+        "route_select" => "Выбор маршрута",
+        "auto_switch" => "Автоматическая смена маршрута",
+        "probe" => "Проверка сервиса",
+        "node_probe" => "Проверка узла",
+        "chatgpt_region_probe" => "ChatGPT: проверка региона",
+        "anthropic_api_probe" => "Claude API: проверка без ключа",
+        "subscription_fetch" => "Загрузка подписки",
+        "network_recovery" => "Восстановление подключения",
+        "windows_snapshot" => "Проверка сети Windows",
+        "history_import" => "Импорт истории",
+        "updater" => "Проверка / установка обновления",
+        _ => "Системное событие",
+    };
+    let Some(ctx)=entry.context.as_ref() else {
+        return if entry.action=="probe" { "Проверка (старый журнал: сервис не сохранён)".into() } else { base.into() };
+    };
+    let group = state::presets().iter().find(|p|p.0==ctx.group).map(|p|p.1.as_str()).unwrap_or("Сервис");
+    let route = match ctx.node.as_str() {
+        "DIRECT" => "DIRECT".to_owned(),
+        "REJECT" => "REJECT".to_owned(),
+        id => state.all_nodes().into_iter().find(|n|n.id==id)
+            .map(|n| n.label.chars().filter(|c|!c.is_control()).take(80).collect::<String>())
+            .filter(|s|!s.is_empty()).unwrap_or_else(||"VPN-узел (нет в подписке)".into()),
+    };
+    let mut desc = if entry.action=="node_probe" { format!("{base}: {route}") }
+        else if matches!(entry.action.as_str(),"anthropic_api_probe"|"chatgpt_region_probe") { format!("{base} · {route}") }
+        else { format!("{base}: {group} · {route}") };
+    if let Some(p)=ctx.probe.as_ref() { desc.push_str(" · ");desc.push_str(&worker::probe_detail(p)); }
+    desc
 }
 fn set_probe_result(row: &mut GroupRow, result: &str) {
     row.result = txt(result);
@@ -394,7 +450,8 @@ mod service_card_tests {
     #[test]
     fn cards_show_only_confirmed_exit_country() {
         let ok = "Ответ соответствует ожидаемому · HTTP 200 · 142 мс · 17:20:30\nВыход: FI";
-        assert_eq!(compact_probe(ok), "142 мс");
+        assert_eq!(compact_probe(ok), "HTTPS 142 мс");
+        assert_eq!(compact_probe("Ответ соответствует ожидаемому · HTTP 200 · TCP+TLS 61 мс · HTTPS 329 мс · 18:36:40"), "TLS 61 · HTTPS 329 мс");
         assert_eq!(exit_country(ok), "FI");
         assert_eq!(flag_cell("FI"), (176,99,16,11));
         assert_eq!(flag_cell("CH"), (208,143,11,11));
@@ -404,6 +461,14 @@ mod service_card_tests {
         assert_eq!(exit_country("HTTP 403\nВыход: zz"), "—");
         assert_eq!(exit_country("HTTP 403\nВыход: ZZ"), "—");
         assert_eq!(flag_cell("—"), (0,0,0,0));
+    }
+    #[test]
+    fn journal_distinguishes_new_context_from_old_generic_events() {
+        let mut entry=smartroute_native::history::Entry {timestamp:"2027-01-01T12:00:00Z".into(),action:"probe".into(),outcome:"ok".into(),context:None};
+        assert!(journal_action(&entry,&State::initial()).contains("сервис не сохранён"));
+        entry.context=Some(smartroute_native::history::EventContext {group:"ru".into(),node:"DIRECT".into(),probe:Some(smartroute_native::policy::Probe {status:"ok".into(),reason:Some("expected_http_status".into()),http_code:Some(200),delay:Some(329.),connect_delay:Some(61.)})});
+        let label=journal_action(&entry,&State::initial());
+        assert!(label.contains("Россия") && label.contains("DIRECT") && label.contains("TCP+TLS 61 мс") && label.contains("HTTPS 329 мс"));
     }
     #[test]
     fn card_status_does_not_conflate_login_with_region() {
@@ -1531,11 +1596,12 @@ fn app(
                                 }
                             }
                             Event::History(rows) => {
+                                let r = r.borrow();
                                 ui.set_entries(ModelRc::new(VecModel::from(
                                     rows.iter()
                                         .map(|v| EventRow {
-                                            timestamp: txt(&v.timestamp),
-                                            action: txt(&v.action),
+                                            timestamp: txt(smartroute_native::history::event_local_time(&v.timestamp)),
+                                            action: txt(journal_action(v, &r.state)),
                                             outcome: txt(&v.outcome),
                                         })
                                         .collect::<Vec<_>>(),
@@ -1675,7 +1741,7 @@ fn app(
     if smoke {
         // Offline UI-only fixtures: render all pages at the reported narrow
         // width, then exercise the wider, two-column service test layout.
-        ui.window().set_size(slint::LogicalSize::new(740.0, 650.0));
+        ui.window().set_size(slint::LogicalSize::new(694.0, 556.0));
         ui.set_ready(true);
         ui.set_running(true);
         ui.set_tun_active(true);
@@ -1688,6 +1754,15 @@ fn app(
             state: txt("Ответ соответствует ожидаемому · HTTP 204 · 142 мс"),
             excluded: false,
         }])));
+        ui.set_apps(ModelRc::new(VecModel::from((0..12).map(|i| AppRow {
+            id: txt(format!("demo-{i}")), name: txt(format!("Приложение {i} с длинным названием")),
+            state: txt(if i % 2 == 0 { "Путь подтверждён" } else { "Путь не подтверждён" }),
+            options: ModelRc::new(VecModel::from(vec![txt("По общим правилам"),txt("DIRECT"),txt("VPN")])),
+            selected_index: 0, available: i % 2 == 0,
+        }).collect::<Vec<_>>())));
+        ui.set_entries(ModelRc::new(VecModel::from(vec![EventRow {
+            timestamp:txt("01.01.2027 18:36:40"), action:txt("Проверка сервиса: Steam · DIRECT · HTTP 200 · TCP+TLS 61 мс · HTTPS 329 мс"), outcome:txt("ok")
+        },EventRow { timestamp:txt("01.01.2027 18:36:41"),action:txt("Проверка: Claude Web · региональное ограничение"),outcome:txt("uncertain") }])));
         let group_model = ui.get_groups();
         for i in 0..group_model.row_count() {
             if let Some(mut row) = group_model.row_data(i) {
@@ -1695,7 +1770,7 @@ fn app(
                 row.options = ModelRc::new(VecModel::from(vec![row.route.clone(), txt("DIRECT")]));
                 row.selected_index = 0;
                 let label = match i % 4 {
-                    0 => "Ответ соответствует ожидаемому · HTTP 200 · 142 мс · 17:20:30\nВыход: FI",
+                    0 => "Ответ соответствует ожидаемому · HTTP 200 · TCP+TLS 61 мс · HTTPS 329 мс · 17:20:30\nВыход: FI",
                     1 => "Требуется авторизация · HTTP 401 · 101 мс\nВыход: PL",
                     2 => "Доступ ограничен · HTTP 403 · 93 мс\nВыход: CH",
                     _ => "Региональное ограничение · HTTP 403 · 88 мс\nВыход: —",
@@ -1712,14 +1787,20 @@ fn app(
                 step.set(i+1);
                 match i {
                     0..=8 => ui.set_page(i),
-                    9 => {
-                        ui.window().set_size(slint::LogicalSize::new(1120.0, 760.0));
-                        ui.set_page(8);
-                    }
-                    10 => {
-                        ui.window().set_size(slint::LogicalSize::new(1380.0, 800.0));
-                        ui.set_page(8);
-                    }
+                    9 => { ui.set_page(8); ui.set_test_detail_index(0); }
+                    10 => { ui.set_test_detail_index(-1); ui.set_test_view(1); }
+                    11 => { ui.set_test_view(2); }
+                    12 => { assert_eq!(ui.get_test_columns(), 1); ui.set_page(5); ui.set_apps_view(1); }
+                    13 => { ui.set_apps_view(2); }
+                    14 => { assert_eq!(ui.get_app_columns(), 1); ui.set_page(8); assert_eq!(ui.get_test_view(),2); ui.set_test_view(0); }
+                    15 => { ui.window().set_size(slint::LogicalSize::new(1120.0, 760.0)); }
+                    16 => { ui.set_test_view(1); }
+                    17 => { ui.window().set_size(slint::LogicalSize::new(2048.0, 1110.0)); ui.set_test_view(0); }
+                    18 => { ui.set_test_detail_index(0); }
+                    19 => { ui.set_test_detail_index(-1); ui.set_page(5); assert_eq!(ui.get_apps_view(),2); ui.set_apps_view(0); }
+                    20 => { ui.set_apps_view(1); }
+                    21 => { ui.set_page(6); }
+                    22 => { ui.set_page(7); }
                     _ => { let _ = slint::quit_event_loop(); }
                 }
             }

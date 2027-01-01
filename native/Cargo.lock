@@ -1525,6 +1525,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2",
+ "tower",
  "url",
  "uuid",
  "windows-sys 0.61.2",

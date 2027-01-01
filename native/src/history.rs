@@ -63,6 +63,7 @@ fn valid(g: &str, n: &str, p: &Probe) -> bool {
             .is_some_and(|r| REASONS.contains(&r.as_str()))
         && p.delay
             .is_none_or(|d| d.is_finite() && (0.0..=120000.0).contains(&d))
+        && p.connect_delay.is_none_or(|d| d.is_finite() && (0.0..=120000.0).contains(&d) && p.delay.is_none_or(|total| d <= total))
         && p.http_code.is_none_or(|c| (100..=599).contains(&c))
 }
 #[derive(Clone, Copy, Serialize)]
@@ -85,6 +86,8 @@ pub enum Action {
     Stop,
     RouteSelect,
     Probe,
+    NodeProbe,
+    ChatgptRegionProbe,
     AnthropicApiProbe,
     SubscriptionFetch,
     NetworkRecovery,
@@ -109,6 +112,30 @@ pub struct Entry {
     pub timestamp: String,
     pub action: String,
     pub outcome: String,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub context: Option<EventContext>,
+}
+/// Local journal context uses validated service and node identifiers. It is
+/// resolved into node labels only in the local UI, never in diagnostic export.
+#[derive(Clone, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventContext {
+    pub group: String,
+    pub node: String,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub probe: Option<Probe>,
+}
+impl EventContext {
+    fn valid(&self) -> bool {
+        state::known_group(&self.group)
+            && (state::node_id(&self.node) || matches!(self.node.as_str(), "DIRECT" | "REJECT"))
+            && self.probe.as_ref().is_none_or(|p|valid(&self.group,&self.node,p))
+    }
+}
+pub fn event_local_time(timestamp: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(timestamp).ok()
+        .map(|date|date.with_timezone(&chrono::Local).format("%d.%m.%Y %H:%M:%S").to_string())
+        .unwrap_or_else(||timestamp.to_owned())
 }
 pub struct History {
     db: Connection,
@@ -116,6 +143,13 @@ pub struct History {
 }
 fn sql_err(_: rusqlite::Error) -> Error {
     Error::Io
+}
+fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    let sql=match table { "probes"=>"PRAGMA table_info(probes)", "events"=>"PRAGMA table_info(events)", _=>return Err(Error::Invalid) };
+    let mut query = db.prepare(sql).map_err(sql_err)?;
+    let rows = query.query_map([], |r| r.get::<_, String>(1)).map_err(sql_err)?;
+    for row in rows { if row.map_err(sql_err)? == column { return Ok(true); } }
+    Ok(false)
 }
 impl History {
     pub fn open(data: &Path) -> Result<Self> {
@@ -142,14 +176,21 @@ impl History {
         )
         .map_err(sql_err)?;
         db.busy_timeout(Duration::from_secs(2)).map_err(sql_err)?;
-        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA journal_mode=DELETE; PRAGMA temp_store=MEMORY; PRAGMA max_page_count=32768; CREATE TABLE IF NOT EXISTS probes(t REAL NOT NULL,g TEXT NOT NULL,n TEXT NOT NULL,status TEXT NOT NULL,delay REAL,reason TEXT NOT NULL,http_code INTEGER,probe_revision INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS pg ON probes(g,n,t); CREATE INDEX IF NOT EXISTS pt ON probes(t); CREATE TABLE IF NOT EXISTS events(t REAL NOT NULL,action TEXT NOT NULL,outcome TEXT NOT NULL);").map_err(sql_err)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA journal_mode=DELETE; PRAGMA temp_store=MEMORY; PRAGMA max_page_count=32768; CREATE TABLE IF NOT EXISTS probes(t REAL NOT NULL,g TEXT NOT NULL,n TEXT NOT NULL,status TEXT NOT NULL,delay REAL,reason TEXT NOT NULL,http_code INTEGER,probe_revision INTEGER NOT NULL,connect_delay REAL); CREATE INDEX IF NOT EXISTS pg ON probes(g,n,t); CREATE INDEX IF NOT EXISTS pt ON probes(t); CREATE TABLE IF NOT EXISTS events(t REAL NOT NULL,action TEXT NOT NULL,outcome TEXT NOT NULL,context TEXT);").map_err(sql_err)?;
+        // Preserve existing portable 0.3.1 histories; old measurements have no connector timing.
+        if !has_column(&db,"probes","connect_delay")? {
+            db.execute("ALTER TABLE probes ADD COLUMN connect_delay REAL", []).map_err(sql_err)?;
+        }
+        if !has_column(&db,"events","context")? {
+            db.execute("ALTER TABLE events ADD COLUMN context TEXT", []).map_err(sql_err)?;
+        }
         Ok(Self { db, _dir: dir })
     }
     pub fn record(&self, g: &str, n: &str, p: &Probe, t: f64) -> Result<()> {
         if !valid(g, n, p) || !t.is_finite() || t < 0. || t > now() + 3600. {
             return Err(Error::Invalid);
         }
-        self.db.execute("INSERT INTO probes(t,g,n,status,delay,reason,http_code,probe_revision) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![t,g,n,p.status,p.delay,p.reason,p.http_code,revision(g)]).map_err(sql_err)?;
+        self.db.execute("INSERT INTO probes(t,g,n,status,delay,reason,http_code,probe_revision,connect_delay) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![t,g,n,p.status,p.delay,p.reason,p.http_code,revision(g),p.connect_delay]).map_err(sql_err)?;
         self.db.execute("DELETE FROM probes WHERE t < ?1 OR rowid <= (SELECT rowid FROM probes ORDER BY rowid DESC LIMIT 1 OFFSET 200000)",params![now()-7.*86400.]).map_err(sql_err)?;
         Ok(())
     }
@@ -157,7 +198,7 @@ impl History {
         if !state::known_group(g) || !(state::node_id(n) || n == "DIRECT") {
             return Err(Error::Invalid);
         }
-        let mut q=self.db.prepare("SELECT t,status,delay,reason,http_code FROM probes WHERE g=?1 AND n=?2 AND probe_revision=?3 ORDER BY t DESC LIMIT 12").map_err(sql_err)?;
+        let mut q=self.db.prepare("SELECT t,status,delay,reason,http_code,connect_delay FROM probes WHERE g=?1 AND n=?2 AND probe_revision=?3 ORDER BY t DESC LIMIT 12").map_err(sql_err)?;
         let rows = q
             .query_map(params![g, n, revision(g)], |r| {
                 Ok((
@@ -167,6 +208,7 @@ impl History {
                         delay: r.get(2)?,
                         reason: r.get(3)?,
                         http_code: r.get(4)?,
+                        connect_delay: r.get(5)?,
                     },
                 ))
             })
@@ -181,10 +223,27 @@ impl History {
         Ok(results)
     }
     pub fn event(&self, action: Action, outcome: Outcome) -> Result<()> {
+        self.write_event(action, outcome, None)
+    }
+    pub fn event_probe(&self, action: Action, outcome: Outcome, group: &str, node: &str, p: &Probe) -> Result<()> {
+        if !matches!(action,Action::Probe|Action::NodeProbe|Action::ChatgptRegionProbe|Action::AnthropicApiProbe) { return Err(Error::Invalid); }
+        let ctx=EventContext{group:group.into(),node:node.into(),probe:Some(p.clone())};
+        self.write_event(action,outcome,Some(ctx))
+    }
+    pub fn event_route(&self, action: Action, outcome: Outcome, group: &str, node: &str) -> Result<()> {
+        if !matches!(action,Action::RouteSelect|Action::AutoSwitch) { return Err(Error::Invalid); }
+        self.write_event(action,outcome,Some(EventContext{group:group.into(),node:node.into(),probe:None}))
+    }
+    fn write_event(&self, action: Action, outcome: Outcome, context: Option<EventContext>) -> Result<()> {
+        let context=match context {
+            Some(ctx) if ctx.valid() => Some(serde_json::to_string(&ctx).map_err(|_|Error::Invalid)?),
+            Some(_) => return Err(Error::Invalid),
+            None=>None,
+        };
         self.db
             .execute(
-                "INSERT INTO events VALUES(?1,?2,?3)",
-                params![now(), enum_name(action), enum_name(outcome)],
+                "INSERT INTO events(t,action,outcome,context) VALUES(?1,?2,?3,?4)",
+                params![now(), enum_name(action), enum_name(outcome), context],
             )
             .map_err(sql_err)?;
         self.db.execute("DELETE FROM events WHERE rowid NOT IN (SELECT rowid FROM events ORDER BY t DESC LIMIT 1000)",[]).map_err(sql_err)?;
@@ -193,7 +252,7 @@ impl History {
     pub fn entries(&self) -> Result<Vec<Entry>> {
         let mut q = self
             .db
-            .prepare("SELECT t,action,outcome FROM events ORDER BY rowid DESC LIMIT 250")
+            .prepare("SELECT t,action,outcome,context FROM events ORDER BY rowid DESC LIMIT 250")
             .map_err(sql_err)?;
         let mut out = vec![];
         for row in q
@@ -202,11 +261,12 @@ impl History {
                     r.get::<_, f64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
                 ))
             })
             .map_err(sql_err)?
         {
-            let (t, a, o) = row.map_err(sql_err)?;
+            let (t, a, o, raw_context) = row.map_err(sql_err)?;
             if [
                 "core_install",
                 "isolated_start",
@@ -225,6 +285,8 @@ impl History {
                 "stop",
                 "route_select",
                 "probe",
+                "node_probe",
+                "chatgpt_region_probe",
                 "anthropic_api_probe",
                 "subscription_fetch",
                 "network_recovery",
@@ -242,6 +304,9 @@ impl History {
                         timestamp: date.to_rfc3339(),
                         action: a,
                         outcome: o,
+                        context: raw_context.filter(|s|s.len()<=4096)
+                           .and_then(|s|serde_json::from_str::<EventContext>(&s).ok())
+                           .filter(|ctx|ctx.valid()),
                     });
                 }
             }
@@ -255,7 +320,17 @@ impl History {
             .db
             .query_row("SELECT count(*) FROM probes", [], |r| r.get(0))
             .map_err(sql_err)?;
-        let value = json!({"format":"smartroute-native-diagnostic-v1","created_at":chrono::Utc::now().to_rfc3339(),"probe_count":count,"events":self.entries()?,"network":network.map(|n|n.report())});
+        // Never serialize the local route identifier or user-supplied label.
+        let events=self.entries()?.into_iter().map(|entry| {
+            let mut e=json!({"timestamp":entry.timestamp,"action":entry.action,"outcome":entry.outcome});
+            if let Some(ctx)=entry.context {
+                e["group"]=json!(ctx.group);
+                e["route_mode"]=json!(match ctx.node.as_str() { "DIRECT"=>"DIRECT","REJECT"=>"REJECT",_=>"VPN" });
+                if let Some(probe)=ctx.probe { e["probe"]=json!(probe); }
+            }
+            e
+        }).collect::<Vec<_>>();
+        let value = json!({"format":"smartroute-native-diagnostic-v1","created_at":chrono::Utc::now().to_rfc3339(),"probe_count":count,"events":events,"network":network.map(|n|n.report())});
         let dir = self._dir.child("diagnostics")?;
         let file = format!(
             "SmartRoute-diagnostic-{}-{}.json",
@@ -286,7 +361,12 @@ impl History {
                 "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;",
             )
             .map_err(sql_err)?;
-        let mut q=source.prepare("SELECT t,g,n,status,delay,reason,http_code,probe_revision FROM probes WHERE t>=?1 ORDER BY t DESC LIMIT 200000").map_err(sql_err)?;
+        let sql = if has_column(&source,"probes","connect_delay")? {
+            "SELECT t,g,n,status,delay,reason,http_code,probe_revision,connect_delay FROM probes WHERE t>=?1 ORDER BY t DESC LIMIT 200000"
+        } else {
+            "SELECT t,g,n,status,delay,reason,http_code,probe_revision,NULL FROM probes WHERE t>=?1 ORDER BY t DESC LIMIT 200000"
+        };
+        let mut q=source.prepare(sql).map_err(sql_err)?;
         let rows = q
             .query_map(params![now() - 7. * 86400.], |r| {
                 Ok((
@@ -298,6 +378,7 @@ impl History {
                         delay: r.get(4)?,
                         reason: r.get(5)?,
                         http_code: r.get(6)?,
+                        connect_delay: r.get(8)?,
                     },
                     r.get::<_, i32>(7)?,
                 ))
@@ -313,7 +394,7 @@ impl History {
                 && rev == revision(&g)
                 && valid(&g, &n, &p)
             {
-                count+=tx.execute("INSERT INTO probes SELECT ?1,?2,?3,?4,?5,?6,?7,?8 WHERE NOT EXISTS(SELECT 1 FROM probes WHERE t=?1 AND g=?2 AND n=?3 AND status=?4 AND probe_revision=?8)",params![t,g,n,p.status,p.delay,p.reason,p.http_code,rev]).map_err(sql_err)?;
+                count+=tx.execute("INSERT INTO probes(t,g,n,status,delay,reason,http_code,probe_revision,connect_delay) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE NOT EXISTS(SELECT 1 FROM probes WHERE t=?1 AND g=?2 AND n=?3 AND status=?4 AND probe_revision=?8)",params![t,g,n,p.status,p.delay,p.reason,p.http_code,rev,p.connect_delay]).map_err(sql_err)?;
             }
         }
         tx.commit().map_err(sql_err)?;
@@ -325,6 +406,30 @@ impl History {
 mod tests {
     use super::*;
     #[test]
+    fn migrates_existing_history_without_inventing_timings() {
+        let dir = std::env::temp_dir().join(format!("sr-db-old-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&dir).unwrap();
+        let id = "N-0123456789abcdef0123";
+        {
+            let db = Connection::open(dir.join("native-history.sqlite3")).unwrap();
+            db.execute_batch("CREATE TABLE probes(t REAL NOT NULL,g TEXT NOT NULL,n TEXT NOT NULL,status TEXT NOT NULL,delay REAL,reason TEXT NOT NULL,http_code INTEGER,probe_revision INTEGER NOT NULL); CREATE TABLE events(t REAL NOT NULL,action TEXT NOT NULL,outcome TEXT NOT NULL);").unwrap();
+            db.execute("INSERT INTO events VALUES(?1,\'probe\',\'ok\')",params![now()]).unwrap();
+            db.execute("INSERT INTO probes VALUES(?1,'github',?2,'ok',329,'expected_http_status',200,?3)",params![now(),id,revision("github")]).unwrap();
+        }
+        {
+            let history=History::open(&dir).unwrap();
+            assert!(history.entries().unwrap()[0].context.is_none());
+            let before=history.recent("github",id).unwrap();
+            assert_eq!(before[0].1.delay,Some(329.));
+            assert_eq!(before[0].1.connect_delay,None);
+            let mut fresh=before[0].1.clone();
+            fresh.connect_delay=Some(60.);
+            history.record("github",id,&fresh,now()).unwrap();
+            assert!(history.recent("github",id).unwrap().iter().any(|row|row.1.connect_delay==Some(60.)));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn safe_history_report() {
         let dir = std::env::temp_dir().join(format!("sr-db-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir(&dir).unwrap();
@@ -335,12 +440,17 @@ mod tests {
                 reason: Some("expected_http_status".into()),
                 http_code: Some(200),
                 delay: Some(12.),
+                connect_delay: Some(3.),
             };
             let n = "N-0123456789abcdef0123";
             h.record("github", n, &p, now()).unwrap();
-            assert_eq!(h.recent("github", n).unwrap().len(), 1);
+            let recent=h.recent("github", n).unwrap();
+            assert_eq!(recent.len(), 1);
+            assert_eq!(recent[0].1.connect_delay, Some(3.));
             assert!(h.record("github", "not-a-node-secret", &p, now()).is_err());
-            h.event(Action::Probe, Outcome::Ok).unwrap();
+            h.event_probe(Action::Probe, Outcome::Ok, "github", n, &p).unwrap();
+            assert_eq!(h.entries().unwrap()[0].context.as_ref().unwrap().group,"github");
+            assert!(h.event_probe(Action::Probe, Outcome::Ok, "github", "secret://invalid", &p).is_err());
             let export = h.export(None).unwrap();
             let report = std::fs::read_to_string(export).unwrap();
             assert!(!report.contains(n));
