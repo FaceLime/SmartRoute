@@ -59,7 +59,7 @@ pub struct Snapshot {
     pub routes: Vec<Route>,
     pub processes: Vec<Process>,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
     Admin,
@@ -585,7 +585,7 @@ mod tests {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Observation {
     Ready,

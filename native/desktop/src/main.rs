@@ -385,6 +385,74 @@ fn compact_probe(result: &str) -> String {
         _ => "Не завершён".into(),
     }
 }
+fn diagnostic_label(d: &smartroute_native::history::DiagnosticContext) -> String {
+    use smartroute_native::{Error, windows_network::{Observation, Reason}};
+    let mut parts=Vec::new();
+    if let Some(e)=d.error {
+        let label=match e {
+            Error::Invalid=>"Некорректная конфигурация",Error::Unsupported=>"Не поддерживается",
+            Error::Insecure=>"Небезопасная конфигурация",Error::Limit=>"Превышен лимит",
+            Error::Missing=>"Нет данных",Error::Access=>"Нет доступа",Error::Platform=>"Платформа не поддерживается",
+            Error::Io=>"Сбой ввода-вывода / ядра",Error::Conflict=>"Конфликт состояния",
+            Error::Recovery=>"Восстановление не подтверждено",
+        };
+        parts.push(format!("{label} ({e:?})"));
+    }
+    if let Some(o)=d.observation {
+        let label=match o {
+            Observation::Ready=>"Перехват подтверждён",
+            Observation::AdapterMissing=>"Адаптер TUN не обнаружен",
+            Observation::Identity=>"Идентификатор адаптера не подтверждён",
+            Observation::IdentityPreviousAlias=>"Совпадение имени с предыдущим адаптером",
+            Observation::IdentityPreviousLuid=>"Совпадение LUID с предыдущим адаптером",
+            Observation::IdentityPreviousGuid=>"Совпадение GUID с предыдущим адаптером",
+            Observation::IdentityPreviousIndex=>"Совпадение индекса с предыдущим адаптером",
+            Observation::IdentityAddress=>"Адрес адаптера не подтверждён",
+            Observation::Ipv4Capture=>"Перехват IPv4 не подтверждён",
+            Observation::Ipv6Capture=>"Перехват IPv6 не подтверждён",
+            Observation::Dns=>"DNS не подтверждён",
+            Observation::ForeignConflict=>"Конфликт другого интерфейса",
+            Observation::NewWarning=>"Новое сетевое предупреждение",
+            Observation::PhysicalChanged=>"Изменилась физическая сеть",
+            Observation::Forwarding=>"Обнаружена пересылка пакетов",
+            Observation::NotRestored=>"Исходная сеть не подтверждена",
+        };
+        parts.push(format!("{label} ({o:?})"));
+    }
+    if let Some(stage)=d.prepare_stage {
+        use smartroute_native::tun::PrepareStage::*;
+        let label=match stage {
+            Snapshot=>"Снимок сети Windows",Configuration=>"Валидация настроек",WindowsBlockers=>"Блокирующие условия Windows",
+            PhysicalAdapter=>"Физический адаптер",EligibleNodes=>"Нет допустимых узлов",RoutePlan=>"План маршрутизации",
+        };
+        parts.push(format!("Подготовка: {label} ({stage:?})"));
+    }
+    if let Some(r)=d.route_review.as_ref(){parts.push(format!("Допущено узлов: {}, Xray: {}, непроверено групп: {}, заблокировано: {}",r.eligible_nodes,r.xray_resolved,r.unverified_groups,r.blocked_groups));}
+    if let Some(ms)=d.elapsed_ms {parts.push(format!("Операция: {ms} мс"));}
+    if let Some(ms)=d.capture_ms {parts.push(format!("Ожидание TUN: {ms} мс"));}
+    if let Some(ok)=d.rollback_confirmed {parts.push(if ok {"Восстановление сети подтверждено".into()} else {"Восстановление сети НЕ подтверждено".into()});}
+    if let Some(stage)=d.original_stage {parts.push(format!("Первичный этап: {stage:?}"));}
+    if let Some(error)=d.original_error {parts.push(format!("Первичная ошибка: {error:?}"));}
+    if let Some(recover)=d.recovery_scheduled {parts.push(if recover {"Запланировано восстановление".into()} else {"Автовосстановление не запланировано".into()});}
+    if let Some(r)=d.readiness.as_ref() {
+        fn reason(r: &Reason) -> &'static str {
+            match r {
+                Reason::Admin=>"права администратора",Reason::SystemProxy=>"системный прокси",
+                Reason::DefaultRoute=>"маршрут по умолчанию",Reason::SplitRoute=>"split-маршрут",
+                Reason::Forwarding=>"пересылка пакетов",Reason::WeakHost=>"WeakHost",
+                Reason::UnknownIdentity=>"идентичность интерфейса",Reason::PublicRoute=>"нелокальный маршрут",
+                Reason::AdapterDns=>"DNS адаптера",Reason::AdapterUnknown=>"неизвестный адаптер",
+                Reason::LocalDns=>"локальный DNS",Reason::OtherVpn=>"сторонний VPN-процесс",Reason::Ipv6Egress=>"IPv6-выход",
+            }
+        }
+        if !r.blockers.is_empty(){parts.push(format!("Препятствия: {}",r.blockers.iter().map(reason).collect::<Vec<_>>().join(", ")));}
+        if !r.warnings.is_empty(){parts.push(format!("Предупреждения: {}",r.warnings.iter().map(reason).collect::<Vec<_>>().join(", ")));}
+        if r.blockers.is_empty() && r.warnings.is_empty(){parts.push("Нет сетевых препятствий".into());}
+        if !r.network {parts.push("Сетевая конфигурация не подтверждена".into());}
+        if r.ipv4_only {parts.push("IPv4-only".into());}
+    }
+    parts.join(" · ")
+}
 fn journal_action(entry: &smartroute_native::history::Entry, state: &State) -> String {
     let base = match entry.action.as_str() {
         "core_install" => "Установка сетевого ядра",
@@ -415,6 +483,9 @@ fn journal_action(entry: &smartroute_native::history::Entry, state: &State) -> S
         "updater" => "Проверка / установка обновления",
         _ => "Системное событие",
     };
+    if let Some(d)=entry.diagnostic.as_ref() {
+        return format!("{base} · {}", diagnostic_label(d));
+    }
     let Some(ctx)=entry.context.as_ref() else {
         return if entry.action=="probe" { "Проверка (старый журнал: сервис не сохранён)".into() } else { base.into() };
     };
@@ -463,8 +534,16 @@ mod service_card_tests {
         assert_eq!(flag_cell("—"), (0,0,0,0));
     }
     #[test]
+    fn journal_exposes_capture_failure_and_rollback() {
+        use smartroute_native::{Error,history::{DiagnosticContext,Entry},windows_network::Observation};
+        let entry=Entry{timestamp:"2027-01-01T12:00:00Z".into(),action:"tun_start_capture".into(),outcome:"error".into(),context:None,
+            diagnostic:Some(DiagnosticContext{error:Some(Error::Conflict),observation:Some(Observation::Dns),capture_ms:Some(8051),rollback_confirmed:Some(true),..DiagnosticContext::default()})};
+        let label=journal_action(&entry,&State::initial());
+        assert!(label.contains("DNS не подтверждён") && label.contains("8051") && label.contains("Восстановление сети подтверждено"));
+    }
+    #[test]
     fn journal_distinguishes_new_context_from_old_generic_events() {
-        let mut entry=smartroute_native::history::Entry {timestamp:"2027-01-01T12:00:00Z".into(),action:"probe".into(),outcome:"ok".into(),context:None};
+        let mut entry=smartroute_native::history::Entry {timestamp:"2027-01-01T12:00:00Z".into(),action:"probe".into(),outcome:"ok".into(),context:None,diagnostic:None};
         assert!(journal_action(&entry,&State::initial()).contains("сервис не сохранён"));
         entry.context=Some(smartroute_native::history::EventContext {group:"ru".into(),node:"DIRECT".into(),probe:Some(smartroute_native::policy::Probe {status:"ok".into(),reason:Some("expected_http_status".into()),http_code:Some(200),delay:Some(329.),connect_delay:Some(61.)})});
         let label=journal_action(&entry,&State::initial());

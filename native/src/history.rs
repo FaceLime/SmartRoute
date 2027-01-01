@@ -114,6 +114,78 @@ pub struct Entry {
     pub outcome: String,
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub context: Option<EventContext>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub diagnostic: Option<DiagnosticContext>,
+}
+/// Only bounded internal categories and numeric durations; no raw OS/core text.
+#[derive(Clone, Default, Debug, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagnosticContext {
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub error: Option<Error>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub observation: Option<crate::windows_network::Observation>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub capture_ms: Option<u64>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub rollback_confirmed: Option<bool>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub original_stage: Option<crate::runtime::TunStartStage>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub original_error: Option<Error>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub recovery_scheduled: Option<bool>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub readiness: Option<ReadinessSummary>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub prepare_stage: Option<crate::tun::PrepareStage>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub route_review: Option<RouteReviewSummary>,
+}
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteReviewSummary {
+    pub eligible_nodes: usize,
+    pub xray_resolved: usize,
+    pub unverified_groups: usize,
+    pub blocked_groups: usize,
+}
+impl RouteReviewSummary {
+    pub fn from_summary(s: &crate::tun::Summary) -> Self {
+        Self{eligible_nodes:s.selected_nodes,xray_resolved:s.xray_resolved,unverified_groups:s.unverified_groups.len(),blocked_groups:s.blocked_groups.len()}
+    }
+}
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadinessSummary {
+    pub blockers: Vec<crate::windows_network::Reason>,
+    pub warnings: Vec<crate::windows_network::Reason>,
+    pub ipv4_only: bool,
+    pub network: bool,
+}
+impl ReadinessSummary {
+    /// Each category once; no names, interface/PID identifiers or IPs.
+    pub fn from_readiness(r: &crate::windows_network::Readiness) -> Self {
+        fn reasons(c: &[crate::windows_network::Conflict]) -> Vec<crate::windows_network::Reason> {
+            let mut result = Vec::new();
+            for x in c { if !result.contains(&x.reason) { result.push(x.reason); } }
+            result
+        }
+        Self { blockers: reasons(&r.blockers), warnings: reasons(&r.warnings), ipv4_only:r.ipv4_only, network:r.network }
+    }
+}
+impl DiagnosticContext {
+    fn valid(&self) -> bool {
+        self.elapsed_ms.is_none_or(|t|t<=3_600_000)
+            && self.capture_ms.is_none_or(|t|t<=3_600_000)
+            && self.readiness.as_ref().is_none_or(|r|r.blockers.len()<=13 && r.warnings.len()<=13)
+            && (self.error.is_some() || self.observation.is_some() || self.elapsed_ms.is_some()
+                || self.capture_ms.is_some() || self.rollback_confirmed.is_some()
+                || self.original_stage.is_some() || self.original_error.is_some()
+                || self.recovery_scheduled.is_some() || self.readiness.is_some() || self.prepare_stage.is_some() || self.route_review.is_some())
+    }
 }
 /// Local journal context uses validated service and node identifiers. It is
 /// resolved into node labels only in the local UI, never in diagnostic export.
@@ -223,22 +295,26 @@ impl History {
         Ok(results)
     }
     pub fn event(&self, action: Action, outcome: Outcome) -> Result<()> {
-        self.write_event(action, outcome, None)
+        self.write_event(action, outcome, None, None)
     }
     pub fn event_probe(&self, action: Action, outcome: Outcome, group: &str, node: &str, p: &Probe) -> Result<()> {
         if !matches!(action,Action::Probe|Action::NodeProbe|Action::ChatgptRegionProbe|Action::AnthropicApiProbe) { return Err(Error::Invalid); }
         let ctx=EventContext{group:group.into(),node:node.into(),probe:Some(p.clone())};
-        self.write_event(action,outcome,Some(ctx))
+        self.write_event(action,outcome,Some(ctx),None)
     }
     pub fn event_route(&self, action: Action, outcome: Outcome, group: &str, node: &str) -> Result<()> {
         if !matches!(action,Action::RouteSelect|Action::AutoSwitch) { return Err(Error::Invalid); }
-        self.write_event(action,outcome,Some(EventContext{group:group.into(),node:node.into(),probe:None}))
+        self.write_event(action,outcome,Some(EventContext{group:group.into(),node:node.into(),probe:None}),None)
     }
-    fn write_event(&self, action: Action, outcome: Outcome, context: Option<EventContext>) -> Result<()> {
-        let context=match context {
-            Some(ctx) if ctx.valid() => Some(serde_json::to_string(&ctx).map_err(|_|Error::Invalid)?),
-            Some(_) => return Err(Error::Invalid),
-            None=>None,
+    pub fn event_diagnostic(&self, action: Action, outcome: Outcome, detail: DiagnosticContext) -> Result<()> {
+        self.write_event(action, outcome, None, Some(detail))
+    }
+    fn write_event(&self, action: Action, outcome: Outcome, context: Option<EventContext>, diagnostic: Option<DiagnosticContext>) -> Result<()> {
+        let context=match (context,diagnostic) {
+            (Some(ctx),None) if ctx.valid() => Some(serde_json::to_string(&ctx).map_err(|_|Error::Invalid)?),
+            (None,Some(detail)) if detail.valid() => Some(serde_json::to_string(&detail).map_err(|_|Error::Invalid)?),
+            (None,None)=>None,
+            _ => return Err(Error::Invalid),
         };
         self.db
             .execute(
@@ -300,13 +376,13 @@ impl History {
                 && t.is_finite()
             {
                 if let Some(date) = chrono::DateTime::from_timestamp(t as i64, 0) {
+                    let raw=raw_context.as_deref().filter(|s|s.len()<=4096);
                     out.push(Entry {
                         timestamp: date.to_rfc3339(),
                         action: a,
                         outcome: o,
-                        context: raw_context.filter(|s|s.len()<=4096)
-                           .and_then(|s|serde_json::from_str::<EventContext>(&s).ok())
-                           .filter(|ctx|ctx.valid()),
+                        context: raw.and_then(|s|serde_json::from_str::<EventContext>(s).ok()).filter(|ctx|ctx.valid()),
+                        diagnostic: raw.and_then(|s|serde_json::from_str::<DiagnosticContext>(s).ok()).filter(|ctx|ctx.valid()),
                     });
                 }
             }
@@ -328,6 +404,7 @@ impl History {
                 e["route_mode"]=json!(match ctx.node.as_str() { "DIRECT"=>"DIRECT","REJECT"=>"REJECT",_=>"VPN" });
                 if let Some(probe)=ctx.probe { e["probe"]=json!(probe); }
             }
+            if let Some(detail)=entry.diagnostic { e["diagnostic"]=json!(detail); }
             e
         }).collect::<Vec<_>>();
         let value = json!({"format":"smartroute-native-diagnostic-v1","created_at":chrono::Utc::now().to_rfc3339(),"probe_count":count,"events":events,"network":network.map(|n|n.report())});
@@ -426,6 +503,35 @@ mod tests {
             fresh.connect_delay=Some(60.);
             history.record("github",id,&fresh,now()).unwrap();
             assert!(history.recent("github",id).unwrap().iter().any(|row|row.1.connect_delay==Some(60.)));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn typed_tun_diagnostics_round_trip_and_export() {
+        let dir = std::env::temp_dir().join(format!("sr-db-tun-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&dir).unwrap();
+        {
+            use crate::windows_network::Observation;
+            let h=History::open(&dir).unwrap();
+            h.event_diagnostic(Action::TunStartCapture, Outcome::Error, DiagnosticContext {
+                error:Some(Error::Conflict), observation:Some(Observation::Dns),
+                elapsed_ms:Some(12000), capture_ms:Some(8051), rollback_confirmed:Some(true),
+                ..DiagnosticContext::default()
+            }).unwrap();
+            let entry=h.entries().unwrap().remove(0);
+            assert!(entry.context.is_none());
+            let d=entry.diagnostic.unwrap();
+            assert_eq!(d.error,Some(Error::Conflict));
+            assert_eq!(d.observation,Some(Observation::Dns));
+            assert_eq!(d.capture_ms,Some(8051));
+            assert_eq!(d.rollback_confirmed,Some(true));
+            assert!(h.event_diagnostic(Action::TunStartCapture,Outcome::Error,DiagnosticContext{elapsed_ms:Some(u64::MAX),..DiagnosticContext::default()}).is_err());
+            h.db.execute("INSERT INTO events(t,action,outcome,context) VALUES(?1,'tun_start_capture','error',?2)",params![now(),r#"{"error":"Conflict","address":"secret://example"}"#]).unwrap();
+            let entries=h.entries().unwrap();
+            assert!(entries[0].diagnostic.is_none());
+            let report=std::fs::read_to_string(h.export(None).unwrap()).unwrap();
+            assert!(report.contains("capture_ms") && report.contains("dns"));
+            assert!(!report.contains("secret://example"));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

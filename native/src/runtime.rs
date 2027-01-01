@@ -301,7 +301,8 @@ fn socks_auth(port: u16, secret: &str) -> Result<()> {
     }
     Ok(())
 }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TunStartStage {
     Preflight,
     RecoveryMarker,
@@ -318,6 +319,12 @@ pub struct TunStartFailure {
     pub stage: TunStartStage,
     pub error: Error,
     pub observation: Option<crate::windows_network::Observation>,
+    /// Elapsed capture observation time, not the entire activation.
+    pub capture_ms: Option<u64>,
+    /// Some(true) only when rollback was verified; None before activation.
+    pub rollback_confirmed: Option<bool>,
+    pub original_stage: Option<TunStartStage>,
+    pub original_error: Option<Error>,
 }
 /// A session is an owned process set. No attaching to arbitrary running processes.
 struct SystemRun {
@@ -500,7 +507,7 @@ impl CoreSession {
     ) -> std::result::Result<Self, TunStartFailure> {
         use crate::windows_network::Observation;
         use TunStartStage::*;
-        let fail = |stage, error| TunStartFailure { stage, error, observation: None };
+        let fail = |stage, error| TunStartFailure { stage, error, observation: None, capture_ms: None, rollback_confirmed: None, original_stage: None, original_error: None };
         if !cfg!(windows) {
             return Err(fail(Preflight, Error::Platform));
         }
@@ -579,7 +586,10 @@ impl CoreSession {
             let start = Instant::now();
             loop {
                 if !session.running() {
-                    return Err(fail(CaptureObservation, Error::Io));
+                    return Err(TunStartFailure {
+                        capture_ms: Some(start.elapsed().as_millis().min(u64::MAX as u128) as u64),
+                        ..fail(CaptureObservation, Error::Io)
+                    });
                 }
                 let observation = session.system_observation();
                 if observation == Observation::Ready {
@@ -590,6 +600,8 @@ impl CoreSession {
                         stage: CaptureObservation,
                         error: Error::Conflict,
                         observation: Some(observation),
+                        capture_ms: Some(start.elapsed().as_millis().min(u64::MAX as u128) as u64),
+                        ..fail(CaptureObservation, Error::Conflict)
                     });
                 }
                 thread::sleep(Duration::from_millis(250));
@@ -600,10 +612,13 @@ impl CoreSession {
                 return Err(TunStartFailure {
                     stage: Rollback,
                     error: Error::Recovery,
-                    observation: failure.observation,
+                    rollback_confirmed: Some(false),
+                    original_stage: Some(failure.stage),
+                    original_error: Some(failure.error),
+                    ..failure
                 });
             }
-            return Err(failure);
+            return Err(TunStartFailure { rollback_confirmed: Some(true), ..failure });
         }
         Ok(session)
     }

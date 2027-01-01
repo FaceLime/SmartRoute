@@ -34,6 +34,14 @@ pub struct Summary {
     pub xray_resolution: Value,
     pub ipv4_only: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum PrepareStage { Snapshot, Configuration, WindowsBlockers, PhysicalAdapter, EligibleNodes, RoutePlan }
+pub struct PreparationFailure {
+    pub error: Error,
+    pub stage: PrepareStage,
+    pub readiness: Option<crate::windows_network::Readiness>,
+}
 pub struct AuthorizedTun {
     pub(crate) plan: PreparedTun,
     pub(crate) allow_new_local_dns: bool,
@@ -47,26 +55,38 @@ impl PreparedTun {
         hybrid: bool,
         healthy: impl Fn(&str, &str) -> bool,
     ) -> Result<Self> {
-        let before = windows_network::read_snapshot(&[])?;
-        Self::from_snapshot(state, dns, hybrid, before, healthy)
+        Self::prepare_detailed(state,dns,hybrid,healthy).map_err(|f|f.error)
     }
+    pub fn prepare_detailed(
+        state: &State, dns: Dns, hybrid: bool, healthy: impl Fn(&str, &str) -> bool,
+    ) -> std::result::Result<Self,PreparationFailure> {
+        let before = windows_network::read_snapshot(&[]).map_err(|error|PreparationFailure {error,stage:PrepareStage::Snapshot,readiness:None})?;
+        Self::from_snapshot_detailed(state,dns,hybrid,before,healthy)
+    }
+    #[cfg(test)]
     fn from_snapshot(
+        state: &State, dns: Dns, hybrid: bool, before: Snapshot, healthy: impl Fn(&str, &str) -> bool,
+    ) -> Result<Self> {
+        Self::from_snapshot_detailed(state,dns,hybrid,before,healthy).map_err(|f|f.error)
+    }
+    fn from_snapshot_detailed(
         state: &State,
         dns: Dns,
         hybrid: bool,
         before: Snapshot,
         healthy: impl Fn(&str, &str) -> bool,
-    ) -> Result<Self> {
-        state.validate()?;
+    ) -> std::result::Result<Self,PreparationFailure> {
+        state.validate().map_err(|error|PreparationFailure{error,stage:PrepareStage::Configuration,readiness:None})?;
         let review = windows_network::assess(&before);
+        let fail=|stage,error|PreparationFailure{error,stage,readiness:Some(review.clone())};
         if !review.blockers.is_empty() {
-            return Err(Error::Conflict);
+            return Err(fail(PrepareStage::WindowsBlockers,Error::Conflict));
         }
         let alias = before
             .adapters
             .iter()
             .find(|a| Some(a.index) == review.physical_index)
-            .ok_or(Error::Conflict)?
+            .ok_or_else(||fail(PrepareStage::PhysicalAdapter,Error::Conflict))?
             .name
             .clone();
         let nodes = state.all_nodes();
@@ -137,10 +157,10 @@ impl PreparedTun {
             }
         }
         if next.all_nodes().iter().all(|n| n.excluded) {
-            return Err(Error::Missing);
+            return Err(fail(PrepareStage::EligibleNodes,Error::Missing));
         }
         for (g, route) in &route_review.selected {
-            let p = next.groups.get_mut(g).ok_or(Error::Invalid)?;
+            let p = next.groups.get_mut(g).ok_or_else(||fail(PrepareStage::RoutePlan,Error::Invalid))?;
             p.selected = route.clone();
             if p.mode == crate::state::Mode::Fixed && p.pin != *route {
                 p.mode = crate::state::Mode::Block;
@@ -363,6 +383,12 @@ mod tests {
             processes: vec![],
         };
         let mut s = State::initial();
+        let mut without_admin=before.clone();
+        without_admin.admin=false;
+        match PreparedTun::from_snapshot_detailed(&s,Dns::Cloudflare,false,without_admin,|_,_|false) {
+            Err(f) => {assert_eq!(f.stage,PrepareStage::WindowsBlockers); assert!(f.readiness.unwrap().blockers.iter().any(|x| x.reason==windows_network::Reason::Admin));}
+            Ok(_) => panic!("non-admin snapshot must fail preparation"),
+        }
         let uri="vless://00000000-0000-4000-8000-000000000033@8.8.8.8:443?security=tls&sni=example.com&type=ws&heartbeatPeriod=30";
         let parsed = subscription::parse(uri).unwrap();
         assert_eq!(parsed.report.accepted, 1);

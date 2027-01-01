@@ -2,7 +2,7 @@
 use smartroute_native::{
     apps::Inventory,
     core_store::{CoreKind, CoreStore},
-    history::{Action, History, Outcome},
+    history::{Action, DiagnosticContext, History, Outcome, ReadinessSummary, RouteReviewSummary},
     hybrid::Dns,
     policy::{Probe, ServiceStatus},
     runtime::CoreSession,
@@ -95,6 +95,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
         let mut measured =
             std::collections::BTreeMap::<(String, String), (Probe, std::time::Instant)>::new();
         let start_system = |plan: AuthorizedTun| -> smartroute_native::Result<CoreSession> {
+            let started=std::time::Instant::now();
             let store = CoreStore::open(&data)?;
             let m = ensure_core(&store, CoreKind::Mihomo)?;
             let x = if plan.requires_xray() {
@@ -102,7 +103,14 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
             } else {
                 None
             };
-            CoreSession::start_tun_detailed(plan, &data, &m, x.as_ref()).map_err(|failure| {
+            CoreSession::start_tun_detailed(plan, &data, &m, x.as_ref()).inspect(|_| {
+                if let Some(h)=history.as_ref() {
+                    let _=h.event_diagnostic(Action::TunStartCapture,Outcome::Ok,DiagnosticContext {
+                        observation:Some(windows_network::Observation::Ready), elapsed_ms:Some(elapsed_ms(started)),
+                        ..DiagnosticContext::default()
+                    });
+                }
+            }).map_err(|failure| {
                 // Bounded internal enums only: never raw core output or addresses.
                 use smartroute_native::runtime::TunStartStage::*;
                 if let Some(h) = history.as_ref() {
@@ -117,7 +125,13 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                         CaptureObservation => Action::TunStartCapture,
                         Rollback => Action::TunStartRollback,
                     };
-                    let _ = h.event(action, Outcome::Error);
+                    let _ = h.event_diagnostic(action, Outcome::Error, DiagnosticContext {
+                        error:Some(failure.error), observation:failure.observation,
+                        elapsed_ms:Some(elapsed_ms(started)), capture_ms:failure.capture_ms,
+                        rollback_confirmed:failure.rollback_confirmed,
+                        original_stage:failure.original_stage, original_error:failure.original_error,
+                        ..DiagnosticContext::default()
+                    });
                 }
                 let stage = match failure.stage {
                     Preflight => "повторная проверка Windows",
@@ -196,7 +210,12 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                                 "Ядро остановлено, восстановление сети не подтверждено"
                             };
                             if let Some(h) = history.as_ref() {
-                                let _ = h.event(Action::TunStopObservation, Outcome::Error);
+                                let _ = h.event_diagnostic(Action::TunStopObservation, Outcome::Error, DiagnosticContext {
+                                    error:(!running).then_some(Error::Io),
+                                    observation:(running && system).then_some(observation),
+                                    rollback_confirmed:Some(restored.is_ok()), recovery_scheduled:Some(can_recover),
+                                    ..DiagnosticContext::default()
+                                });
                                 let _ = h.event(Action::Stop, if restored.is_ok() { Outcome::Ok } else { Outcome::Error });
                             }
                             active_state = None;
@@ -216,7 +235,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                         let (state, expected, _) = recovery.take().unwrap();
                         last_recovery = Some(std::time::Instant::now());
                         let prefs = state.native_tun.unwrap_or_default();
-                        let result = PreparedTun::prepare(
+                        let result = PreparedTun::prepare_detailed(
                             &state,
                             if prefs.quad9 {
                                 Dns::Quad9
@@ -234,6 +253,16 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                                 )
                             },
                         )
+                        .map_err(|f| {
+                            if let Some(h)=history.as_ref(){
+                                let _=h.event_diagnostic(Action::TunPrepare,Outcome::Error,DiagnosticContext{
+                                    error:Some(f.error),prepare_stage:Some(f.stage),
+                                    readiness:f.readiness.as_ref().map(ReadinessSummary::from_readiness),
+                                    ..DiagnosticContext::default()
+                                });
+                            }
+                            f.error
+                        })
                         .and_then(|p| {
                             // Previous consent applies only to exactly the same per-group
                             // routes and no new OS warnings. Never silently choose DIRECT.
@@ -256,7 +285,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                                 ));
                             }
                             Err(e) => {
-                                if let Some(h) = history.as_ref() { let _ = h.event(Action::NetworkRecovery, Outcome::Error); }
+                                if let Some(h) = history.as_ref() { let _ = h.event_diagnostic(Action::NetworkRecovery, Outcome::Error, DiagnosticContext { error:Some(e), ..DiagnosticContext::default() }); }
                                 let _=event_tx.send(Event::TunStopped(format!("Автоматическое восстановление не подтверждено ({e:?}); проверьте сеть и подключитесь явно")));
                             }
                         }
@@ -324,6 +353,8 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                 Command::Recover => Some(Action::NetworkRecovery),
                 _ => None,
             };
+            let command_started=std::time::Instant::now();
+            let mut diagnostic=DiagnosticContext::default();
             let event = match cmd {
                 Command::CheckCores => core_availability(&data),
                 Command::History => match history
@@ -448,11 +479,14 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                     } else {
                         if let Some(s) = session.take() {
                             if let Err(e) = s.stop() {
+                                if let Some(h)=history.as_ref() {
+                                    let _=h.event_diagnostic(Action::TunPrepare,Outcome::Error,DiagnosticContext {error:Some(e),elapsed_ms:Some(elapsed_ms(command_started)),rollback_confirmed:Some(false),..DiagnosticContext::default()});
+                                }
                                 let _ = event_tx.send(Event::Failed(e));
                                 continue;
                             }
                         }
-                        let result = PreparedTun::prepare(
+                        let result = PreparedTun::prepare_detailed(
                             &state,
                             if quad9 { Dns::Quad9 } else { Dns::Cloudflare },
                             hybrid,
@@ -468,7 +502,9 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                         );
                         match result {
                             Ok(p) => {
+                                diagnostic.readiness=Some(ReadinessSummary::from_readiness(&p.readiness()));
                                 let sum = p.summary();
+                                diagnostic.route_review=Some(RouteReviewSummary::from_summary(&sum));
                                 let text=format!("Готовы {} узлов, Xray-адреса: {}.\nНепроверенные группы: {}. Заблокированные группы: {}.\nНеподтверждённые выбранные маршруты используются только после явного согласия.\n{}",sum.selected_nodes,sum.xray_resolved,sum.unverified_groups.join(", "),sum.blocked_groups.join(", "),readiness_text(&p.readiness()));
                                 if sum.warnings == 0
                                     && sum.unverified_groups.is_empty()
@@ -496,17 +532,14 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                                     Event::TunPrepared(text)
                                 }
                             }
-                            Err(Error::Conflict) => match windows_network::read_snapshot(&[]) {
-                                Ok(s) => {
-                                    let r = windows_network::assess(&s);
-                                    if !r.blockers.is_empty() {
-                                        let _ = event_tx.send(Event::Readiness(readiness_text(&r)));
-                                    }
-                                    Event::Failed(Error::Conflict)
+                            Err(f) => {
+                                diagnostic.prepare_stage=Some(f.stage);
+                                if let Some(r)=f.readiness.as_ref(){
+                                    diagnostic.readiness=Some(ReadinessSummary::from_readiness(r));
+                                    if !r.blockers.is_empty() {let _=event_tx.send(Event::Readiness(readiness_text(r)));}
                                 }
-                                Err(_) => Event::Failed(Error::Conflict),
+                                Event::Failed(f.error)
                             },
-                            Err(e) => Event::Failed(e),
                         }
                     }
                 }
@@ -552,13 +585,16 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                         Some(s) => {
                             let system = s.system_active();
                             match s.stop() {
-                                Ok(()) if system => Event::TunStopped(
-                                    "TUN отключён, восстановление сети подтверждено".into(),
-                                ),
+                                Ok(()) if system => {
+                                    diagnostic.rollback_confirmed=Some(true);
+                                    Event::TunStopped("TUN отключён, восстановление сети подтверждено".into())
+                                },
                                 Ok(()) => Event::Stopped,
-                                Err(_) => Event::TunStopped(
-                                    "TUN остановлен, восстановление сети не подтверждено".into(),
-                                ),
+                                Err(e) => {
+                                    diagnostic.error=Some(e);
+                                    diagnostic.rollback_confirmed=Some(false);
+                                    Event::TunStopped("TUN остановлен, восстановление сети не подтверждено".into())
+                                },
                             }
                         }
                         None => Event::Stopped,
@@ -570,7 +606,10 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                         None => windows_network::read_snapshot(&[]).map(|s| windows_network::assess(&s)),
                     };
                     match readiness {
-                        Ok(r) => Event::Readiness(readiness_text(&r)),
+                        Ok(r) => {
+                            diagnostic.readiness=Some(ReadinessSummary::from_readiness(&r));
+                            Event::Readiness(readiness_text(&r))
+                        },
                         Err(e) => Event::Failed(e),
                     }
                 },
@@ -625,12 +664,19 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                 Command::Shutdown => break,
             };
             if let (Some(h), Some(action)) = (history.as_ref(), action) {
+                diagnostic.elapsed_ms=Some(elapsed_ms(command_started));
+                if let Event::Failed(e)=&event {diagnostic.error=Some(*e);}
                 let outcome = match &event {
                     Event::Failed(_) => Outcome::Error,
+                    _ if diagnostic.error.is_some() => Outcome::Error,
                     Event::TunPrepared(_) => Outcome::Uncertain,
+                    _ if diagnostic.readiness.as_ref().is_some_and(|r| !r.blockers.is_empty() || !r.warnings.is_empty()) => Outcome::Uncertain,
                     _ => Outcome::Ok,
                 };
-                if let Some((g,n))=route_context.as_ref(){ let _=h.event_route(action,outcome,g,n); } else { let _=h.event(action,outcome); }
+                if let Some((g,n))=route_context.as_ref(){
+                    let _=h.event_route(action,outcome,g,n);
+                    if diagnostic.error.is_some() {let _=h.event_diagnostic(action,outcome,diagnostic);}
+                } else { let _=h.event_diagnostic(action,outcome,diagnostic); }
             }
             if event_tx.send(event).is_err() {
                 break;
@@ -650,6 +696,9 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
     (cmd_tx, event_rx, handle)
 }
 
+fn elapsed_ms(start: std::time::Instant) -> u64 {
+    start.elapsed().as_millis().min(3_600_000) as u64
+}
 fn readiness_text(r: &windows_network::Readiness) -> String {
     let mut text = format!(
         "Проверки Windows: препятствий {}, предупреждений {}, локальных адаптеров {}. {}",
