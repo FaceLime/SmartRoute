@@ -301,6 +301,24 @@ fn socks_auth(port: u16, secret: &str) -> Result<()> {
     }
     Ok(())
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TunStartStage {
+    Preflight,
+    RecoveryMarker,
+    Compile,
+    CoreBootstrap,
+    PostBootstrapPreflight,
+    RouteSelection,
+    EnableTun,
+    CaptureObservation,
+    Rollback,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TunStartFailure {
+    pub stage: TunStartStage,
+    pub error: Error,
+    pub observation: Option<crate::windows_network::Observation>,
+}
 /// A session is an owned process set. No attaching to arbitrary running processes.
 struct SystemRun {
     before: crate::windows_network::Snapshot,
@@ -469,18 +487,35 @@ impl CoreSession {
         mihomo: &VerifiedCore,
         xray: Option<&VerifiedCore>,
     ) -> Result<Self> {
+        Self::start_tun_detailed(plan, root, mihomo, xray).map_err(|failure| failure.error)
+    }
+    /// A fixed diagnostic stage and observation category distinguish stale
+    /// preparation, bootstrap, real capture failure and uncertain rollback.
+    /// No raw route, endpoint, path or core output is included.
+    pub fn start_tun_detailed(
+        plan: crate::tun::AuthorizedTun,
+        root: &Path,
+        mihomo: &VerifiedCore,
+        xray: Option<&VerifiedCore>,
+    ) -> std::result::Result<Self, TunStartFailure> {
+        use crate::windows_network::Observation;
+        use TunStartStage::*;
+        let fail = |stage, error| TunStartFailure { stage, error, observation: None };
         if !cfg!(windows) {
-            return Err(Error::Platform);
+            return Err(fail(Preflight, Error::Platform));
         }
-        plan.fresh(&[])?;
-        let dir = crate::safe_fs::DirectoryLock::open(root)?;
+        plan.fresh(&[]).map_err(|e| fail(Preflight, e))?;
+        let dir = crate::safe_fs::DirectoryLock::open(root).map_err(|e| fail(RecoveryMarker, e))?;
         let marker = dir.path.join("tun-recovery.json");
         match crate::safe_fs::plain_file(&marker) {
             Err(Error::Missing) => (),
-            Ok(_) => return Err(Error::Recovery),
-            Err(e) => return Err(e),
+            // A previous stop may have encountered a Windows topology change and
+            // deliberately retained its marker. Reconcile only through the same
+            // residue checks as explicit recovery; never change foreign networking.
+            Ok(_) => recover_marker(root).map_err(|e| fail(RecoveryMarker, e))?,
+            Err(e) => return Err(fail(RecoveryMarker, e)),
         }
-        let (ports, held) = reserve_ports(&plan.plan.state)?;
+        let (ports, held) = reserve_ports(&plan.plan.state).map_err(|e| fail(Compile, e))?;
         let secret = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
@@ -490,24 +525,28 @@ impl CoreSession {
             "SmartRoute-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         );
-        let compiled = crate::tun::compile(&plan, ports, secret, &device, xray)?;
-        let mut session = Self::start_compiled(compiled, held, root, mihomo, xray)?;
-        plan.fresh(&session.owned_pids())?;
-        let actual = session.api(Method::GET, "/proxies", None)?;
+        let compiled = crate::tun::compile(&plan, ports, secret, &device, xray)
+            .map_err(|e| fail(Compile, e))?;
+        let mut session = Self::start_compiled(compiled, held, root, mihomo, xray)
+            .map_err(|e| fail(CoreBootstrap, e))?;
+        plan.fresh(&session.owned_pids()).map_err(|e| fail(PostBootstrapPreflight, e))?;
+        let actual = session.api(Method::GET, "/proxies", None)
+            .map_err(|e| fail(RouteSelection, e))?;
         for (g, wanted) in &plan.plan.routes.selected {
             if actual["proxies"][format!("SR-{g}")]["now"].as_str() != Some(wanted) {
-                return Err(Error::Conflict);
+                return Err(fail(RouteSelection, Error::Conflict));
             }
         }
-        let marker_data=serde_json::to_vec(&json!({"version":1,"device":device,"session":uuid::Uuid::new_v4().simple().to_string()})).map_err(|_|Error::Invalid)?;
+        let marker_data=serde_json::to_vec(&json!({"version":1,"device":device,"session":uuid::Uuid::new_v4().simple().to_string()}))
+            .map_err(|_| fail(RecoveryMarker, Error::Invalid))?;
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&marker)
-            .map_err(|_| Error::Recovery)?;
+            .map_err(|_| fail(RecoveryMarker, Error::Recovery))?;
         file.write_all(&marker_data)
             .and_then(|_| file.sync_all())
-            .map_err(|_| Error::Recovery)?;
+            .map_err(|_| fail(RecoveryMarker, Error::Recovery))?;
         drop(file);
         session.system = Some(SystemRun {
             before: plan.plan.before,
@@ -524,32 +563,42 @@ impl CoreSession {
                 "/configs",
                 Some(json!({"tun":tun})),
                 Duration::from_secs(12),
-            )?;
-            let actual = session.api(Method::GET, "/configs", None)?;
+            ).map_err(|e| fail(EnableTun, e))?;
+            let actual = session.api(Method::GET, "/configs", None)
+                .map_err(|e| fail(EnableTun, e))?;
             if actual.pointer("/tun/enable").and_then(Value::as_bool) != Some(true)
                 || actual.pointer("/tun/device").and_then(Value::as_str) != Some(device.as_str())
             {
-                return Err(Error::Conflict);
+                return Err(fail(EnableTun, Error::Conflict));
             }
             let start = Instant::now();
             loop {
                 if !session.running() {
-                    return Err(Error::Io);
+                    return Err(fail(CaptureObservation, Error::Io));
                 }
-                if session.system_observation() == crate::windows_network::Observation::Ready {
+                let observation = session.system_observation();
+                if observation == Observation::Ready {
                     return Ok(());
                 }
                 if start.elapsed() > Duration::from_secs(8) {
-                    return Err(Error::Conflict);
+                    return Err(TunStartFailure {
+                        stage: CaptureObservation,
+                        error: Error::Conflict,
+                        observation: Some(observation),
+                    });
                 }
                 thread::sleep(Duration::from_millis(250));
             }
         })();
-        if let Err(e) = result {
+        if let Err(failure) = result {
             if session.stop_system().is_err() {
-                return Err(Error::Recovery);
+                return Err(TunStartFailure {
+                    stage: Rollback,
+                    error: Error::Recovery,
+                    observation: failure.observation,
+                });
             }
-            return Err(e);
+            return Err(failure);
         }
         Ok(session)
     }
@@ -567,6 +616,14 @@ impl CoreSession {
             }
             Err(_) => Observation::ForeignConflict,
         }
+    }
+    /// Network diagnostics during TUN must project out independently verified
+    /// owned capture, not report our own adapter as a foreign VPN.
+    pub fn system_readiness(&self) -> Result<crate::windows_network::Readiness> {
+        use crate::windows_network;
+        let s = self.system.as_ref().ok_or(Error::Conflict)?;
+        let after = windows_network::read_snapshot(&self.owned_pids())?;
+        windows_network::active_readiness(&s.before, &after, &s.device, s.allow_new_local_dns)
     }
     fn stop_system(&mut self) -> Result<()> {
         use crate::windows_network::{self, Observation};
@@ -728,6 +785,16 @@ impl CoreSession {
         }
         self.probe_target(node, &preset.2, &preset.3, timeout)
     }
+    /// An independent anonymous API check must never upgrade a restricted
+    /// Claude Web response into available. Only used for manual diagnostics.
+    pub fn probe_anthropic_api(&mut self, node: &str, timeout: Duration) -> crate::policy::Probe {
+        if node == "REJECT" || !self.running()
+            || !self.allowed.get("SR-anthropic").is_some_and(|s| s.contains(node))
+        {
+            return crate::probe::outcome("error", "probe_selector_failed", None, None);
+        }
+        self.probe_target(node, "https://api.anthropic.com/v1/models", "401", timeout)
+    }
     /// Explicit node-only latency/HTTPS test via the fixed default test target.
     /// The isolated authenticated probe selector must contain the node; no
     /// production service selector or route is changed.
@@ -806,7 +873,7 @@ impl Drop for CoreSession {
 /// Explicit marker recovery after a prior crash. No OS settings are changed;
 /// only the native marker is removed when no capture remnants can be observed.
 pub fn recover_marker(root: &Path) -> Result<()> {
-    use crate::windows_network::{self, Reason};
+    use crate::windows_network;
     let dir = crate::safe_fs::DirectoryLock::open(root)?;
     let marker = dir.path.join("tun-recovery.json");
     let f = crate::safe_fs::lock_file(&marker)?;
@@ -827,20 +894,7 @@ pub fn recover_marker(root: &Path) -> Result<()> {
         return Err(Error::Insecure);
     }
     let snapshot = windows_network::read_snapshot(&[])?;
-    let r = windows_network::assess(&snapshot);
-    if r.blockers.iter().any(|c| c.reason != Reason::Admin)
-        || snapshot.adapters.iter().any(|a| {
-            a.name == name && a.up
-                || a.dns
-                    .iter()
-                    .any(|ip| matches!(ip.to_string().as_str(), "198.18.0.2" | "fdfe:dcba:9876::2"))
-        })
-        || snapshot.routes.iter().any(|r| {
-            r.prefix.prefix_len() == 1
-                || r.prefix.to_string().starts_with("198.18.0.")
-                || r.prefix.to_string().starts_with("fdfe:dcba:9876::")
-        })
-    {
+    if !windows_network::marker_recovery_safe(&snapshot, name) {
         return Err(Error::Recovery);
     }
     let mut f = crate::safe_fs::lock_file(&marker)?;

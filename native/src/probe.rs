@@ -126,14 +126,20 @@ fn classify(code: u16, region: bool, spec: &str, delay: Option<f64>) -> Probe {
     if code == 403 && region {
         return outcome("uncertain", "http_region_denied", delay, codeopt);
     }
-    if matches!(code, 403 | 429) {
-        return outcome("uncertain", "http_access_or_rate_limit", delay, codeopt);
+    if code == 403 {
+        return outcome("uncertain", "http_forbidden", delay, codeopt);
+    }
+    if code == 429 {
+        return outcome("uncertain", "http_rate_limit", delay, codeopt);
     }
     if code < 500 && expected(code, spec) {
         return outcome("ok", "expected_http_status", delay, codeopt);
     }
-    if matches!(code, 401 | 405) {
-        return outcome("uncertain", "http_access_or_rate_limit", delay, codeopt);
+    if code == 401 {
+        return outcome("uncertain", "http_auth_required", delay, codeopt);
+    }
+    if code == 405 {
+        return outcome("uncertain", "http_method_not_allowed", delay, codeopt);
     }
     outcome("fail", "unexpected_http_status", delay, codeopt)
 }
@@ -173,10 +179,12 @@ pub(crate) fn https(port: u16, secret: &str, target: &str, spec: &str, timeout: 
         Err(_) => return outcome("error", "probe_internal_error", None, None),
     };
     let started = Instant::now();
-    let response = match client
-        .get(target)
-        .header("Accept-Encoding", "identity")
-        .send()
+    let anthropic_api = target.host_str() == Some("api.anthropic.com") && target.path() == "/v1/models";
+    let mut request = client.get(target)
+        .header("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
+        .header("Accept-Encoding", "identity");
+    if anthropic_api { request = request.header("anthropic-version", "2023-06-01"); }
+    let response = match request.send()
     {
         Ok(r) => r,
         Err(e) => {
@@ -209,6 +217,12 @@ mod tests {
             let p = classify(code, false, "200-499", Some(8.));
             assert_eq!(p.evidence().reachability, Reachability::Responded);
             assert_ne!(p.evidence().service_status, ServiceStatus::ExpectedResponse);
+        }
+        for (code, reason) in [(401, "http_auth_required"), (403, "http_forbidden"), (405, "http_method_not_allowed"), (429, "http_rate_limit")] {
+            let p = classify(code, false, "200-299", Some(8.));
+            assert_eq!(p.reason.as_deref(), Some(reason));
+            assert_eq!(p.evidence().reachability, Reachability::Responded);
+            assert_eq!(p.evidence().service_status, ServiceStatus::Restricted);
         }
         assert_eq!(
             classify(401, false, "401", None).evidence().service_status,

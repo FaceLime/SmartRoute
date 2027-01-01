@@ -110,7 +110,13 @@ impl Probe {
             {
                 return evidence(Responded, S::LegalRestriction);
             }
-            if status == "uncertain" && reason == "http_access_or_rate_limit" && restricted {
+            if status == "uncertain"
+                && restricted
+                && (reason == "http_access_or_rate_limit"
+                    || matches!((code, reason),
+                        (401, "http_auth_required") | (403, "http_forbidden")
+                        | (405, "http_method_not_allowed") | (429, "http_rate_limit")))
+            {
                 return evidence(Responded, S::Restricted);
             }
             if status == "fail" && reason == "unexpected_http_status" {
@@ -443,6 +449,12 @@ mod tests {
         assert_eq!(p.evidence().reachability, Reachability::Responded);
         assert_eq!(p.evidence().service_status, ServiceStatus::Restricted);
         assert_eq!(p.backoff(), 600);
+        for (code, reason) in [(401, "http_auth_required"), (403, "http_forbidden"), (405, "http_method_not_allowed"), (429, "http_rate_limit")] {
+            let p = probe("uncertain", reason, Some(code));
+            assert_eq!(p.evidence().reachability, Reachability::Responded);
+            assert_eq!(p.evidence().service_status, ServiceStatus::Restricted);
+        }
+        assert_eq!(probe("uncertain", "http_forbidden", Some(401)).evidence().service_status, ServiceStatus::Unknown);
         assert_eq!(
             probe("uncertain", "http_region_denied", Some(403))
                 .evidence()

@@ -232,7 +232,11 @@ impl AuthorizedTun {
     }
     pub(crate) fn fresh(&self, owned: &[u32]) -> Result<()> {
         if self.plan.created.elapsed() > Duration::from_secs(120)
-            || windows_network::read_snapshot(owned)? != self.plan.before
+            || !windows_network::activation_current(
+                &self.plan.before,
+                &windows_network::read_snapshot(owned)?,
+                self.allow_new_local_dns,
+            )
         {
             return Err(Error::Conflict);
         }

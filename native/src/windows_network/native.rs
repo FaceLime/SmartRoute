@@ -472,7 +472,7 @@ fn processes(owned: &[u32]) -> Result<Vec<Process>> {
         Err(Error::Limit)
     }
 }
-pub fn read_snapshot(owned: &[u32]) -> Result<Snapshot> {
+fn read_snapshot_once(owned: &[u32]) -> Result<Snapshot> {
     let mut map = interfaces()?;
     families(&mut map)?;
     addresses(&mut map)?;
@@ -495,6 +495,19 @@ pub fn read_snapshot(owned: &[u32]) -> Result<Snapshot> {
         routes,
         processes,
     })
+}
+// Windows API tables are read separately. A device arriving during the
+// enumeration can temporarily produce mismatched LUID/index rows even when
+// the eventual topology is harmless. Retry only the read-only inconsistent
+// sample; a consistent snapshot with a real conflict is assessed immediately.
+pub fn read_snapshot(owned: &[u32]) -> Result<Snapshot> {
+    for attempt in 0..3 {
+        match read_snapshot_once(owned) {
+            Err(Error::Conflict) if attempt < 2 => std::thread::sleep(std::time::Duration::from_millis(50)),
+            result => return result,
+        }
+    }
+    unreachable!()
 }
 #[cfg(test)]
 mod tests {

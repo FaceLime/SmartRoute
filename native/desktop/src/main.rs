@@ -67,6 +67,10 @@ fn probe_kind(s: &str) -> i32 {
         3
     } else if s.starts_with("Правовое ограничение")
         || s.starts_with("Доступ/частота")
+        || s.starts_with("Требуется авторизация")
+        || s.starts_with("Доступ ограничен")
+        || s.starts_with("Слишком много запросов")
+        || s.starts_with("Метод не поддержан")
         || s.starts_with("Неожиданный")
     {
         4
@@ -86,6 +90,34 @@ fn update_probe(ui: &AppWindow, id: &str, result: &str) {
             }
         }
     }
+}
+// Measurements belong to the route and policy that were tested, not merely
+// to the name of a service. Draft/owner changes invalidate affected cards.
+fn invalidate_changed_results(
+    results: &mut std::collections::BTreeMap<String, String>,
+    previous: &State,
+    next: &State,
+) {
+    results.retain(|id, _| {
+        previous.groups.get(id).zip(next.groups.get(id)).is_some_and(|(a,b)| {
+            a.mode == b.mode && a.pin == b.pin && a.selected == b.selected
+                && a.region == b.region && a.allow_direct == b.allow_direct
+                && a.paused == b.paused
+        })
+    });
+}
+fn clear_session_results(ui: &AppWindow, runtime: &mut Runtime) {
+    runtime.results.clear();
+    let nodes = ui.get_nodes();
+    for i in 0..nodes.row_count() {
+        if let Some(mut row) = nodes.row_data(i) {
+            if !row.excluded {
+                row.state = txt("Не проверен");
+                nodes.set_row_data(i, row);
+            }
+        }
+    }
+    render(ui, &runtime.state, &runtime.results);
 }
 fn sync_rows<T: Clone + 'static>(
     old: ModelRc<T>,
@@ -182,7 +214,7 @@ fn render(ui: &AppWindow, state: &State, results: &std::collections::BTreeMap<St
         .iter()
         .map(|p| {
             let g = &state.groups[&p.0];
-            let id = if g.pin.is_empty() {
+            let id = if ui.get_running() || g.pin.is_empty() {
                 &g.selected
             } else {
                 &g.pin
@@ -193,7 +225,7 @@ fn render(ui: &AppWindow, state: &State, results: &std::collections::BTreeMap<St
                 labels.get(id.as_str()).copied().unwrap_or(id)
             };
             let opts = smartroute_native::policy::allowed(g, &all_nodes, &p.0);
-            let selected_index = opts.iter().position(|v| v == id).unwrap_or(0) as i32;
+            let selected_index = opts.iter().position(|v| v == id).map(|p| p as i32).unwrap_or(-1);
             let labels = opts
                 .iter()
                 .map(|id| txt(labels.get(id.as_str()).copied().unwrap_or(id)))
@@ -273,6 +305,7 @@ fn save_state(ui: &AppWindow, r: &mut Runtime, candidate: State) {
         .and_then(|v| v.save(&candidate))
     {
         Ok(()) => {
+            invalidate_changed_results(&mut r.results, &r.state, &candidate);
             r.state = candidate;
             render(ui, &r.state, &r.results);
             render_settings(ui, &r.state);
@@ -885,11 +918,7 @@ fn app(
             if let Some(ui) = weak.upgrade() {
                 let r = r.borrow();
                 if let Some(group) = r.state.groups.get(g.as_str()) {
-                    let n = if group.pin.is_empty() {
-                        &group.selected
-                    } else {
-                        &group.pin
-                    };
+                    let n = &group.selected;
                     if n.is_empty() || n == "REJECT" {
                         ui.set_status(txt("Сначала выберите маршрут"));
                         return;
@@ -941,6 +970,8 @@ fn app(
                     return;
                 };
                 if ui.get_running() {
+                    r.results.remove(g.as_str());
+                    update_probe(&ui, &g, "Не проверен");
                     ui.set_busy(true);
                     if t.send(Command::Select(g.to_string(), n)).is_err() {
                         ui.set_busy(false);
@@ -1057,7 +1088,10 @@ fn app(
         ui.on_check_all(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_busy(true);
-                let _ = t.send(Command::CheckAll(r.borrow().state.clone()));
+                if t.send(Command::CheckAll(r.borrow().state.clone())).is_err() {
+                    ui.set_busy(false);
+                    ui.set_status(txt("Владелец сессии недоступен"));
+                }
             }
         });
         let _ = tx.send(Command::ScanApps);
@@ -1093,6 +1127,8 @@ fn app(
                             }
                             Event::StateReplaced(state, rev, status) => {
                                 let mut r = r.borrow_mut();
+                                let Runtime { results, state: old_state, .. } = &mut *r;
+                                invalidate_changed_results(results, old_state, &state);
                                 r.state = state;
                                 if let Some(c) = r.vault.as_ref() {
                                     c.adopt(rev);
@@ -1181,6 +1217,8 @@ fn app(
                                 ui.set_status(txt("Диагностический отчёт сохранён"));
                             }
                             Event::AutoSelected(g, _n, reason) => {
+                                r.borrow_mut().results.remove(&g);
+                                update_probe(&ui, &g, "Не проверен");
                                 ui.set_status(txt(format!(
                                     "Автоматически переключён {g}: {reason}"
                                 )));
@@ -1231,11 +1269,13 @@ fn app(
                             }
                             Event::Running(running, s) => {
                                 ui.set_running(running);
+                                clear_session_results(&ui, &mut r.borrow_mut());
                                 ui.set_status(txt(s));
                             }
                             Event::Stopped => {
                                 ui.set_running(false);
                                 ui.set_tun_active(false);
+                                clear_session_results(&ui, &mut r.borrow_mut());
                                 ui.set_status(txt("Собственные ядра остановлены"));
                             }
                             Event::TunPrepared(s) => {
@@ -1252,19 +1292,26 @@ fn app(
                                 ui.set_running(true);
                                 ui.set_tun_active(true);
                                 ui.set_tun_pending(false);
+                                clear_session_results(&ui, &mut r.borrow_mut());
                                 ui.set_status(txt(s));
                             }
                             Event::TunStopped(s) => {
                                 ui.set_running(false);
                                 ui.set_tun_active(false);
                                 ui.set_tun_pending(false);
+                                clear_session_results(&ui, &mut r.borrow_mut());
                                 ui.set_status(txt(s));
                             }
                             Event::Readiness(s) => {
                                 ui.set_readiness(txt(s));
                                 ui.set_status(txt("Проверка Windows выполнена"));
                             }
-                            Event::Failed(e) => ui.set_status(error(e)),
+                            Event::Failed(e) => {
+                                // Restore the selection displayed in case a hot switch was rejected.
+                                let r = r.borrow();
+                                render(&ui, &r.state, &r.results);
+                                ui.set_status(error(e));
+                            }
                             Event::NodeProbe(id, result) => {
                                 let model = ui.get_nodes();
                                 for i in 0..model.row_count() {
@@ -1294,9 +1341,55 @@ fn app(
             },
         );
     }
+    let smoke_timer = slint::Timer::default();
     if smoke {
-        slint::Timer::single_shot(Duration::from_millis(250), || {
-            let _ = slint::quit_event_loop();
+        // Offline UI-only fixtures: render all pages at the reported narrow
+        // width, then exercise the wider, two-column service test layout.
+        ui.window().set_size(slint::LogicalSize::new(740.0, 650.0));
+        ui.set_ready(true);
+        ui.set_running(true);
+        ui.set_tun_active(true);
+        ui.set_readiness(txt("Проверка Windows: активные маршруты и DNS. Предупреждение: очень длинное имя виртуального интерфейса для проверки переноса строки. Необходимо показать весь текст, без горизонтального прокручивания.\nОбнаружены локальные адаптеры."));
+        ui.set_nodes(ModelRc::new(VecModel::from(vec![NodeRow {
+            id: txt("smoke-node"),
+            name: txt("Тестовый сервер · длинное название для проверки узкого окна · IPv4-only"),
+            protocol: txt("vless"),
+            backend: txt("Xray"),
+            state: txt("Ответ соответствует ожидаемому · HTTP 204 · 142 мс"),
+            excluded: false,
+        }])));
+        let group_model = ui.get_groups();
+        for i in 0..group_model.row_count() {
+            if let Some(mut row) = group_model.row_data(i) {
+                row.route = txt("Синтетический тестовый маршрут · очень длинное название");
+                row.options = ModelRc::new(VecModel::from(vec![row.route.clone(), txt("DIRECT")]));
+                row.selected_index = 0;
+                let label = match i % 4 {
+                    0 => "Ответ соответствует ожидаемому · HTTP 200 · 142 мс",
+                    1 => "Требуется авторизация · HTTP 401 · 101 мс",
+                    2 => "Доступ ограничен · HTTP 403 · 93 мс",
+                    _ => "Региональное ограничение · HTTP 403 · 88 мс",
+                };
+                row.result = txt(label);
+                row.result_kind = probe_kind(label);
+                group_model.set_row_data(i, row);
+            }
+        }
+        let weak = ui.as_weak();
+        let step = std::cell::Cell::new(0);
+        smoke_timer.start(slint::TimerMode::Repeated, Duration::from_millis(90), move || {
+            if let Some(ui) = weak.upgrade() {
+                let i = step.get();
+                step.set(i+1);
+                match i {
+                    0..=8 => ui.set_page(i),
+                    9 => {
+                        ui.window().set_size(slint::LogicalSize::new(1120.0, 760.0));
+                        ui.set_page(8);
+                    }
+                    _ => { let _ = slint::quit_event_loop(); }
+                }
+            }
         });
     }
     ui.run()?;

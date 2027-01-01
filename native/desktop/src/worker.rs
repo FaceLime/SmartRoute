@@ -101,10 +101,42 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
             } else {
                 None
             };
-            CoreSession::start_tun(plan, &data, &m, x.as_ref())
+            CoreSession::start_tun_detailed(plan, &data, &m, x.as_ref()).map_err(|failure| {
+                // Bounded internal enums only: never raw core output or addresses.
+                use smartroute_native::runtime::TunStartStage::*;
+                if let Some(h) = history.as_ref() {
+                    let action = match failure.stage {
+                        Preflight => Action::TunStartPreflight,
+                        RecoveryMarker => Action::TunStartRecoveryMarker,
+                        Compile => Action::TunStartCompile,
+                        CoreBootstrap => Action::TunStartCoreBootstrap,
+                        PostBootstrapPreflight => Action::TunStartPostBootstrap,
+                        RouteSelection => Action::TunStartRouteSelection,
+                        EnableTun => Action::TunStartEnable,
+                        CaptureObservation => Action::TunStartCapture,
+                        Rollback => Action::TunStartRollback,
+                    };
+                    let _ = h.event(action, Outcome::Error);
+                }
+                let stage = match failure.stage {
+                    Preflight => "повторная проверка Windows",
+                    RecoveryMarker => "проверка предыдущего TUN",
+                    Compile => "подготовка конфигурации",
+                    CoreBootstrap => "запуск ядер",
+                    PostBootstrapPreflight => "проверка Windows после запуска ядер",
+                    RouteSelection => "проверка выбранных маршрутов",
+                    EnableTun => "включение TUN",
+                    CaptureObservation => "контроль маршрутов и DNS",
+                    Rollback => "восстановление сети",
+                };
+                let _ = event_tx.send(Event::Readiness(format!("Ошибка запуска TUN: {stage}; код {:?}; проверка {:?}", failure.error, failure.observation)));
+                failure.error
+            })
         };
         loop {
-            let cmd = match cmd_rx.recv_timeout(Duration::from_secs(3)) {
+            // Keep batch checks responsive between origins; pending commands still win.
+            let wait = if batch.is_empty() { Duration::from_secs(3) } else { Duration::from_millis(100) };
+            let cmd = match cmd_rx.recv_timeout(wait) {
                 Ok(c) => c,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -162,7 +194,15 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                             } else {
                                 "Ядро остановлено, восстановление сети не подтверждено"
                             };
-                            if event_tx.send(Event::TunStopped(msg.into())).is_err() {
+                            if let Some(h) = history.as_ref() {
+                                let _ = h.event(Action::TunStopObservation, Outcome::Error);
+                                let _ = h.event(Action::Stop, if restored.is_ok() { Outcome::Ok } else { Outcome::Error });
+                            }
+                            active_state = None;
+                            pending_state = None;
+                            prepared = None;
+                            batch.clear();
+                            if event_tx.send(Event::TunStopped(format!("{msg} · причина: {observation:?}"))).is_err() {
                                 break;
                             }
                         }
@@ -207,32 +247,43 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                                 active_state = Some(state);
                                 session = Some(s);
                                 scheduler = Scheduler::default();
+                                if let Some(h) = history.as_ref() { let _ = h.event(Action::NetworkRecovery, Outcome::Ok); }
                                 let _ = event_tx.send(Event::TunRunning(
                                     "TUN автоматически восстановлен; маршруты не изменены".into(),
                                     routes,
                                 ));
                             }
-                            Err(_) => {
-                                let _=event_tx.send(Event::TunStopped("Автоматическое восстановление не подтверждено; проверьте сеть и подключитесь явно".into()));
+                            Err(e) => {
+                                if let Some(h) = history.as_ref() { let _ = h.event(Action::NetworkRecovery, Outcome::Error); }
+                                let _=event_tx.send(Event::TunStopped(format!("Автоматическое восстановление не подтверждено ({e:?}); проверьте сеть и подключитесь явно")));
                             }
                         }
                     }
-                    if let Some((g, n, t)) = batch.pop_front() {
+                    if let Some((g, _queued_node, t)) = batch.pop_front() {
                         if let Some(s) = session.as_mut() {
+                            // Read the actual route at execution time, not the queued/draft route.
+                            let n = match s.selected(&g) {
+                                Ok(n) => n,
+                                Err(_) => {
+                                    let _ = event_tx.send(Event::BackgroundProbe(g, "Проверка не завершена: текущий маршрут неизвестен".into()));
+                                    continue;
+                                }
+                            };
                             let label = if n == "REJECT" {
                                 "REJECT · заблокировано".into()
                             } else {
                                 let p = s.probe_preset(
                                     &g,
                                     &n,
-                                    Duration::from_secs(u64::from(t.min(5))),
+                                    Duration::from_secs(u64::from(t.clamp(2, 20))),
                                 );
                                 if let Some(h) = history.as_ref() {
                                     let _ = h.record(&g, &n, &p, smartroute_native::history::now());
+                                    let _ = h.event(Action::Probe, probe_outcome(&p));
                                 }
                                 measured
-                                    .insert((g.clone(), n), (p.clone(), std::time::Instant::now()));
-                                probe_label(&p)
+                                    .insert((g.clone(), n.clone()), (p.clone(), std::time::Instant::now()));
+                                manual_probe_label(s, &g, &n, &p, t, history.as_ref())
                             };
                             let _ = event_tx.send(Event::BackgroundProbe(g, label));
                         } else {
@@ -263,9 +314,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                 Command::ConfirmTun => Some(Action::TunStart),
                 Command::Stop => Some(Action::Stop),
                 Command::Select(..) => Some(Action::RouteSelect),
-                Command::Probe(..) | Command::ProbeNode(..) | Command::CheckAll(_) => {
-                    Some(Action::Probe)
-                }
+                Command::Probe(..) | Command::ProbeNode(..) | Command::CheckAll(_) => None,
                 Command::FetchSubscription(..) => Some(Action::SubscriptionFetch),
                 Command::Readiness => Some(Action::WindowsSnapshot),
                 Command::Recover => Some(Action::NetworkRecovery),
@@ -480,14 +529,21 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                             routes,
                         )
                     }
-                    Err(e) => Event::Failed(e),
+                    Err(e) => {
+                        pending_state = None;
+                        active_state = None;
+                        Event::Failed(e)
+                    }
                 },
                 Command::CancelTun => {
                     prepared = None;
+                    pending_state = None;
                     Event::TunCancelled
                 }
                 Command::Stop => {
                     prepared = None;
+                    pending_state = None;
+                    active_state = None;
                     match session.take() {
                         Some(s) => {
                             let system = s.system_active();
@@ -504,9 +560,15 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                         None => Event::Stopped,
                     }
                 }
-                Command::Readiness => match windows_network::read_snapshot(&[]) {
-                    Ok(s) => Event::Readiness(readiness_text(&windows_network::assess(&s))),
-                    Err(e) => Event::Failed(e),
+                Command::Readiness => {
+                    let readiness = match session.as_ref().filter(|s| s.system_active()) {
+                        Some(s) => s.system_readiness(),
+                        None => windows_network::read_snapshot(&[]).map(|s| windows_network::assess(&s)),
+                    };
+                    match readiness {
+                        Ok(r) => Event::Readiness(readiness_text(&r)),
+                        Err(e) => Event::Failed(e),
+                    }
                 },
                 Command::Select(g, n) => match session.as_mut() {
                     Some(s) => match s.select(&g, &n) {
@@ -530,52 +592,30 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                         let p = s.probe_node(&n, Duration::from_secs(u64::from(t.clamp(2, 30))));
                         if let Some(h) = history.as_ref() {
                             let _ = h.record("default", &n, &p, smartroute_native::history::now());
+                            let _ = h.event(Action::Probe, probe_outcome(&p));
                         }
                         Event::NodeProbe(n, probe_label(&p))
                     }
                     None => Event::Failed(Error::Conflict),
                 },
-                Command::Probe(g, n, t) => match session.as_mut() {
-                    Some(s) => {
-                        let p = s.probe_preset(&g, &n, Duration::from_secs(u64::from(t)));
+                Command::Probe(g, _requested_node, t) => match session.as_mut() {
+                    Some(s) => match s.selected(&g) {
+                        Ok(n) if n == "REJECT" => Event::Probe(g, "REJECT · заблокировано".into()),
+                        Ok(n) => {
+                        let p = s.probe_preset(&g, &n, Duration::from_secs(u64::from(t.clamp(2, 20))));
                         if let Some(h) = history.as_ref() {
                             let _ = h.record(&g, &n, &p, smartroute_native::history::now());
+                            let _ = h.event(Action::Probe, probe_outcome(&p));
                         }
-                        let evidence = p.evidence();
                         measured.insert(
                             (g.clone(), n.clone()),
                             (p.clone(), std::time::Instant::now()),
                         );
-                        use smartroute_native::policy::ServiceStatus::*;
-                        let label = match evidence.service_status {
-                            ExpectedResponse => "Ответ соответствует ожидаемому",
-                            RegionalRestriction => "Региональное ограничение",
-                            LegalRestriction => "Правовое ограничение",
-                            Restricted => "Доступ/частота запросов ограничены",
-                            ServiceError => "Ошибка сервиса",
-                            UnexpectedResponse => "Неожиданный HTTP-ответ",
-                            Unknown => {
-                                if evidence.reachability
-                                    == smartroute_native::policy::Reachability::TransportFailed
-                                {
-                                    "Сетевое соединение не подтверждено"
-                                } else {
-                                    "Проверка не завершена"
-                                }
-                            }
-                        };
-                        let detail = format!(
-                            "{}{}{}",
-                            label,
-                            p.http_code
-                                .map(|n| format!(" · HTTP {n}"))
-                                .unwrap_or_default(),
-                            p.delay
-                                .map(|v| format!(" · {} мс", v as u64))
-                                .unwrap_or_default()
-                        );
+                        let detail = manual_probe_label(s, &g, &n, &p, t, history.as_ref());
                         Event::Probe(g, detail)
-                    }
+                        }
+                        Err(e) => Event::Failed(e),
+                    },
                     None => Event::Failed(Error::Missing),
                 },
                 Command::Shutdown => break,
@@ -682,13 +722,36 @@ fn scan_async(tx: &Sender<Event>, running: &std::sync::Arc<std::sync::atomic::At
         running.store(false, Ordering::Release);
     });
 }
+/// The web result remains the first/authoritative label for the card and
+/// routing policy. The API result only provides additional connectivity evidence.
+fn manual_probe_label(s: &mut CoreSession, group: &str, node: &str, web: &Probe, timeout: u32, history: Option<&History>) -> String {
+    let label = probe_label(web);
+    if group != "anthropic" { return label; }
+    let api = s.probe_anthropic_api(node, Duration::from_secs(u64::from(timeout.clamp(2, 5))));
+    if let Some(h) = history { let _ = h.event(Action::AnthropicApiProbe, probe_outcome(&api)); }
+    format!("{label} · Claude Web\nAPI (без ключа): {}", probe_label(&api))
+}
+fn probe_outcome(p: &Probe) -> Outcome {
+    match p.evidence().service_status {
+        ServiceStatus::ExpectedResponse => Outcome::Ok,
+        _ if p.status == "fail" || p.status == "error" => Outcome::Error,
+        _ => Outcome::Uncertain,
+    }
+}
 fn probe_label(p: &Probe) -> String {
     let evidence = p.evidence();
     let label = match evidence.service_status {
+        ServiceStatus::ExpectedResponse if p.http_code == Some(401) => "Ответ соответствует ожидаемому: API требует авторизацию",
         ServiceStatus::ExpectedResponse => "Ответ соответствует ожидаемому",
         ServiceStatus::RegionalRestriction => "Региональное ограничение",
         ServiceStatus::LegalRestriction => "Правовое ограничение",
-        ServiceStatus::Restricted => "Доступ/частота запросов ограничены",
+        ServiceStatus::Restricted => match p.http_code {
+            Some(401) => "Требуется авторизация",
+            Some(403) => "Доступ ограничен; регион не подтверждён",
+            Some(429) => "Слишком много запросов",
+            Some(405) => "Метод не поддержан",
+            _ => "Доступ/частота запросов ограничены",
+        },
         ServiceStatus::ServiceError => "Ошибка сервиса",
         ServiceStatus::UnexpectedResponse => "Неожиданный HTTP-ответ",
         ServiceStatus::Unknown => {
@@ -700,14 +763,15 @@ fn probe_label(p: &Probe) -> String {
         }
     };
     format!(
-        "{}{}{}",
+        "{}{}{} · {}",
         label,
         p.http_code
             .map(|n| format!(" · HTTP {n}"))
             .unwrap_or_default(),
         p.delay
             .map(|v| format!(" · {} мс", v as u64))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        smartroute_native::history::local_time_label()
     )
 }
 #[derive(Default)]
@@ -876,7 +940,9 @@ impl Scheduler {
                     }
                 }
             }
-            return Some(Event::BackgroundProbe(g.clone(), probe_label(&p)));
+            // A reserve candidate is not the selected route. Do not display its
+            // result on the active service card unless selection was confirmed.
+            return (n == current).then(|| Event::BackgroundProbe(g.clone(), probe_label(&p)));
         }
         None
     }

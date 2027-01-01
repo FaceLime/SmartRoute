@@ -18,6 +18,10 @@ pub fn now() -> f64 {
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.)
 }
+/// Display only the local test time, never an address or origin response.
+pub fn local_time_label() -> String {
+    chrono::Local::now().format("%H:%M:%S").to_string()
+}
 fn revision(group: &str) -> i32 {
     if matches!(group, "steam_chat" | "discord_media" | "anthropic") {
         1
@@ -30,6 +34,10 @@ const REASONS: &[&str] = &[
     "http_region_denied",
     "http_legal_restriction",
     "http_access_or_rate_limit",
+    "http_auth_required",
+    "http_forbidden",
+    "http_rate_limit",
+    "http_method_not_allowed",
     "unexpected_http_status",
     "tls_certificate",
     "tls_handshake",
@@ -64,9 +72,20 @@ pub enum Action {
     IsolatedStart,
     TunPrepare,
     TunStart,
+    TunStartPreflight,
+    TunStartRecoveryMarker,
+    TunStartCompile,
+    TunStartCoreBootstrap,
+    TunStartPostBootstrap,
+    TunStartRouteSelection,
+    TunStartEnable,
+    TunStartCapture,
+    TunStartRollback,
+    TunStopObservation,
     Stop,
     RouteSelect,
     Probe,
+    AnthropicApiProbe,
     SubscriptionFetch,
     NetworkRecovery,
     WindowsSnapshot,
@@ -193,9 +212,20 @@ impl History {
                 "isolated_start",
                 "tun_prepare",
                 "tun_start",
+                "tun_start_preflight",
+                "tun_start_recovery_marker",
+                "tun_start_compile",
+                "tun_start_core_bootstrap",
+                "tun_start_post_bootstrap",
+                "tun_start_route_selection",
+                "tun_start_enable",
+                "tun_start_capture",
+                "tun_start_rollback",
+                "tun_stop_observation",
                 "stop",
                 "route_select",
                 "probe",
+                "anthropic_api_probe",
                 "subscription_fetch",
                 "network_recovery",
                 "windows_snapshot",

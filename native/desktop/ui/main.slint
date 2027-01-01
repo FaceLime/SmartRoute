@@ -15,11 +15,64 @@ component Metric inherits Rectangle {
         Text { text: root.value; color: #84e2c1; font-size: 24px; font-weight: 700; }
     }
 }
+// A page must wrap to the visible width, rather than inheriting the
+// unbounded preferred width of long server names or Windows diagnostics.
+component PageScroll inherits ScrollView {
+    horizontal-scrollbar-policy: always-off;
+    viewport-width: self.visible-width;
+}
+component ServiceCard inherits Rectangle {
+    in property <GroupRow> group;
+    in property <bool> ready;
+    in property <bool> running;
+    in property <bool> busy;
+    in property <bool> tun-pending;
+    in property <bool> show-result: true;
+    in-out property <bool> expanded: false;
+    callback choose(int);
+    callback probe();
+    callback strategy(int,string,bool,bool);
+    background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 9px;
+    vertical-stretch: 0;
+    VerticalLayout {
+        padding: 10px; spacing: 5px;
+        HorizontalLayout { spacing: 7px;
+            Text { text: root.group.name; color: #edf5fd; font-size: 15px; font-weight: 650; wrap: word-wrap; horizontal-stretch: 1; }
+            if root.show-result : Button { text: "↻ Тест"; enabled: root.ready && root.running && !root.busy && !root.tun-pending; clicked => { root.probe(); } }
+        }
+        if root.show-result : HorizontalLayout { spacing: 6px;
+            Rectangle { width: 23px; height: 23px; border-radius: 11px; background: root.group.result-kind == 1 ? #184b40 : root.group.result-kind == 3 ? #532c36 : root.group.result-kind == 0 ? #283b50 : #53432a;
+                Text { text: root.group.result-kind == 1 ? "✓" : root.group.result-kind == 2 ? "◎" : root.group.result-kind == 3 ? "×" : root.group.result-kind == 4 ? "!" : "○"; horizontal-alignment: center; vertical-alignment: center; font-weight: 700; color: root.group.result-kind == 1 ? #84e2c1 : root.group.result-kind == 3 ? #ff8992 : root.group.result-kind == 0 ? #a4b7ca : #f3c477; }
+            }
+            Text { text: root.group.result; color: root.group.result-kind == 1 ? #84e2c1 : root.group.result-kind == 3 ? #ff8992 : root.group.result-kind == 0 ? #a4b7ca : #f3c477; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; }
+        }
+        Text { text: "Стратегия: " + root.group.mode + (root.group.region != "" ? " · заданный регион " + root.group.region : ""); color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+        Text { text: "Маршрут: " + root.group.route; color: #edf5fd; font-size: 12px; wrap: word-wrap; }
+        HorizontalLayout { spacing: 7px;
+            ComboBox { min-width: 128px; horizontal-stretch: 1; model: root.group.options; current-index: root.group.selected-index; enabled: root.ready && !root.busy && !root.tun-pending && root.group.options.length > 0;
+                selected => { root.choose(self.current-index); }
+            }
+            Button { text: root.expanded ? "Свернуть" : "Стратегия"; clicked => { root.expanded = !root.expanded; } }
+        }
+        if root.expanded : VerticalLayout { spacing: 6px;
+            Text { text: root.running ? "Стратегия меняется при отключённом ядре. Выбор доступного маршрута выше работает без остановки TUN." : "Настройте стратегию и сохраните её."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+            HorizontalLayout { spacing: 6px;
+                mode-box := ComboBox { model:["DIRECT","VPN","Сначала DIRECT","Сначала VPN","Задержка","Стабильный","Закреплён","Регион","Авто","REJECT"]; current-index: root.group.mode-index; min-width: 130px; horizontal-stretch: 1; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; }
+                region-box := LineEdit { text: root.group.region; placeholder-text: "Регион"; min-width: 80px; horizontal-stretch: 1; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; }
+            }
+            HorizontalLayout { spacing: 6px;
+                direct-box := CheckBox { text: "Разрешить DIRECT"; checked: root.group.allow-direct; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; }
+                pause-box := CheckBox { text: "Пауза"; checked: root.group.paused; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; }
+            }
+            Button { text: "Сохранить стратегию"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; clicked => { root.strategy(mode-box.current-index,region-box.text,direct-box.checked,pause-box.checked); } }
+        }
+    }
+}
 export component AppWindow inherits Window {
     in property <string> version-label;
     title: "SmartRoute " + root.version-label + " · Rust / разработка";
     icon: @image-url("SmartRoute.png");
-    preferred-width: 1120px; preferred-height: 760px; min-width: 740px; min-height: 520px;
+    preferred-width: 1120px; preferred-height: 760px; min-width: 700px; min-height: 520px;
     background: #0c121d; default-font-family: "Segoe UI"; default-font-size: 14px;
     in property <bool> core-checked; in property <bool> mihomo-installed; in property <bool> xray-installed;
     in property <int> subscriptions; in property <int> available-nodes; in property <int> count-nodes; in property <int> mihomo; in property <int> xray; in property <int> count-groups;
@@ -45,8 +98,8 @@ export component AppWindow inherits Window {
     callback probe-node(string); callback preview-import(string); callback save-import(string,string); callback migrate(string);
     HorizontalLayout {
         spacing: 0px;
-        Rectangle { width: 184px; background: #111a26; border-width: 1px; border-color: #25364a;
-            VerticalLayout { padding: 12px; spacing: 9px;
+        Rectangle { width: root.width < 900px ? 164px : 184px; background: #111a26; border-width: 1px; border-color: #25364a;
+            VerticalLayout { padding: 10px; spacing: 6px;
                 Text { text: "SmartRoute"; color: #eaf1fa; font-size: 20px; font-weight: 750; }
                 Text { text: "RUST · SLINT"; color: #9bb0c6; font-size: 10px; }
                 Rectangle { height: 1px; background: #283b50; }
@@ -54,24 +107,25 @@ export component AppWindow inherits Window {
                 Button { text: "Подписки"; primary: root.page == 1; clicked => { root.page = 1; } }
                 Button { text: "Серверы"; primary: root.page == 2; clicked => { root.page = 2; } }
                 Button { text: "Маршрутизация"; primary: root.page == 3; clicked => { root.page = 3; } }
+                Button { text: "Тест"; primary: root.page == 8; clicked => { root.page = 8; } }
                 Button { text: "Приложения"; primary: root.page == 5; clicked => { root.page = 5; } }
                 Button { text: "Журнал"; primary: root.page == 6; clicked => { root.page = 6; if root.ready && !root.busy {root.history();} } }
                 Button { text: "Настройки"; primary: root.page == 7; clicked => { root.page = 7; } }
                 Button { text: "Данные"; primary: root.page == 4; clicked => { root.page = 4; } }
                 Rectangle { vertical-stretch: 1; }
-                Text { text: "●  " + root.version-label + " · Rust"; color: #f3c477; font-size: 12px; }
+                Text { text: "●  " + root.version-label + " · Rust"; color: root.tun-active ? #84e2c1 : #a4b7ca; font-size: 12px; }
                 Text { text: root.tun-active ? "Системный TUN" : "Изолированный режим"; color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
             }
         }
         VerticalLayout { padding: 18px; spacing: 10px;
-            Text { text: root.page == 0 ? "Обзор" : root.page == 1 ? "Подписки" : root.page == 2 ? "Серверы" : root.page == 3 ? "Маршрутизация" : root.page == 5 ? "Приложения" : root.page == 6 ? "Журнал" : root.page == 7 ? "Настройки" : "Данные и перенос"; color: #edf5fd; font-size: 26px; font-weight: 750; }
-            Rectangle { min-height: 56px; preferred-height: 56px; vertical-stretch: 0; background: #1d252c; border-radius: 10px; border-width: 1px; border-color: #5b4a32;
-                VerticalLayout { padding: 9px; Text { text: root.tun-active ? "TUN активен · системные маршруты проверены" : "Нативная сборка в разработке · TUN не активен"; font-weight: 650; color: #f3c477; font-size: 13px; wrap: word-wrap; } Text { text: root.status; color: #a4b7ca; font-size: 11px; wrap: word-wrap; } }
+            Text { text: root.page == 0 ? "Обзор" : root.page == 1 ? "Подписки" : root.page == 2 ? "Серверы" : root.page == 3 ? "Маршрутизация" : root.page == 5 ? "Приложения" : root.page == 6 ? "Журнал" : root.page == 7 ? "Настройки" : root.page == 8 ? "Тест сервисов" : "Данные и перенос"; color: #edf5fd; font-size: 26px; font-weight: 750; }
+            Rectangle { min-height: 56px; vertical-stretch: 0; background: root.tun-active ? #132e2d : #1d252c; border-radius: 10px; border-width: 1px; border-color: root.tun-active ? #296b58 : #465363;
+                VerticalLayout { padding: 9px; Text { text: root.tun-active ? "TUN активен · системные маршруты проверены" : "Нативная сборка в разработке · TUN не активен"; font-weight: 650; color: root.tun-active ? #84e2c1 : #a4b7ca; font-size: 13px; wrap: word-wrap; } Text { text: root.status; color: #a4b7ca; font-size: 11px; wrap: word-wrap; } }
             }
-            if root.page == 0 : VerticalLayout { spacing: 12px;
+            if root.page == 0 : PageScroll { vertical-stretch: 1; VerticalLayout { spacing: 10px; padding-right: 7px; alignment: start;
                 HorizontalLayout { spacing: 8px; Metric { caption: "Подписки"; value: root.subscriptions; } Metric { caption: "Узлы"; value: root.count-nodes; } Metric { caption: "Группы"; value: root.count-groups; } }
                 HorizontalLayout { spacing: 8px; Metric { caption: "Mihomo · узлы"; value: root.mihomo; } Metric { caption: "Xray · узлы"; value: root.xray; } }
-                if root.available-nodes == 0 : Rectangle { height: 58px; background:#28251e;border-radius:8px;
+                if root.available-nodes == 0 : Rectangle { min-height: 58px; background:#28251e;border-radius:8px;
                     HorizontalLayout { padding:8px; spacing:8px; Text {text:"Нет доступных VPN-узлов. Добавь подписку или отдельный сервер.";color:#f3c477;wrap:word-wrap;horizontal-stretch:1;} Button {text:"Добавить";primary:true;clicked=>{root.page=1;}} }
                 }
                 Rectangle { height: 76px; background: #141f2e; border-radius: 9px;
@@ -80,37 +134,59 @@ export component AppWindow inherits Window {
                         Button { text: root.tun-active ? "Отключить TUN / DNS" : "Подключить TUN / DNS"; primary: true; enabled: root.ready && !root.busy && !root.tun-pending; clicked => {if root.tun-active {root.toggle-core();}else{root.prepare-tun();}} }
                     }
                 }
-                HorizontalLayout {spacing:8px; Text {text:root.core-checked ? (root.mihomo-installed ? "Mihomo ✓" : "Mihomo не установлен") : "Mihomo: проверяется"; color:root.mihomo-installed ? #84e2c1 : #a4b7ca;} Text {text:root.core-checked ? (root.xray-installed ? "Xray ✓" : "Xray не установлен") : "Xray: проверяется";color:root.xray-installed ? #84e2c1 : #a4b7ca;} Button {text:"Настройки ядра";clicked=>{root.page=7;}} }
+                HorizontalLayout { spacing: 8px; Button { text: "Тест сервисов"; clicked => { root.page = 8; } } Button { text: "Настройки ядра"; clicked => { root.page = 7; } } }
+                HorizontalLayout {spacing:8px; Text {text:root.core-checked ? (root.mihomo-installed ? "Mihomo ✓" : "Mihomo не установлен") : "Mihomo: проверяется"; color:root.mihomo-installed ? #84e2c1 : #a4b7ca; wrap: word-wrap;} Text {text:root.core-checked ? (root.xray-installed ? "Xray ✓" : "Xray не установлен") : "Xray: проверяется";color:root.xray-installed ? #84e2c1 : #a4b7ca; wrap: word-wrap;} }
                 if root.tun-pending : HorizontalLayout { spacing: 8px; Button { text: "Принять предупреждения и включить"; primary: true; enabled: !root.busy; clicked => { root.confirm-tun(); } } Button { text: "Отмена"; enabled: !root.busy; clicked => { root.cancel-tun(); } } }
-                ScrollView { vertical-stretch: 1; Text { text: root.readiness; color: #a4b7ca; wrap: word-wrap; } }
-                Rectangle { vertical-stretch: 1; }
-            }
-            if root.page == 1 : VerticalLayout { spacing: 8px;
+                if root.readiness != "" : Rectangle { background: #141f2e; border-radius: 8px; VerticalLayout { padding: 10px; spacing: 5px; Text { text: "Последняя проверка Windows"; color: #edf5fd; font-weight: 650; } Text { text: root.readiness; color: #a4b7ca; wrap: word-wrap; } } }
+            }}
+            if root.page == 1 : PageScroll { vertical-stretch: 1; VerticalLayout { spacing: 8px; alignment: start; padding-right: 7px;
                 Text { text: "Импорт URI / Base64"; color: #edf5fd; font-size: 18px; font-weight: 650; }
                 LineEdit { text <=> root.subscription-name; placeholder-text: "Название подписки"; }
                 CheckBox { text: "Загрузить HTTPS-подписку"; checked <=> root.remote-mode; enabled: root.ready && !root.busy && !root.running && !root.tun-pending; }
-                TextEdit { text <=> root.links; enabled: root.ready; min-height: 120px; preferred-height: 140px; }
+                TextEdit { text <=> root.links; enabled: root.ready; height: 120px; }
                 Text { text: "Неподдерживаемые параметры не удаляются из узлов. Отклонённые записи можно пропустить только по явному подтверждению."; color: #a4b7ca; wrap: word-wrap; font-size: 12px; }
                 HorizontalLayout { spacing: 8px; Button { text: "Проверить"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending && root.links != ""; clicked => { if root.remote-mode { root.fetch-subscription(root.links); } else { root.preview-import(root.links); } } } Button { text: root.import-partial ? "Сохранить принятые узлы" : "Сохранить"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending && root.import-ready && (!root.import-partial || root.accept-partial) && root.links != ""; primary: true; clicked => { root.save-import(root.subscription-name,root.links); } } }
                 if root.import-partial : CheckBox {text:"Подтверждаю пропуск отклонённых записей";checked <=> root.accept-partial;}
-                ScrollView { vertical-stretch: 1; VerticalLayout { spacing: 5px; alignment: start; for s in root.subs : Rectangle { height: 65px; background: #141f2e; border-radius: 6px; HorizontalLayout { padding: 6px; spacing: 6px; VerticalLayout {horizontal-stretch:1;Text { text: s.name; color: #edf5fd; overflow: elide; } Text {text:s.summary;color:#a4b7ca;font-size:11px;overflow:elide;} } CheckBox {text:"Авто";checked:s.auto-refresh;enabled:s.remote && root.ready && !root.busy && !root.tun-pending;toggled=>{root.auto-refresh(s.id,self.checked);}} Button { text: "Обновить"; enabled: s.remote && !root.busy && !root.running && !root.tun-pending; clicked => { root.refresh-subscription(s.id); } } Button { text: "Удалить"; enabled: !root.busy && !root.running && !root.tun-pending; clicked => { root.remove-subscription(s.id); } } } } } }
-            }
-            if root.page == 2 : ScrollView { vertical-stretch: 1;
+                VerticalLayout { spacing: 5px; alignment: start; for s in root.subs : Rectangle { min-height: 100px; background: #141f2e; border-radius: 6px; VerticalLayout { padding: 8px; spacing: 5px; Text { text: s.name; color: #edf5fd; wrap: word-wrap; font-weight: 600; } Text {text:s.summary;color:#a4b7ca;font-size:12px;wrap:word-wrap;} HorizontalLayout { spacing: 6px; CheckBox {text:"Авто";checked:s.auto-refresh;enabled:s.remote && root.ready && !root.busy && !root.tun-pending;toggled=>{root.auto-refresh(s.id,self.checked);}} Button { text: "Обновить"; enabled: s.remote && !root.busy && !root.running && !root.tun-pending; clicked => { root.refresh-subscription(s.id); } } Button { text: "Удалить"; enabled: !root.busy && !root.running && !root.tun-pending; clicked => { root.remove-subscription(s.id); } } } } } }
+            }}
+            if root.page == 2 : PageScroll { vertical-stretch: 1;
                 VerticalLayout { spacing: 6px; alignment: start; padding-right: 7px;
-                    for n in root.nodes : Rectangle { height: 53px; background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 7px;
-                        HorizontalLayout { padding: 8px; spacing: 8px; Text { text: n.name; color: #edf5fd; overflow: elide; horizontal-stretch: 1; } Text { text: n.protocol; color: #84e2c1; } Text { text: n.backend; color: #a4b7ca; } Text { text: n.state; color: #a4b7ca; overflow:elide; } Button {text:"Проверить";enabled:root.running && !root.busy && !n.excluded;clicked=>{root.probe-node(n.id);}} }
+                    for n in root.nodes : Rectangle { min-height: 76px; background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 7px;
+                        VerticalLayout { padding: 8px; spacing: 4px; HorizontalLayout { spacing: 6px; Text { text: n.name; color: #edf5fd; wrap: word-wrap; horizontal-stretch: 1; font-weight: 600; } Button { text:"Проверить"; enabled:root.running && !root.busy && !n.excluded; clicked=>{root.probe-node(n.id);} } } Text { text: n.protocol + " · " + n.backend; color: #84e2c1; font-size: 12px; wrap: word-wrap; } Text { text: n.state; color: #a4b7ca; font-size: 12px; wrap: word-wrap; } }
                     }
                 }
             }
-            if root.page == 3 : VerticalLayout { Button { text: "Проверить сервисы"; enabled: root.running && !root.busy; clicked => { root.check-all(); } } ScrollView { vertical-stretch: 1;
-                VerticalLayout { spacing: 6px; alignment: start; padding-right: 7px;
-                    for g in root.groups : Rectangle { height: 76px; background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 7px;
-                        VerticalLayout { padding: 8px; spacing: 3px; HorizontalLayout { spacing: 8px; Text { text: g.name; color: #edf5fd; overflow: elide; horizontal-stretch: 1; } Text { text: g.mode; color: #a4b7ca; } ComboBox { width: 220px; model: g.options; current-index: g.selected-index; enabled: root.ready && !root.busy && !root.tun-pending; selected => { root.choose-route(g.id,self.current-index); } } Button { text: "Проверить"; enabled: root.running && !root.busy; clicked => { root.probe-group(g.id); } } } HorizontalLayout { spacing: 5px; Text {text:g.result-kind==1?"✓":g.result-kind==2?"◎":g.result-kind==3?"×":g.result-kind==4?"!":"○";color:g.result-kind==1?#84e2c1:g.result-kind==3?#ff8992:g.result-kind==0?#a4b7ca:#f3c477;font-weight:700;} Text { text: g.result; color:g.result-kind==1?#84e2c1:g.result-kind==3?#ff8992:g.result-kind==0?#a4b7ca:#f3c477; font-size: 11px; overflow: elide; horizontal-stretch:1;} } }
+            if root.page == 3 || root.page == 8 : VerticalLayout { spacing: 8px;
+                if root.page == 3 : Button { text: "Открыть тест сервисов"; clicked => { root.page = 8; } }
+                if root.page == 8 : VerticalLayout { spacing: 5px;
+                    Button { text: "↻ Проверить все сервисы"; primary: true; enabled: root.ready && root.running && !root.busy && !root.tun-pending; clicked => { root.check-all(); } }
+                    Text { text: root.running ? "Проверки используют выбранные маршруты. HTTP-ограничение само по себе не означает недоступность сети." : "Для проверок сначала подключите ядро или TUN."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+                }
+                PageScroll { vertical-stretch: 1;
+                    VerticalLayout { spacing: 7px; alignment: start; padding-right: 7px;
+                        if root.width < 1060px || root.page == 3 : VerticalLayout { spacing: 7px;
+                            for g in root.groups : ServiceCard { group: g; ready: root.ready; running: root.running; busy: root.busy; tun-pending: root.tun-pending;
+                            choose(index) => { root.choose-route(g.id,index); }
+                            probe => { root.probe-group(g.id); }
+                            strategy(index,region,direct,paused) => { root.edit-group(g.id,index,region,direct,paused); } }
+                        }
+                        if root.width >= 1060px && root.page == 8 : VerticalLayout { spacing: 7px;
+                            for row in Math.ceil(root.groups.length / 2) : HorizontalLayout { spacing: 7px;
+                                ServiceCard { horizontal-stretch: 1; group: root.groups[row*2]; ready: root.ready; running: root.running; busy: root.busy; tun-pending: root.tun-pending;
+                            choose(index) => { root.choose-route(root.groups[row*2].id,index); }
+                            probe => { root.probe-group(root.groups[row*2].id); }
+                            strategy(index,region,direct,paused) => { root.edit-group(root.groups[row*2].id,index,region,direct,paused); } }
+                                if row*2+1 < root.groups.length : ServiceCard { horizontal-stretch: 1; group: root.groups[row*2+1]; ready: root.ready; running: root.running; busy: root.busy; tun-pending: root.tun-pending;
+                            choose(index) => { root.choose-route(root.groups[row*2+1].id,index); }
+                            probe => { root.probe-group(root.groups[row*2+1].id); }
+                            strategy(index,region,direct,paused) => { root.edit-group(root.groups[row*2+1].id,index,region,direct,paused); } }
+                                if row*2+1 >= root.groups.length : Rectangle { horizontal-stretch: 1; }
+                            }
+                        }
                     }
                 }
             }
-            }
-            if root.page == 4 : VerticalLayout { spacing: 10px;
+            if root.page == 4 : PageScroll { vertical-stretch: 1; VerticalLayout { alignment:start; spacing:10px; padding-right:7px;
                 Text { text: "Явный импорт старого хранилища"; color: #edf5fd; font-size: 18px; font-weight: 650; }
                 Text { text: "Укажи путь к копии settings.dpapi из старой portable-папки. Импорт возможен только под исходной учётной записью Windows в пустое новое хранилище. Старый файл не изменяется."; color: #a4b7ca; wrap: word-wrap; }
                 LineEdit { text <=> root.legacy-path; placeholder-text: "Путь к копии settings.dpapi"; }
@@ -119,18 +195,18 @@ export component AppWindow inherits Window {
                 LineEdit { text <=> root.history-path; placeholder-text: "Путь к копии базы SQLite"; }
                 Button { text: "Импортировать измерения"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending && root.history-path != ""; clicked => {root.import-history(root.history-path);} }
                 Button { text: "Проверить следы аварийного TUN"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; clicked => { root.recover(); } }
-                Rectangle { vertical-stretch: 1; }
+                }
             }
             if root.page == 5 : VerticalLayout { spacing: 8px;
-                HorizontalLayout { Button { text: "Обновить список"; enabled: root.ready && !root.busy; clicked => { root.scan-apps(); } } Text { text: root.apps-note; color: #a4b7ca; }}
+                HorizontalLayout { Button { text: "Обновить список"; enabled: root.ready && !root.busy; clicked => { root.scan-apps(); } } Text { text: root.apps-note; color: #a4b7ca; wrap: word-wrap; horizontal-stretch: 1; }}
                 if root.app-confirm : HorizontalLayout { Button {text: "Подтвердить DIRECT"; clicked => {root.confirm-app(true);} } Button {text: "Отмена"; clicked => {root.confirm-app(false);} } }
                 Text { text: "Новые приложения видны после сканирования. Правила новых приложений можно сохранить в черновике без остановки VPN; они применятся при следующем подключении."; color: #a4b7ca; wrap: word-wrap; }
-                ScrollView { vertical-stretch: 1; VerticalLayout { spacing: 6px; alignment: start;
-                    for a in root.apps : Rectangle { height: 56px; background: #141f2e; border-radius: 6px;
-                        HorizontalLayout { padding: 6px; spacing: 8px;
-                            VerticalLayout { Text { text: a.name; color: #edf5fd; overflow: elide; } Text { text: a.state; color: #a4b7ca; font-size: 11px; } }
-                            ComboBox { width: 220px; model: a.options; current-index: a.selected-index; enabled: root.ready && a.available && !root.busy && !root.tun-pending; selected => {root.choose-app(a.id,self.current-index);} }
-                            Button { text: "Сбросить"; enabled: root.ready && !root.busy && !root.tun-pending; clicked => {root.choose-app(a.id,0);} }
+                PageScroll { vertical-stretch: 1; VerticalLayout { spacing: 6px; alignment: start;
+                    for a in root.apps : Rectangle { min-height: 80px; background: #141f2e; border-radius: 6px;
+                        VerticalLayout { padding: 8px; spacing: 4px;
+                            Text { text: a.name; color: #edf5fd; wrap: word-wrap; font-weight: 600; } Text { text: a.state; color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
+                            HorizontalLayout { spacing: 6px; ComboBox { min-width: 120px; horizontal-stretch: 1; model: a.options; current-index: a.selected-index; enabled: root.ready && a.available && !root.busy && !root.tun-pending; selected => {root.choose-app(a.id,self.current-index);} }
+                            Button { text: "Сбросить"; enabled: root.ready && !root.busy && !root.tun-pending; clicked => {root.choose-app(a.id,0);} } }
                         }
                     }
                 }}
@@ -138,40 +214,34 @@ export component AppWindow inherits Window {
             if root.page == 6 : VerticalLayout { spacing: 8px;
                 HorizontalLayout { Button {text: "Обновить"; enabled: root.ready && !root.busy; clicked => {root.history();} } Button {text: "Сохранить отчёт"; enabled: root.ready && !root.busy; clicked => {root.export-diagnostics();} } }
                 Text { text: root.report-path; color: #84e2c1; wrap: word-wrap; }
-                ScrollView { vertical-stretch: 1; VerticalLayout { spacing: 4px; alignment: start;
-                    for e in root.entries : Rectangle { height: 42px; background: #141f2e; border-radius: 6px; HorizontalLayout { padding: 7px; spacing: 10px; Text {text:e.timestamp; color:#a4b7ca;} Text {text:e.action; color:#edf5fd; horizontal-stretch: 1;} Text {text:e.outcome; color:#84e2c1;} } }
+                PageScroll { vertical-stretch: 1; VerticalLayout { spacing: 4px; alignment: start;
+                    for e in root.entries : Rectangle { min-height: 55px; background: #141f2e; border-radius: 6px; VerticalLayout { padding: 7px; spacing: 4px; HorizontalLayout { Text {text:e.action; color:#edf5fd; horizontal-stretch: 1; wrap:word-wrap;} Text {text:e.outcome; color:e.outcome == "ok" ? #84e2c1 : e.outcome == "uncertain" ? #f3c477 : #ff8992; wrap:word-wrap;} } Text {text:e.timestamp; color:#a4b7ca; font-size:12px; wrap:word-wrap;} } }
                 }}
             }
-            if root.page == 7 : ScrollView { vertical-stretch: 1;
-                VerticalLayout { alignment:start; spacing: 9px;
+            if root.page == 7 : PageScroll { vertical-stretch: 1;
+                VerticalLayout { alignment:start; spacing: 9px; padding-right: 7px;
                     Text {text:"Ядра и системное подключение";color:#edf5fd;font-size:18px;}
-                    HorizontalLayout {spacing:8px;Button {text:root.mihomo-installed ? "Mihomo ✓" : "Установить Mihomo";enabled:root.ready && !root.mihomo-installed && !root.running && !root.busy && !root.tun-pending;clicked=>{root.install-core(false);}} Button {text:root.xray-installed ? "Xray ✓" : "Установить Xray";enabled:root.ready && !root.xray-installed && !root.running && !root.busy && !root.tun-pending;clicked=>{root.install-core(true);}} Button {text:root.running ? "Остановить ядро" : "Запустить изолированно";enabled:root.ready && !root.busy && !root.tun-pending;clicked=>{root.toggle-core();}}}
-                    HorizontalLayout {spacing:8px;CheckBox {text:"Xray в TUN";checked <=> root.hybrid;enabled:root.ready && !root.busy && !root.running && !root.tun-pending;toggled=>{root.save-tun-options();}} CheckBox {text:"Quad9 DoH";checked <=> root.quad9;enabled:root.ready && !root.busy && !root.running && !root.tun-pending;toggled=>{root.save-tun-options();}} Button {text:root.admin ? "Администратор ✓" : "Повысить права";enabled:root.ready && !root.admin && !root.busy && !root.running && !root.tun-pending;clicked=>{root.elevate();}} Button {text:"Проверить Windows";enabled:root.ready && !root.running && !root.busy && !root.tun-pending;clicked=>{root.check-windows();root.page=0;}} }
+                    HorizontalLayout {spacing:8px;Button {text:root.mihomo-installed ? "Mihomo ✓" : "Установить Mihomo";enabled:root.ready && !root.mihomo-installed && !root.running && !root.busy && !root.tun-pending;clicked=>{root.install-core(false);}} Button {text:root.xray-installed ? "Xray ✓" : "Установить Xray";enabled:root.ready && !root.xray-installed && !root.running && !root.busy && !root.tun-pending;clicked=>{root.install-core(true);}} } Button {text:root.running ? "Остановить ядро" : "Запустить изолированно";enabled:root.ready && !root.busy && !root.tun-pending;clicked=>{root.toggle-core();}}
+                    HorizontalLayout {spacing:8px;CheckBox {text:"Xray в TUN";checked <=> root.hybrid;enabled:root.ready && !root.busy && !root.running && !root.tun-pending;toggled=>{root.save-tun-options();}} CheckBox {text:"Quad9 DoH";checked <=> root.quad9;enabled:root.ready && !root.busy && !root.running && !root.tun-pending;toggled=>{root.save-tun-options();}} } HorizontalLayout {spacing:8px; Button {text:root.admin ? "Администратор ✓" : "Повысить права";enabled:root.ready && !root.admin && !root.busy && !root.running && !root.tun-pending;clicked=>{root.elevate();}} Button {text:"Проверить Windows";enabled:root.ready && !root.running && !root.busy && !root.tun-pending;clicked=>{root.check-windows();root.page=0;}} }
                     Text { text: "Обновление интерфейса"; color: #edf5fd; font-size: 18px; }
                     Text { text: "Совместимые обновления интерфейса устанавливаются отдельно от владельца сессии и сетевых ядер. Новая версия владельца или ядер требует отдельного перезапуска."; color:#a4b7ca; wrap:word-wrap; }
-                    HorizontalLayout { Button {text:"Проверить обновления";enabled:root.ready && !root.update-busy;clicked => {root.check-update();}} source-box := ComboBox {model:["GitHub (официальный)","Авто + gh-proxy","gh-proxy.com"];current-index:0;} Button {text:"Установить "+root.update-offer;enabled:root.ready && !root.busy && !root.tun-pending && !root.update-busy && root.update-offer!="";clicked=>{root.apply-update(root.update-offer,source-box.current-index);}} }
+                    HorizontalLayout { spacing: 6px; Button {text:"Проверить обновления";enabled:root.ready && !root.update-busy;clicked => {root.check-update();}} source-box := ComboBox {min-width: 120px; horizontal-stretch: 1; model:["GitHub (официальный)","Авто + gh-proxy","gh-proxy.com"];current-index:0;} } if root.update-offer != "" : Button {text:"Установить "+root.update-offer;enabled:root.ready && !root.busy && !root.tun-pending && !root.update-busy;clicked=>{root.apply-update(root.update-offer,source-box.current-index);}}
                     Text {text:root.update-status;color:#84e2c1;wrap:word-wrap;}
                     Text {text:root.update-notes;color:#a4b7ca;wrap:word-wrap;}
                     CheckBox {text:"Восстанавливать TUN при безопасном сетевом сбое";checked <=> root.auto-recover;enabled:root.ready && !root.running && !root.busy && !root.tun-pending;toggled=>{root.save-tun-options();}}
                     Text { text: "Автоматические проверки"; color: #edf5fd; font-size: 18px; }
                     CheckBox { text: "Автоматически подбирать проверенный маршрут"; checked <=> root.auto-check; }
-                    HorizontalLayout { Text {text:"Активный маршрут (сек.)";color:#a4b7ca;} SpinBox { value <=> root.active-secs; minimum: 15; maximum: 3600; } }
-                    HorizontalLayout { Text {text:"Резерв (сек.)";color:#a4b7ca;} SpinBox { value <=> root.reserve-secs; minimum: 60; maximum: 86400; } }
-                    HorizontalLayout { Text {text:"Таймаут (сек.)";color:#a4b7ca;} SpinBox { value <=> root.timeout-secs; minimum: 2; maximum: 20; } }
-                    HorizontalLayout { Text {text:"Пауза между переключениями (сек.)";color:#a4b7ca;} SpinBox { value <=> root.cooldown-secs; minimum: 60; maximum: 3600; } }
-                    HorizontalLayout { Text {text:"Неудачные проверки";color:#a4b7ca;} SpinBox { value <=> root.error-limit; minimum:2; maximum:10; } Text {text:"Успешные проверки";color:#a4b7ca;} SpinBox { value <=> root.success-limit; minimum:2; maximum:10; } }
+                    HorizontalLayout { Text {text:"Активный маршрут (сек.)";color:#a4b7ca; wrap:word-wrap; horizontal-stretch:1;} SpinBox {width:105px; value <=> root.active-secs; minimum: 15; maximum: 3600; } }
+                    HorizontalLayout { Text {text:"Резерв (сек.)";color:#a4b7ca; wrap:word-wrap; horizontal-stretch:1;} SpinBox {width:105px; value <=> root.reserve-secs; minimum: 60; maximum: 86400; } }
+                    HorizontalLayout { Text {text:"Таймаут (сек.)";color:#a4b7ca; wrap:word-wrap; horizontal-stretch:1;} SpinBox {width:105px; value <=> root.timeout-secs; minimum: 2; maximum: 20; } }
+                    HorizontalLayout { Text {text:"Пауза между переключениями (сек.)";color:#a4b7ca; wrap:word-wrap; horizontal-stretch:1;} SpinBox {width:105px; value <=> root.cooldown-secs; minimum: 60; maximum: 3600; } }
+                    HorizontalLayout { Text {text:"Неудачные проверки";color:#a4b7ca; wrap:word-wrap; horizontal-stretch:1;} SpinBox {width:105px; value <=> root.error-limit; minimum:2; maximum:10; } } HorizontalLayout { Text {text:"Успешные проверки";color:#a4b7ca; wrap:word-wrap; horizontal-stretch:1;} SpinBox {width:105px; value <=> root.success-limit; minimum:2; maximum:10; } }
                     Button { text:"Сохранить настройки"; enabled:root.ready && !root.running && !root.busy && !root.tun-pending; clicked => {root.save-settings();} }
-                    Text { text: "Политики сервисов (редактирование при отключённом ядре)"; color: #edf5fd; font-size: 18px; }
-                    for g in root.groups : Rectangle { height: 85px; background:#141f2e; border-radius: 6px;
-                        VerticalLayout { padding: 6px; spacing: 5px;
-                            Text {text:g.name; color:#edf5fd;}
-                            HorizontalLayout { spacing:6px; mode-box := ComboBox { model:["DIRECT","VPN","Сначала DIRECT","Сначала VPN","Задержка","Стабильный","Закреплён","Регион","Авто","REJECT"]; current-index:g.mode-index; } region-box := LineEdit { text:g.region; placeholder-text:"Регион"; } direct-box := CheckBox {text:"Разрешить DIRECT"; checked:g.allow-direct;} pause-box := CheckBox {text:"Пауза"; checked:g.paused;} Button {text:"Сохранить"; enabled:root.ready && !root.running && !root.busy && !root.tun-pending; clicked => {root.edit-group(g.id,mode-box.current-index,region-box.text,direct-box.checked,pause-box.checked);} } }
-                        }
-                    }
+                    Button { text: "Политики сервисов"; clicked => { root.page = 3; } }
                     Text {text:"Пользовательские правила";color:#edf5fd;font-size:18px;}
-                    HorizontalLayout { ComboBox { model:["DOMAIN","DOMAIN-SUFFIX","IP-CIDR","IP-CIDR6","PROCESS-NAME","PROCESS-PATH","NETWORK","DST-PORT","GEOIP","GEOSITE"]; current-index:1; selected => {root.rule-kind=self.current-value;} } LineEdit {text <=> root.rule-value;placeholder-text:"Значение";} LineEdit {text <=> root.rule-group;placeholder-text:"ID группы / DIRECT / REJECT";} }
+                    ComboBox { model:["DOMAIN","DOMAIN-SUFFIX","IP-CIDR","IP-CIDR6","PROCESS-NAME","PROCESS-PATH","NETWORK","DST-PORT","GEOIP","GEOSITE"]; current-index:1; selected => {root.rule-kind=self.current-value;} } LineEdit {text <=> root.rule-value;placeholder-text:"Значение";} LineEdit {text <=> root.rule-group;placeholder-text:"ID группы / DIRECT / REJECT";}
                     HorizontalLayout { CheckBox {text:"Явно разрешить DIRECT";checked <=> root.direct-rule;} Button {text:"Добавить";enabled:root.ready && !root.running && !root.busy && !root.tun-pending && root.rule-value != "";clicked => {root.add-rule(root.rule-kind,root.rule-value,root.rule-group,root.direct-rule);} } }
-                    for rule in root.rules : Rectangle {height:42px;background:#141f2e;HorizontalLayout {padding:5px;Text {text:rule.kind;color:#84e2c1;} Text {text:rule.value;color:#edf5fd;horizontal-stretch:1;overflow:elide;} Text {text:rule.group;color:#a4b7ca;} Button {text:"Удалить";enabled:root.ready && !root.running && !root.busy && !root.tun-pending;clicked => {root.remove-rule(rule.id);} } }}
+                    for rule in root.rules : Rectangle {min-height:64px;background:#141f2e;VerticalLayout {padding:6px;spacing:4px;Text {text:rule.kind+" · "+rule.group;color:#84e2c1;wrap:word-wrap;} HorizontalLayout {Text {text:rule.value;color:#edf5fd;horizontal-stretch:1;wrap:word-wrap;} Button {text:"Удалить";enabled:root.ready && !root.running && !root.busy && !root.tun-pending;clicked => {root.remove-rule(rule.id);} } } }}
                 }
             }
         }

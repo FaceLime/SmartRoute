@@ -614,29 +614,21 @@ fn default_identity(s: &Snapshot) -> BTreeSet<(u64, IpNet, IpAddr, u32)> {
         .map(|r| (r.luid, r.prefix, r.next_hop, r.metric))
         .collect()
 }
-fn process_identity(s: &Snapshot) -> BTreeSet<(u32, String, Option<u64>)> {
-    s.processes
-        .iter()
-        .map(|p| (p.pid, p.name.clone(), p.started))
-        .collect()
+// A process name/PID is not evidence that it has installed a route, DNS
+// server or proxy. Keep process warnings in readiness, but never tear down
+// a verified capture solely because a VPN application's GUI started.
+fn new_network_warning(before: &Readiness, after: &Readiness, allow_new_local_dns: bool) -> bool {
+    after.warnings.iter().any(|w| {
+        w.reason != Reason::OtherVpn
+            && !(allow_new_local_dns && w.reason == Reason::LocalDns)
+            && !before.warnings.iter().any(|b| {
+                b.reason == w.reason
+                    && b.adapter_index == w.adapter_index
+                    && b.name == w.name
+                    && b.pid == w.pid
+            })
+    })
 }
-fn warning_identity(
-    r: &Readiness,
-) -> BTreeSet<(ReasonKey, Option<u32>, Option<String>, Option<u32>)> {
-    r.warnings
-        .iter()
-        .map(|w| {
-            (
-                ReasonKey(w.reason as u8),
-                w.adapter_index,
-                w.name.clone(),
-                w.pid,
-            )
-        })
-        .collect()
-}
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct ReasonKey(u8);
 fn physical_unchanged(before: &Snapshot, after: &Snapshot) -> bool {
     let rb = assess(before);
     let ra = assess(after);
@@ -657,6 +649,50 @@ fn physical_unchanged(before: &Snapshot, after: &Snapshot) -> bool {
     b == a
         && route_identity(before, b.luid) == route_identity(after, a.luid)
         && default_identity(before) == default_identity(after)
+}
+// Drivers and VPN GUIs can add a dormant interface in the middle of
+// activation. Ignore only interfaces that have no routes/DNS and are down,
+// or active virtual interfaces with independently verified host-only evidence.
+// Never ignore an interface merely because of its display name.
+fn noncritical_adapters(s: &Snapshot) -> BTreeSet<u64> {
+    s.adapters
+        .iter()
+        .filter(|a| {
+            identity(s, a)
+                && ((!a.up
+                    && a.dns.is_empty()
+                    && !s.routes.iter().any(|r| r.luid == a.luid)
+                    && !a.families.iter().any(|f| f.connected || f.forwarding || f.weak_send || f.weak_receive))
+                    || (a.up && !a.loopback && !a.hardware && local_adapter(s, a).is_ok()))
+        })
+        .map(|a| a.luid)
+        .collect()
+}
+fn stable_nonlocal_topology(before: &Snapshot, after: &Snapshot) -> bool {
+    let a = noncritical_adapters(before);
+    let b = noncritical_adapters(after);
+    let before_adapters: BTreeMap<_, _> = before.adapters.iter()
+        .filter(|x| !a.contains(&x.luid)).map(|x| (x.luid, x)).collect();
+    let after_adapters: BTreeMap<_, _> = after.adapters.iter()
+        .filter(|x| !b.contains(&x.luid)).map(|x| (x.luid, x)).collect();
+    let before_routes: BTreeSet<_> = before.routes.iter().filter(|x| !a.contains(&x.luid))
+        .map(|r| (r.luid, r.prefix, r.next_hop, r.metric)).collect();
+    let after_routes: BTreeSet<_> = after.routes.iter().filter(|x| !b.contains(&x.luid))
+        .map(|r| (r.luid, r.prefix, r.next_hop, r.metric)).collect();
+    before_adapters == after_adapters && before_routes == after_routes
+}
+/// Revalidate the exact network assumptions of an already reviewed plan.
+/// A changing process list (or inert local adapter) isn't a changed route.
+pub(crate) fn activation_current(before: &Snapshot, after: &Snapshot, allow_new_local_dns: bool) -> bool {
+    let pre = assess(before);
+    let post = assess(after);
+    pre.blockers.is_empty()
+        && post.blockers.is_empty()
+        && before.admin == after.admin
+        && before.proxy == after.proxy
+        && physical_unchanged(before, after)
+        && stable_nonlocal_topology(before, after)
+        && !new_network_warning(&pre, &post, allow_new_local_dns)
 }
 pub fn observed_tun(
     before: &Snapshot,
@@ -742,41 +778,43 @@ pub fn observed_tun(
     if !physical_unchanged(before, &outside) {
         return Observation::PhysicalChanged;
     }
-    if !process_identity(&outside).is_subset(&process_identity(before)) {
-        return Observation::NewWarning;
-    }
-    let old = warning_identity(&pre);
-    let new = warning_identity(&post);
-    if !new.is_subset(&old)
-        && (!allow_new_local_dns
-            || post.warnings.iter().any(|w| {
-                !old.contains(&(
-                    ReasonKey(w.reason as u8),
-                    w.adapter_index,
-                    w.name.clone(),
-                    w.pid,
-                )) && w.reason != Reason::LocalDns
-            }))
-    {
+    if new_network_warning(&pre, &post, allow_new_local_dns) {
         return Observation::NewWarning;
     }
     Observation::Ready
 }
+/// Report the outside network only after exact own capture is independently
+/// confirmed. Own TUN's DNS/split routes/IPv4 forwarding are not foreign blockers.
+pub fn active_readiness(before: &Snapshot, after: &Snapshot, device: &str, allow_new_local_dns: bool) -> Result<Readiness> {
+    if observed_tun(before, after, device, allow_new_local_dns) != Observation::Ready {
+        return Err(Error::Conflict);
+    }
+    let own = after.adapters.iter().find(|a| a.name == device && a.up).ok_or(Error::Conflict)?;
+    let mut outside = after.clone();
+    outside.adapters.retain(|a| a.luid != own.luid);
+    outside.routes.retain(|r| r.luid != own.luid);
+    Ok(assess(&outside))
+}
+/// Old recovery markers may survive a real conflict or transient Windows
+/// topology change during stop. Permit removing one only after a new verified
+/// snapshot proves that the previous SmartRoute capture is absent.
+pub(crate) fn marker_recovery_safe(s: &Snapshot, device: &str) -> bool {
+    let own: Vec<_> = s.adapters.iter().filter(|a| a.name.eq_ignore_ascii_case(device)).collect();
+    if own.len() > 1 || own.iter().any(|a| a.up || !identity(s, a) || !a.dns.is_empty()
+        || s.routes.iter().any(|r| r.luid == a.luid)) {
+        return false;
+    }
+    let r = assess(s);
+    !r.blockers.iter().any(|c| c.reason != Reason::Admin)
+        && !s.routes.iter().any(|r| split(r)
+            || ["198.18.0.0/30", "fdfe:dcba:9876::/126"].iter()
+                .map(|n| n.parse::<IpNet>().unwrap()).any(|n| subnet(r.prefix, n)))
+        && !s.adapters.iter().any(|a| a.dns.iter().any(|ip| {
+            matches!(ip.to_string().as_str(), "198.18.0.2" | "fdfe:dcba:9876::2")
+        }))
+}
 pub fn observed_restored(before: &Snapshot, after: &Snapshot, device: &str) -> Observation {
-    if after.adapters.iter().any(|a| a.name == device && a.up)
-        || after.routes.iter().any(|r| {
-            split(r)
-                || ["198.18.0.0/30", "fdfe:dcba:9876::/126"]
-                    .iter()
-                    .map(|s| s.parse::<IpNet>().unwrap())
-                    .any(|p| subnet(r.prefix, p))
-        })
-        || after.adapters.iter().any(|a| {
-            a.dns
-                .iter()
-                .any(|ip| ip.to_string() == "198.18.0.2" || ip.to_string() == "fdfe:dcba:9876::2")
-        })
-    {
+    if !marker_recovery_safe(after, device) {
         return Observation::NotRestored;
     }
     let r = assess(after);
@@ -821,8 +859,7 @@ mod observation_tests {
             metric: 25,
         }
     }
-    #[test]
-    fn capture_requires_real_new_adapter_and_dns() {
+    fn fixture() -> (Snapshot, Snapshot, &'static str) {
         let before = Snapshot {
             admin: true,
             proxy: false,
@@ -849,10 +886,12 @@ mod observation_tests {
             r(2, "128.0.0.0/1", "198.18.0.2"),
             r(2, "198.18.0.0/30", "0.0.0.0"),
         ]);
-        assert_eq!(
-            observed_tun(&before, &after, "SmartRoute-12345678", false),
-            Observation::Ready
-        );
+        (before, after, "SmartRoute-12345678")
+    }
+    #[test]
+    fn capture_requires_real_new_adapter_and_dns() {
+        let (before, mut after, device) = fixture();
+        assert_eq!(observed_tun(&before, &after, device, false), Observation::Ready);
         after.adapters[1].dns.clear();
         assert_eq!(
             observed_tun(&before, &after, "SmartRoute-12345678", false),
@@ -867,4 +906,95 @@ mod observation_tests {
             Observation::Ready
         );
     }
+    fn clash(pid: u32) -> Process {
+        Process { pid, name: "clash-verge".into(), started: Some(u64::from(pid)) }
+    }
+    #[test]
+    fn opening_or_restarting_vpn_gui_does_not_interrupt_owned_capture() {
+        let (before, mut after, device) = fixture();
+        after.processes.push(clash(200));
+        assert_eq!(observed_tun(&before, &after, device, false), Observation::Ready);
+        let readiness = active_readiness(&before, &after, device, false).unwrap();
+        assert!(readiness.blockers.is_empty());
+        assert_eq!(readiness.warnings.len(), 1);
+        assert_eq!(readiness.warnings[0].reason, Reason::OtherVpn);
+        assert_eq!(readiness.warnings[0].pid, Some(200));
+        after.processes[0] = clash(201);
+        assert_eq!(observed_tun(&before, &after, device, false), Observation::Ready);
+        after.processes.clear();
+        assert_eq!(observed_tun(&before, &after, device, false), Observation::Ready);
+    }
+    #[test]
+    fn dormant_adapter_and_process_churn_do_not_stale_safe_plan() {
+        let (before, _, device) = fixture();
+        let mut after = before.clone();
+        after.processes.push(clash(200));
+        assert!(assess(&after).may_confirm());
+        assert!(activation_current(&before, &after, false));
+        let mut dormant = a(3, false, "Clash Wintun", "10.0.0.1", 24, &[]);
+        dormant.up = false;
+        dormant.addresses.clear();
+        dormant.families[0].connected = false;
+        after.adapters.push(dormant);
+        assert!(activation_current(&before, &after, false));
+        after.processes.clear();
+        assert!(activation_current(&before, &after, false));
+        assert_eq!(observed_restored(&before, &after, device), Observation::Ready);
+        assert!(marker_recovery_safe(&after, device));
+    }
+    #[test]
+    fn competing_network_and_own_residue_still_block() {
+        let (before, after, device) = fixture();
+        let mut proxy = after.clone();
+        proxy.processes.push(clash(200));
+        proxy.proxy = true;
+        assert_eq!(observed_tun(&before, &proxy, device, false), Observation::ForeignConflict);
+        assert!(active_readiness(&before, &proxy, device, false).is_err());
+        let mut route = after.clone();
+        route.processes.push(clash(200));
+        route.routes.push(r(1, "0.0.0.0/1", "192.168.1.1"));
+        assert_eq!(observed_tun(&before, &route, device, false), Observation::ForeignConflict);
+        let mut forwarded = after.clone();
+        forwarded.adapters[0].families[0].forwarding = true;
+        assert_eq!(observed_tun(&before, &forwarded, device, false), Observation::ForeignConflict);
+        let mut external_dns = after.clone();
+        external_dns.adapters.push(a(3, false, "Clash Tun", "10.0.0.1", 24, &["8.8.8.8"]));
+        external_dns.routes.push(r(3, "10.0.0.0/24", "0.0.0.0"));
+        assert_eq!(observed_tun(&before, &external_dns, device, false), Observation::ForeignConflict);
+        assert!(!marker_recovery_safe(&after, device));
+        let mut residue = before.clone();
+        let mut dormant = after.adapters[1].clone();
+        dormant.up = false;
+        residue.adapters.push(dormant);
+        assert!(!marker_recovery_safe(&residue, device));
+        residue.adapters[1].dns.clear();
+        residue.routes.push(r(2, "198.18.0.0/30", "0.0.0.0"));
+        assert!(!marker_recovery_safe(&residue, device));
+        assert!(!activation_current(&before, &residue, false));
+        residue.routes.pop();
+        assert!(marker_recovery_safe(&residue, device));
+        let mut physical = before.clone();
+        physical.adapters[0].dns = vec!["8.8.8.8".parse().unwrap()];
+        assert!(!activation_current(&before, &physical, false));
+        assert_eq!(observed_restored(&before, &physical, device), Observation::NotRestored);
+        // Current topology is healthy after the external change, so a stale marker
+        // does not prevent an explicitly requested new preflight/start.
+        assert!(marker_recovery_safe(&physical, device));
+    }
+    #[test]
+    fn new_local_dns_still_requires_explicit_review() {
+        let (before, mut after, device) = fixture();
+        let mut local = a(3, false, "vEthernet (WSL)", "172.20.0.1", 24, &["172.20.0.2"]);
+        local.description = "Hyper-V Virtual Ethernet Adapter".into();
+        after.adapters.push(local.clone());
+        after.routes.push(r(3, "172.20.0.0/24", "0.0.0.0"));
+        assert_eq!(observed_tun(&before, &after, device, false), Observation::NewWarning);
+        assert_eq!(observed_tun(&before, &after, device, true), Observation::Ready);
+        let mut inactive_capture = before.clone();
+        inactive_capture.adapters.push(local);
+        inactive_capture.routes.push(r(3, "172.20.0.0/24", "0.0.0.0"));
+        assert!(!activation_current(&before, &inactive_capture, false));
+        assert!(activation_current(&before, &inactive_capture, true));
+    }
+
 }
