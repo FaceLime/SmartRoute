@@ -71,8 +71,10 @@ jobs:
           $env:SMARTROUTE_UI_SMOKE_DIR = Join-Path $env:RUNNER_TEMP 'sr-native-ui-smoke'
           New-Item -ItemType Directory -Path $env:SMARTROUTE_UI_SMOKE_DIR -Force | Out-Null
           $p = Start-Process -FilePath $exec -ArgumentList '--ui-smoke' -PassThru
-          if (!$p.WaitForExit(25000)) { $p.Kill(); throw 'Native UI did not exit' }
-          Get-ChildItem -LiteralPath $env:SMARTROUTE_UI_SMOKE_DIR -Filter '*-bounds.txt' | ForEach-Object { Get-Content -LiteralPath $_.FullName }
+          $finished = $p.WaitForExit(25000)
+          if (!$finished) { $p.Kill() }
+          Get-ChildItem -LiteralPath $env:SMARTROUTE_UI_SMOKE_DIR -Filter '*.txt' | ForEach-Object { Get-Content -LiteralPath $_.FullName }
+          if (!$finished) { throw 'Native UI did not exit' }
           if ($p.ExitCode -ne 0) { throw 'Native UI smoke failed (including rendered icon bounds)' }
           foreach ($case in @('narrow','wide','disabled')) {
             if (!(Test-Path -LiteralPath (Join-Path $env:SMARTROUTE_UI_SMOKE_DIR "test-$case.bmp"))) { throw "Missing $case UI smoke screenshot" }

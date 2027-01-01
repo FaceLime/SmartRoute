@@ -946,9 +946,35 @@ fn icon_bounds(bytes: &[u8], width: usize, color: [u8; 3], scale: f32) -> Vec<Ic
             boxes.push(IconBounds { left:x, right:x, top:y, bottom:y, pixels:1 });
         }
     }
-    boxes.retain(|b| b.pixels >= 5);
+    // Fluent's blue selected navigation/button background may share the
+    // refresh stroke's RGB tolerance. Such large regions are not glyphs.
+    // Keep only icon-sized clusters; truncated glyphs remain here and
+    // still fail the minimum width/height and circular-border assertions.
+    let max_side = (22.0 * scale).ceil() as usize;
+    boxes.retain(|b| b.pixels >= 5
+        && b.right-b.left+1 <= max_side
+        && b.bottom-b.top+1 <= max_side);
     boxes.sort_by_key(|b| (b.top,b.left));
     boxes
+}
+#[cfg(test)]
+#[test]
+fn icon_color_detector_ignores_large_matching_button_backgrounds() {
+    let (w,h)=(100,100);
+    let mut rgba=vec![0u8;w*h*4];
+    // Simulate the accent-colored primary button and a matching SVG glyph
+    // elsewhere. A tiny clipped icon must remain in the result.
+    for (x0,y0,x1,y1) in [(0,0,39,29),(65,60,74,70),(65,95,67,97)] {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                rgba[(y*w+x)*4..(y*w+x)*4+4].copy_from_slice(&[0x78,0xcb,0xff,255]);
+            }
+        }
+    }
+    let b=icon_bounds(&rgba,w,[0x78,0xcb,0xff],1.);
+    assert_eq!(b.len(),2);
+    assert_eq!((b[0].left,b[0].top,b[0].right,b[0].bottom),(65,60,74,70));
+    assert_eq!((b[1].left,b[1].top,b[1].right,b[1].bottom),(65,95,67,97));
 }
 fn has_round_border(bytes: &[u8], w: usize, h: usize, b: &IconBounds, scale: f32, top: bool) -> bool {
     let cx = ((b.left+b.right)/2) as isize;
@@ -2015,6 +2041,18 @@ fn app(
     }
     let smoke_timer = slint::Timer::default();
     if smoke {
+        // A panic inside a native GUI callback otherwise risks opening an
+        // invisible Windows error dialog in CI. This process is offline-only;
+        // record the exact assertion and terminate, rather than hanging.
+        std::panic::set_hook(Box::new(|info| {
+            if let Some(dir)=std::env::var_os("SMARTROUTE_UI_SMOKE_DIR") {
+                let dir=std::path::PathBuf::from(dir);
+                let _=std::fs::create_dir_all(&dir);
+                let _=std::fs::write(dir.join("smoke-failure.txt"),format!("{info}\n"));
+            }
+            eprintln!("UI smoke failed: {info}");
+            std::process::exit(1);
+        }));
         // Offline UI-only fixtures: render all pages at the reported narrow
         // width, then exercise the wider, two-column service test layout.
         ui.window().set_size(slint::LogicalSize::new(694.0, 556.0));
