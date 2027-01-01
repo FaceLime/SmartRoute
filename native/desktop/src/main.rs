@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use smartroute_native::{
     state::{self, Mode, State},
     subscription,
@@ -57,97 +57,177 @@ fn mode(m: Mode) -> &'static str {
         Mode::Block => "REJECT",
     }
 }
+fn probe_kind(s: &str) -> i32 {
+    if s.starts_with("Ответ соответствует") {
+        1
+    } else if s.starts_with("Региональное ограничение") {
+        2
+    } else if s.starts_with("Сетевое соединение не подтверждено") || s.starts_with("Ошибка сервиса")
+    {
+        3
+    } else if s.starts_with("Правовое ограничение")
+        || s.starts_with("Доступ/частота")
+        || s.starts_with("Неожиданный")
+    {
+        4
+    } else {
+        0
+    }
+}
+fn update_probe(ui: &AppWindow, id: &str, result: &str) {
+    let model = ui.get_groups();
+    for i in 0..model.row_count() {
+        if let Some(mut row) = model.row_data(i) {
+            if row.id.as_str() == id {
+                row.result = txt(result);
+                row.result_kind = probe_kind(result);
+                model.set_row_data(i, row);
+                break;
+            }
+        }
+    }
+}
+fn sync_rows<T: Clone + 'static>(
+    old: ModelRc<T>,
+    rows: Vec<T>,
+    key: impl Fn(&T) -> SharedString,
+    replace: impl FnOnce(ModelRc<T>),
+) {
+    if old.row_count() == rows.len()
+        && rows
+            .iter()
+            .enumerate()
+            .all(|(i, r)| old.row_data(i).is_some_and(|x| key(&x) == key(r)))
+    {
+        for (i, row) in rows.into_iter().enumerate() {
+            old.set_row_data(i, row)
+        }
+    } else {
+        replace(ModelRc::new(VecModel::from(rows)))
+    }
+}
 fn render(ui: &AppWindow, state: &State, results: &std::collections::BTreeMap<String, String>) {
     let s = state.summary();
     ui.set_subscriptions(s.subscriptions as i32);
-    ui.set_subs(ModelRc::new(VecModel::from(
-        state
-            .subs
-            .iter()
-            .map(|s| SubscriptionRow {
-                id: txt(&s.id),
-                name: txt(&s.name),
-                nodes: s.nodes.len() as i32,
-                remote: !s.url.is_empty(),
-                auto_refresh: s.auto,
-                expiry: txt(s
-                    .expiry
-                    .map(|v| format!("Срок: {}", v))
-                    .unwrap_or_else(|| "Срок не указан".into())),
-            })
-            .collect::<Vec<_>>(),
-    )));
+    let subs = state
+        .subs
+        .iter()
+        .map(|s| SubscriptionRow {
+            id: txt(&s.id),
+            name: txt(&s.name),
+            nodes: s.nodes.len() as i32,
+            remote: !s.url.is_empty(),
+            auto_refresh: s.auto,
+            summary: txt(format!(
+                "Принято: {} · Отклонено: {} · Дубликаты: {}",
+                s.nodes.len(),
+                s.report
+                    .get("rejected")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                s.report
+                    .get("duplicates")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+            )),
+            expiry: txt(s
+                .expiry
+                .map(|v| format!("Срок: {}", v))
+                .unwrap_or_else(|| "Срок не указан".into())),
+        })
+        .collect::<Vec<_>>();
+    sync_rows(ui.get_subs(), subs, |r| r.id.clone(), |m| ui.set_subs(m));
     ui.set_count_nodes(s.nodes as i32);
+    ui.set_available_nodes(s.nodes.saturating_sub(s.excluded) as i32);
     ui.set_mihomo(s.mihomo as i32);
     ui.set_xray(s.xray as i32);
     ui.set_count_groups(s.groups as i32);
-    ui.set_nodes(ModelRc::new(VecModel::from(
-        state
-            .all_nodes()
-            .iter()
-            .map(|n| NodeRow {
-                name: txt(&n.label),
-                protocol: txt(n.protocol()),
-                backend: txt(if n.is_xray() { "Xray" } else { "Mihomo" }),
-                state: txt(if n.excluded {
-                    "Исключён"
-                } else {
-                    "Не проверен"
-                }),
-            })
-            .collect::<Vec<_>>(),
-    )));
-    ui.set_groups(ModelRc::new(VecModel::from(
-        state::presets()
-            .iter()
-            .map(|p| {
-                let g = &state.groups[&p.0];
-                let id = if g.pin.is_empty() {
-                    &g.selected
-                } else {
-                    &g.pin
-                };
-                let nodes = state.all_nodes();
-                let route = if id.is_empty() {
-                    "Не выбран"
-                } else {
-                    nodes
-                        .iter()
-                        .find(|n| &n.id == id)
-                        .map(|n| n.label.as_str())
-                        .unwrap_or(id)
-                };
-                let opts = smartroute_native::policy::allowed(g, &nodes, &p.0);
-                let selected_index = opts.iter().position(|v| v == id).unwrap_or(0) as i32;
-                let labels = opts
-                    .iter()
-                    .map(|id| {
-                        txt(nodes
-                            .iter()
-                            .find(|n| &n.id == id)
-                            .map(|n| n.label.as_str())
-                            .unwrap_or(id))
-                    })
-                    .collect::<Vec<_>>();
-                GroupRow {
-                    id: txt(&p.0),
-                    name: txt(&p.1),
-                    mode: txt(mode(g.mode)),
-                    route: txt(route),
-                    options: ModelRc::new(VecModel::from(labels)),
-                    selected_index,
-                    mode_index: modes().iter().position(|v| *v == g.mode).unwrap_or(0) as i32,
-                    region: txt(&g.region),
-                    allow_direct: g.allow_direct,
-                    paused: g.paused,
-                    result: txt(results
+    let all_nodes = state.all_nodes();
+    let existing = ui.get_nodes();
+    let existing_node_status: std::collections::BTreeMap<String, SharedString> = (0..existing
+        .row_count())
+        .filter_map(|i| existing.row_data(i))
+        .filter(|r| !r.excluded)
+        .map(|r| (r.id.to_string(), r.state))
+        .collect();
+    let node_rows = all_nodes
+        .iter()
+        .map(|n| NodeRow {
+            id: txt(&n.id),
+            name: txt(&n.label),
+            protocol: txt(n.protocol()),
+            backend: txt(if n.is_xray() { "Xray" } else { "Mihomo" }),
+            state: if n.excluded {
+                txt("Исключён")
+            } else {
+                existing_node_status
+                    .get(&n.id)
+                    .cloned()
+                    .unwrap_or_else(|| txt("Не проверен"))
+            },
+            excluded: n.excluded,
+        })
+        .collect::<Vec<_>>();
+    sync_rows(
+        ui.get_nodes(),
+        node_rows,
+        |r| r.id.clone(),
+        |m| ui.set_nodes(m),
+    );
+    let labels: std::collections::BTreeMap<&str, &str> = all_nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.label.as_str()))
+        .collect();
+    let rows = state::presets()
+        .iter()
+        .map(|p| {
+            let g = &state.groups[&p.0];
+            let id = if g.pin.is_empty() {
+                &g.selected
+            } else {
+                &g.pin
+            };
+            let route = if id.is_empty() {
+                "Не выбран"
+            } else {
+                labels.get(id.as_str()).copied().unwrap_or(id)
+            };
+            let opts = smartroute_native::policy::allowed(g, &all_nodes, &p.0);
+            let selected_index = opts.iter().position(|v| v == id).unwrap_or(0) as i32;
+            let labels = opts
+                .iter()
+                .map(|id| txt(labels.get(id.as_str()).copied().unwrap_or(id)))
+                .collect::<Vec<_>>();
+            GroupRow {
+                id: txt(&p.0),
+                name: txt(&p.1),
+                mode: txt(mode(g.mode)),
+                route: txt(route),
+                options: ModelRc::new(VecModel::from(labels)),
+                selected_index,
+                mode_index: modes().iter().position(|v| *v == g.mode).unwrap_or(0) as i32,
+                region: txt(&g.region),
+                allow_direct: g.allow_direct,
+                paused: g.paused,
+                result: txt(results
+                    .get(&p.0)
+                    .map(String::as_str)
+                    .unwrap_or("Не проверен")),
+                result_kind: probe_kind(
+                    results
                         .get(&p.0)
                         .map(String::as_str)
-                        .unwrap_or("Не проверен")),
-                }
-            })
-            .collect::<Vec<_>>(),
-    )));
+                        .unwrap_or("Не проверен"),
+                ),
+            }
+        })
+        .collect::<Vec<_>>();
+    sync_rows(
+        ui.get_groups(),
+        rows,
+        |r| r.id.clone(),
+        |m| ui.set_groups(m),
+    );
 }
 fn modes() -> &'static [Mode] {
     &[
@@ -227,41 +307,45 @@ fn render_apps(ui: &AppWindow, r: &Runtime) {
             });
         }
     }
-    ui.set_apps(ModelRc::new(VecModel::from(
-        rows.iter()
-            .map(|a| {
-                let chosen = r
-                    .state
-                    .app_routes
-                    .get(&a.id)
-                    .and_then(|v| v.get("choice"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("inherit");
-                let is_new = r
-                    .state
-                    .apps_inventory
-                    .as_ref()
-                    .is_some_and(|k| k.new_ids.contains(&a.id));
-                AppRow {
-                    id: txt(&a.id),
-                    name: txt(&a.name),
-                    state: txt(if is_new {
-                        "Новое приложение"
-                    } else if a.path.is_none() {
-                        "Путь не подтверждён"
-                    } else {
-                        "Путь подтверждён"
-                    }),
-                    options: ModelRc::new(VecModel::from(
-                        choices.iter().map(|(_, v)| txt(v)).collect::<Vec<_>>(),
-                    )),
-                    selected_index: choices.iter().position(|(id, _)| id == chosen).unwrap_or(0)
-                        as i32,
-                    available: a.path.is_some(),
-                }
-            })
-            .collect::<Vec<_>>(),
-    )));
+    let app_rows = rows
+        .iter()
+        .map(|a| {
+            let chosen = r
+                .state
+                .app_routes
+                .get(&a.id)
+                .and_then(|v| v.get("choice"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("inherit");
+            let is_new = r
+                .state
+                .apps_inventory
+                .as_ref()
+                .is_some_and(|k| k.new_ids.contains(&a.id));
+            AppRow {
+                id: txt(&a.id),
+                name: txt(&a.name),
+                state: txt(if is_new {
+                    "Новое приложение"
+                } else if a.path.is_none() {
+                    "Путь не подтверждён"
+                } else {
+                    "Путь подтверждён"
+                }),
+                options: ModelRc::new(VecModel::from(
+                    choices.iter().map(|(_, v)| txt(v)).collect::<Vec<_>>(),
+                )),
+                selected_index: choices.iter().position(|(id, _)| id == chosen).unwrap_or(0) as i32,
+                available: a.path.is_some(),
+            }
+        })
+        .collect::<Vec<_>>();
+    sync_rows(
+        ui.get_apps(),
+        app_rows,
+        |r| r.id.clone(),
+        |m| ui.set_apps(m),
+    );
 }
 fn save_app(ui: &AppWindow, r: &mut Runtime, id: &str, choice: &str, confirm: bool) {
     let app = r
@@ -318,6 +402,7 @@ fn app(
         ui.set_admin(c.hello.admin);
     }
     ui.set_status(txt(initial_status));
+    ui.set_version_label(txt(ipc::VERSION.to_string()));
     ui.set_ready(runtime.borrow().vault.is_some());
     {
         let r = runtime.borrow();
@@ -466,13 +551,16 @@ fn app(
             r.preview = None;
             r.remote = None;
             ui.set_import_ready(false);
+            ui.set_import_partial(false);
+            ui.set_accept_partial(false);
             match subscription::parse(&links) {
                 Ok(v) => {
                     ui.set_status(txt(format!(
                         "Принято: {}; отклонено: {}; дубликаты: {}",
                         v.report.accepted, v.report.rejected, v.report.duplicates
                     )));
-                    if v.report.rejected == 0 && v.report.accepted > 0 {
+                    ui.set_import_partial(v.report.rejected > 0);
+                    if v.report.accepted > 0 {
                         r.preview = Some(links.to_string());
                         ui.set_import_ready(true);
                     }
@@ -506,10 +594,15 @@ fn app(
                     if remote.url != links.as_str().trim() {
                         return Err(smartroute_native::Error::Conflict);
                     }
-                    candidate.add_remote(&name, remote, now)?;
+                    candidate.add_remote_reviewed(&name, remote, now, ui.get_accept_partial())?;
                 } else {
                     let parsed = subscription::parse(&links)?;
-                    candidate.add_subscription(&name, parsed, now)?;
+                    candidate.add_subscription_reviewed(
+                        &name,
+                        parsed,
+                        now,
+                        ui.get_accept_partial(),
+                    )?;
                 }
                 r.vault
                     .as_ref()
@@ -817,6 +910,21 @@ fn app(
         let weak = ui.as_weak();
         let r = runtime.clone();
         let t = tx.clone();
+        ui.on_probe_node(move |id| {
+            if let Some(ui) = weak.upgrade() {
+                if !ui.get_running() || ui.get_busy() {
+                    return;
+                }
+                ui.set_busy(true);
+                let timeout = r.borrow().state.settings.timeout;
+                if t.send(Command::ProbeNode(id.to_string(), timeout)).is_err() {
+                    ui.set_busy(false);
+                }
+            }
+        });
+        let weak = ui.as_weak();
+        let r = runtime.clone();
+        let t = tx.clone();
         ui.on_choose_route(move |g, index| {
             if let Some(ui) = weak.upgrade() {
                 let mut r = r.borrow_mut();
@@ -1043,6 +1151,7 @@ fn app(
                                         r.state = candidate;
                                     }
                                 }
+                                let changed = r.inventory != scan.apps;
                                 r.inventory = scan.apps;
                                 ui.set_apps_note(txt(if !scan.supported {
                                     "Инвентаризация доступна на Windows"
@@ -1051,7 +1160,9 @@ fn app(
                                 } else {
                                     "Сканирование завершено"
                                 }));
-                                render_apps(&ui, &r);
+                                if changed || ui.get_apps().row_count() == 0 {
+                                    render_apps(&ui, &r);
+                                }
                             }
                             Event::History(rows) => {
                                 ui.set_entries(ModelRc::new(VecModel::from(
@@ -1076,8 +1187,8 @@ fn app(
                             }
                             Event::BackgroundProbe(g, s) => {
                                 let mut r = r.borrow_mut();
+                                update_probe(&ui, &g, &s);
                                 r.results.insert(g, s);
-                                render(&ui, &r.state, &r.results);
                             }
                             Event::Fetched(remote, id) => {
                                 let mut r = r.borrow_mut();
@@ -1108,9 +1219,10 @@ fn app(
                                         "Принято: {}; отклонено: {}; дубликаты: {}",
                                         report.accepted, report.rejected, report.duplicates
                                     )));
+                                    ui.set_import_partial(report.rejected > 0);
+                                    ui.set_accept_partial(false);
                                     ui.set_import_ready(
                                         report.accepted > 0
-                                            && report.rejected == 0
                                             && ui.get_links().as_str().trim() == remote.url,
                                     );
                                     r.preview = None;
@@ -1153,16 +1265,28 @@ fn app(
                                 ui.set_status(txt("Проверка Windows выполнена"));
                             }
                             Event::Failed(e) => ui.set_status(error(e)),
+                            Event::NodeProbe(id, result) => {
+                                let model = ui.get_nodes();
+                                for i in 0..model.row_count() {
+                                    if let Some(mut row) = model.row_data(i) {
+                                        if row.id.as_str() == id {
+                                            row.state = txt(&result);
+                                            model.set_row_data(i, row);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             Event::Probe(g, s) => {
                                 let mut r = r.borrow_mut();
+                                update_probe(&ui, &g, &s);
                                 r.results.insert(g, s);
-                                render(&ui, &r.state, &r.results)
                             }
                             Event::Selected(g, _n) => {
                                 let mut r = r.borrow_mut();
                                 r.results.remove(&g);
                                 ui.set_status(txt("Маршрут переключён ядром"));
-                                render(&ui, &r.state, &r.results)
+                                update_probe(&ui, &g, "Не проверен")
                             }
                         }
                     }
@@ -1201,7 +1325,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let exe = std::env::current_exe()?;
     if args == ["--owner-smoke"] {
-        return owner::smoke(&exe).map_err(Into::into);
+        return owner::smoke(&exe, false).map_err(Into::into);
+    }
+    if args == ["--owner-tun-smoke"] {
+        return owner::smoke(&exe, true).map_err(Into::into);
     }
     if args == ["--owned-peer-test"] {
         let c = ipc::ChildConnection::connect()?;

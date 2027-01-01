@@ -383,6 +383,24 @@ mod tests {
         assert_eq!(serde_json::to_value(s).unwrap(), v);
     }
     #[test]
+    fn partial_import_requires_explicit_review_and_preserves_counts() {
+        let input="vless://00000000-0000-4000-8000-000000000033@example.invalid:443?security=tls&type=tcp\nvless://invalid@bad.invalid:443?security=tls";
+        let parsed = crate::subscription::parse(input).unwrap();
+        assert_eq!(parsed.report.accepted, 1);
+        assert_eq!(parsed.report.rejected, 1);
+        let mut state = State::initial();
+        assert_eq!(
+            state.add_subscription("test", parsed, 0.),
+            Err(Error::Unsupported)
+        );
+        assert!(state.subs.is_empty());
+        state
+            .add_subscription_reviewed("test", crate::subscription::parse(input).unwrap(), 0., true)
+            .unwrap();
+        assert_eq!(state.subs[0].nodes.len(), 1);
+        assert_eq!(state.subs[0].report["rejected"], 1);
+    }
+    #[test]
     fn reject_bad_policy() {
         let mut s = State::initial();
         s.groups.remove("chatgpt");
@@ -398,7 +416,21 @@ impl State {
         imported: crate::subscription::Import,
         now: f64,
     ) -> Result<()> {
-        if imported.report.rejected > 0 || imported.nodes.is_empty() || !now.is_finite() {
+        self.add_subscription_reviewed(label, imported, now, false)
+    }
+    /// Accepted nodes only; an explicitly acknowledged partial import retains
+    /// rejected counts and never weakens node validation or TLS settings.
+    pub fn add_subscription_reviewed(
+        &mut self,
+        label: &str,
+        imported: crate::subscription::Import,
+        now: f64,
+        accept_partial: bool,
+    ) -> Result<()> {
+        if (imported.report.rejected > 0 && !accept_partial)
+            || imported.nodes.is_empty()
+            || !now.is_finite()
+        {
             return Err(Error::Unsupported);
         }
         let label = label.trim();
@@ -434,10 +466,19 @@ impl State {
         remote: crate::subscription::RemoteImport,
         now: f64,
     ) -> Result<()> {
+        self.add_remote_reviewed(label, remote, now, false)
+    }
+    pub fn add_remote_reviewed(
+        &mut self,
+        label: &str,
+        remote: crate::subscription::RemoteImport,
+        now: f64,
+        accept_partial: bool,
+    ) -> Result<()> {
         let mut next = self.clone();
         let url = remote.url;
         let expiry = remote.expiry;
-        next.add_subscription(label, remote.import, now)?;
+        next.add_subscription_reviewed(label, remote.import, now, accept_partial)?;
         let last = next.subs.last_mut().ok_or(Error::Invalid)?;
         last.url = url;
         last.expiry = expiry;

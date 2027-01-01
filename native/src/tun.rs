@@ -160,6 +160,9 @@ impl PreparedTun {
     pub fn planned_routes(&self) -> BTreeMap<String, String> {
         self.routes.selected.clone()
     }
+    pub fn readiness(&self) -> windows_network::Readiness {
+        windows_network::assess(&self.before)
+    }
     pub fn summary(&self) -> Summary {
         let r = windows_network::assess(&self.before);
         let blocked = self

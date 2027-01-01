@@ -712,7 +712,7 @@ impl CoreSession {
         node: &str,
         timeout: Duration,
     ) -> crate::policy::Probe {
-        use crate::probe::{https, outcome};
+        use crate::probe::outcome;
         let Some(preset) = crate::state::presets().iter().find(|p| p.0 == group) else {
             return outcome("error", "invalid_target", None, None);
         };
@@ -726,6 +726,35 @@ impl CoreSession {
         {
             return outcome("error", "probe_selector_failed", None, None);
         }
+        self.probe_target(node, &preset.2, &preset.3, timeout)
+    }
+    /// Explicit node-only latency/HTTPS test via the fixed default test target.
+    /// The isolated authenticated probe selector must contain the node; no
+    /// production service selector or route is changed.
+    pub fn probe_node(&mut self, node: &str, timeout: Duration) -> crate::policy::Probe {
+        use crate::probe::outcome;
+        let Some(target) = crate::state::presets().iter().find(|p| p.0 == "default") else {
+            return outcome("error", "invalid_target", None, None);
+        };
+        if matches!(node, "DIRECT" | "REJECT")
+            || !self
+                .allowed
+                .get("SR-probe-0")
+                .is_some_and(|s| s.contains(node))
+            || !self.running()
+        {
+            return outcome("error", "probe_selector_failed", None, None);
+        }
+        self.probe_target(node, &target.2, &target.3, timeout)
+    }
+    fn probe_target(
+        &mut self,
+        node: &str,
+        url: &str,
+        expected: &str,
+        timeout: Duration,
+    ) -> crate::policy::Probe {
+        use crate::probe::{https, outcome};
         let Some(port) = self.compiled.ports.probes.first().copied() else {
             return outcome("error", "probe_slot_unavailable", None, None);
         };
@@ -745,7 +774,7 @@ impl CoreSession {
             let _ = select(self, "REJECT");
             return outcome("error", "probe_selector_failed", None, None);
         }
-        let row = https(port, &self.compiled.secret, &preset.2, &preset.3, timeout);
+        let row = https(port, &self.compiled.secret, url, expected, timeout);
         if select(self, "REJECT").is_err() {
             return outcome("error", "probe_selector_failed", None, None);
         }

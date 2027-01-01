@@ -1,10 +1,10 @@
 import { Button, ScrollView, TextEdit, LineEdit, ComboBox, CheckBox, SpinBox } from "std-widgets.slint";
-export struct SubscriptionRow { id: string, name: string, nodes: int, remote: bool, expiry: string, auto-refresh: bool }
-export struct NodeRow { name: string, protocol: string, backend: string, state: string }
+export struct SubscriptionRow { id: string, name: string, nodes: int, remote: bool, expiry: string, auto-refresh: bool, summary: string }
+export struct NodeRow { id: string, name: string, protocol: string, backend: string, state: string, excluded: bool }
 export struct AppRow { id: string, name: string, state: string, options: [string], selected-index: int, available: bool }
 export struct EventRow { timestamp: string, action: string, outcome: string }
 export struct RuleRow { id: string, kind: string, value: string, group: string }
-export struct GroupRow { mode-index: int, region: string, allow-direct: bool, paused: bool, id: string, name: string, mode: string, route: string, options: [string], selected-index: int, result: string }
+export struct GroupRow { mode-index: int, region: string, allow-direct: bool, paused: bool, id: string, name: string, mode: string, route: string, options: [string], selected-index: int, result: string, result-kind: int }
 component Metric inherits Rectangle {
     in property <string> caption;
     in property <int> value;
@@ -16,12 +16,13 @@ component Metric inherits Rectangle {
     }
 }
 export component AppWindow inherits Window {
-    title: "SmartRoute · Rust / разработка";
+    in property <string> version-label;
+    title: "SmartRoute " + root.version-label + " · Rust / разработка";
     icon: @image-url("SmartRoute.png");
     preferred-width: 1120px; preferred-height: 760px; min-width: 740px; min-height: 520px;
     background: #0c121d; default-font-family: "Segoe UI"; default-font-size: 14px;
     in property <bool> core-checked; in property <bool> mihomo-installed; in property <bool> xray-installed;
-    in property <int> subscriptions; in property <int> count-nodes; in property <int> mihomo; in property <int> xray; in property <int> count-groups;
+    in property <int> subscriptions; in property <int> available-nodes; in property <int> count-nodes; in property <int> mihomo; in property <int> xray; in property <int> count-groups;
     in property <[SubscriptionRow]> subs;
     in-out property <bool> remote-mode: false;
     in property <[NodeRow]> nodes; in property <[GroupRow]> groups;
@@ -29,7 +30,7 @@ export component AppWindow inherits Window {
     in-out property <bool> quad9: false; in-out property <bool> hybrid: true; in property <bool> tun-active: false; in property <bool> tun-pending: false;
     in property <bool> admin: false; callback elevate();
     in property <bool> busy: false; in property <bool> running: false; in property <string> readiness: "";
-    in property <string> status: ""; in property <bool> ready: false; in property <bool> import-ready: false;
+    in property <string> status: ""; in property <bool> ready: false; in property <bool> import-ready: false; in property <bool> import-partial:false; in-out property <bool> accept-partial:false;
     in-out property <int> page: 0; in-out property <string> subscription-name: "Подписка"; in-out property <string> links: ""; in-out property <string> legacy-path: "";
     in property <[AppRow]> apps; in property <[EventRow]> entries; in property <string> apps-note; in property <bool> app-confirm; in property <string> report-path; in-out property <string> history-path;
     in-out property <bool> auto-check; in-out property <int> active-secs; in-out property <int> reserve-secs; in-out property <int> timeout-secs; in-out property <int> cooldown-secs; in-out property <int> error-limit; in-out property <int> success-limit;
@@ -41,7 +42,7 @@ export component AppWindow inherits Window {
     callback prepare-tun(); callback confirm-tun(); callback cancel-tun();
     callback fetch-subscription(string); callback refresh-subscription(string); callback remove-subscription(string);
     callback install-core(bool); callback toggle-core(); callback check-windows(); callback choose-route(string,int); callback probe-group(string);
-    callback preview-import(string); callback save-import(string,string); callback migrate(string);
+    callback probe-node(string); callback preview-import(string); callback save-import(string,string); callback migrate(string);
     HorizontalLayout {
         spacing: 0px;
         Rectangle { width: 184px; background: #111a26; border-width: 1px; border-color: #25364a;
@@ -58,7 +59,7 @@ export component AppWindow inherits Window {
                 Button { text: "Настройки"; primary: root.page == 7; clicked => { root.page = 7; } }
                 Button { text: "Данные"; primary: root.page == 4; clicked => { root.page = 4; } }
                 Rectangle { vertical-stretch: 1; }
-                Text { text: "●  Разработка"; color: #f3c477; font-size: 12px; }
+                Text { text: "●  " + root.version-label + " · Rust"; color: #f3c477; font-size: 12px; }
                 Text { text: root.tun-active ? "Системный TUN" : "Изолированный режим"; color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
             }
         }
@@ -70,7 +71,9 @@ export component AppWindow inherits Window {
             if root.page == 0 : VerticalLayout { spacing: 12px;
                 HorizontalLayout { spacing: 8px; Metric { caption: "Подписки"; value: root.subscriptions; } Metric { caption: "Узлы"; value: root.count-nodes; } Metric { caption: "Группы"; value: root.count-groups; } }
                 HorizontalLayout { spacing: 8px; Metric { caption: "Mihomo · узлы"; value: root.mihomo; } Metric { caption: "Xray · узлы"; value: root.xray; } }
-                if root.subscriptions == 0 : Button { text: "Добавить подписку"; primary: true; clicked => { root.page = 1; } }
+                if root.available-nodes == 0 : Rectangle { height: 58px; background:#28251e;border-radius:8px;
+                    HorizontalLayout { padding:8px; spacing:8px; Text {text:"Нет доступных VPN-узлов. Добавь подписку или отдельный сервер.";color:#f3c477;wrap:word-wrap;horizontal-stretch:1;} Button {text:"Добавить";primary:true;clicked=>{root.page=1;}} }
+                }
                 Rectangle { height: 76px; background: #141f2e; border-radius: 9px;
                     VerticalLayout { padding: 8px; spacing: 6px;
                         Text {text:root.tun-active ? "Подключено" : "Системное подключение"; color: root.tun-active ? #84e2c1 : #edf5fd; font-size: 15px; }
@@ -87,21 +90,22 @@ export component AppWindow inherits Window {
                 LineEdit { text <=> root.subscription-name; placeholder-text: "Название подписки"; }
                 CheckBox { text: "Загрузить HTTPS-подписку"; checked <=> root.remote-mode; enabled: root.ready && !root.busy && !root.running && !root.tun-pending; }
                 TextEdit { text <=> root.links; enabled: root.ready; min-height: 120px; preferred-height: 140px; }
-                Text { text: "Неподдерживаемые параметры не удаляются. Если есть отклонённые записи, импорт не сохранится."; color: #a4b7ca; wrap: word-wrap; font-size: 12px; }
-                HorizontalLayout { spacing: 8px; Button { text: "Проверить"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending && root.links != ""; clicked => { if root.remote-mode { root.fetch-subscription(root.links); } else { root.preview-import(root.links); } } } Button { text: "Сохранить"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending && root.import-ready && root.links != ""; primary: true; clicked => { root.save-import(root.subscription-name,root.links); } } }
-                ScrollView { vertical-stretch: 1; VerticalLayout { spacing: 5px; alignment: start; for s in root.subs : Rectangle { height: 48px; background: #141f2e; border-radius: 6px; HorizontalLayout { padding: 6px; spacing: 6px; Text { text: s.name; color: #edf5fd; overflow: elide; horizontal-stretch: 1; } Text { text: s.nodes + " узл."; color: #84e2c1; } CheckBox {text:"Авто";checked:s.auto-refresh;enabled:s.remote && root.ready && !root.busy && !root.tun-pending;toggled=>{root.auto-refresh(s.id,self.checked);}} Button { text: "Обновить"; enabled: s.remote && !root.busy && !root.running && !root.tun-pending; clicked => { root.refresh-subscription(s.id); } } Button { text: "Удалить"; enabled: !root.busy && !root.running && !root.tun-pending; clicked => { root.remove-subscription(s.id); } } } } } }
+                Text { text: "Неподдерживаемые параметры не удаляются из узлов. Отклонённые записи можно пропустить только по явному подтверждению."; color: #a4b7ca; wrap: word-wrap; font-size: 12px; }
+                HorizontalLayout { spacing: 8px; Button { text: "Проверить"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending && root.links != ""; clicked => { if root.remote-mode { root.fetch-subscription(root.links); } else { root.preview-import(root.links); } } } Button { text: root.import-partial ? "Сохранить принятые узлы" : "Сохранить"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending && root.import-ready && (!root.import-partial || root.accept-partial) && root.links != ""; primary: true; clicked => { root.save-import(root.subscription-name,root.links); } } }
+                if root.import-partial : CheckBox {text:"Подтверждаю пропуск отклонённых записей";checked <=> root.accept-partial;}
+                ScrollView { vertical-stretch: 1; VerticalLayout { spacing: 5px; alignment: start; for s in root.subs : Rectangle { height: 65px; background: #141f2e; border-radius: 6px; HorizontalLayout { padding: 6px; spacing: 6px; VerticalLayout {horizontal-stretch:1;Text { text: s.name; color: #edf5fd; overflow: elide; } Text {text:s.summary;color:#a4b7ca;font-size:11px;overflow:elide;} } CheckBox {text:"Авто";checked:s.auto-refresh;enabled:s.remote && root.ready && !root.busy && !root.tun-pending;toggled=>{root.auto-refresh(s.id,self.checked);}} Button { text: "Обновить"; enabled: s.remote && !root.busy && !root.running && !root.tun-pending; clicked => { root.refresh-subscription(s.id); } } Button { text: "Удалить"; enabled: !root.busy && !root.running && !root.tun-pending; clicked => { root.remove-subscription(s.id); } } } } } }
             }
             if root.page == 2 : ScrollView { vertical-stretch: 1;
                 VerticalLayout { spacing: 6px; alignment: start; padding-right: 7px;
                     for n in root.nodes : Rectangle { height: 53px; background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 7px;
-                        HorizontalLayout { padding: 8px; spacing: 8px; Text { text: n.name; color: #edf5fd; overflow: elide; horizontal-stretch: 1; } Text { text: n.protocol; color: #84e2c1; } Text { text: n.backend; color: #a4b7ca; } Text { text: n.state; color: #a4b7ca; } }
+                        HorizontalLayout { padding: 8px; spacing: 8px; Text { text: n.name; color: #edf5fd; overflow: elide; horizontal-stretch: 1; } Text { text: n.protocol; color: #84e2c1; } Text { text: n.backend; color: #a4b7ca; } Text { text: n.state; color: #a4b7ca; overflow:elide; } Button {text:"Проверить";enabled:root.running && !root.busy && !n.excluded;clicked=>{root.probe-node(n.id);}} }
                     }
                 }
             }
             if root.page == 3 : VerticalLayout { Button { text: "Проверить сервисы"; enabled: root.running && !root.busy; clicked => { root.check-all(); } } ScrollView { vertical-stretch: 1;
                 VerticalLayout { spacing: 6px; alignment: start; padding-right: 7px;
                     for g in root.groups : Rectangle { height: 76px; background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 7px;
-                        VerticalLayout { padding: 8px; spacing: 3px; HorizontalLayout { spacing: 8px; Text { text: g.name; color: #edf5fd; overflow: elide; horizontal-stretch: 1; } Text { text: g.mode; color: #a4b7ca; } ComboBox { width: 220px; model: g.options; current-index: g.selected-index; enabled: root.ready && !root.busy && !root.tun-pending; selected => { root.choose-route(g.id,self.current-index); } } Button { text: "Проверить"; enabled: root.running && !root.busy; clicked => { root.probe-group(g.id); } } } Text { text: g.result; color: #a4b7ca; font-size: 11px; overflow: elide; } }
+                        VerticalLayout { padding: 8px; spacing: 3px; HorizontalLayout { spacing: 8px; Text { text: g.name; color: #edf5fd; overflow: elide; horizontal-stretch: 1; } Text { text: g.mode; color: #a4b7ca; } ComboBox { width: 220px; model: g.options; current-index: g.selected-index; enabled: root.ready && !root.busy && !root.tun-pending; selected => { root.choose-route(g.id,self.current-index); } } Button { text: "Проверить"; enabled: root.running && !root.busy; clicked => { root.probe-group(g.id); } } } HorizontalLayout { spacing: 5px; Text {text:g.result-kind==1?"✓":g.result-kind==2?"◎":g.result-kind==3?"×":g.result-kind==4?"!":"○";color:g.result-kind==1?#84e2c1:g.result-kind==3?#ff8992:g.result-kind==0?#a4b7ca:#f3c477;font-weight:700;} Text { text: g.result; color:g.result-kind==1?#84e2c1:g.result-kind==3?#ff8992:g.result-kind==0?#a4b7ca:#f3c477; font-size: 11px; overflow: elide; horizontal-stretch:1;} } }
                     }
                 }
             }

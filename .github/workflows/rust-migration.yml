@@ -9,7 +9,7 @@ permissions:
   contents: read
 concurrency:
   group: smartroute-rust-migration
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   backend:
     runs-on: ubuntu-latest
@@ -78,7 +78,12 @@ jobs:
           $p = Start-Process -FilePath $exec -ArgumentList '--owner-smoke' -PassThru
           if (!$p.WaitForExit(60000)) { $p.Kill(); throw 'Native owner handoff did not exit' }
           if ($p.ExitCode -ne 0) { throw 'Native owner handoff or isolated session continuity failed' }
-          Write-Host "OWNER_HANDOFF_AND_ISOLATED_CORE_CONFIRMED"
+          Write-Host "OWNER_HANDOFF_AND_ISOLATED_CORE_AND_PERSISTENT_SOCKET_CONFIRMED"
+          $env:SMARTROUTE_DISPOSABLE_TUN_TEST = '1'
+          $p = Start-Process -FilePath $exec -ArgumentList '--owner-tun-smoke' -PassThru
+          if (!$p.WaitForExit(60000)) { $p.Kill(); throw 'Native TUN owner handoff did not exit' }
+          if ($p.ExitCode -ne 0) { throw 'TUN owner continuity or restoration failed' }
+          Write-Host "OWNER_HANDOFF_AND_TUN_RESTORATION_CONFIRMED"
           py -3.12 -c "import sys; sys.path.insert(0,'../../scripts'); from make_icon import frames; from pathlib import Path; data=Path('target/release/smartroute-desktop.exe').read_bytes(); assert all(x in data for x in frames('ui/SmartRoute.ico')), 'missing executable icon resources'"
 
           # Migration is a development branch. Package only as a CI artifact.

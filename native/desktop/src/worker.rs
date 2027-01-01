@@ -35,6 +35,7 @@ pub enum Command {
     CheckAll(State),
     Select(String, String),
     Probe(String, String, u32),
+    ProbeNode(String, u32),
     Shutdown,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -66,6 +67,7 @@ pub enum Event {
     Readiness(String),
     Selected(String, String),
     Probe(String, String),
+    NodeProbe(String, String),
     Failed(Error),
     Stopped,
 }
@@ -261,7 +263,9 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                 Command::ConfirmTun => Some(Action::TunStart),
                 Command::Stop => Some(Action::Stop),
                 Command::Select(..) => Some(Action::RouteSelect),
-                Command::Probe(..) | Command::CheckAll(_) => Some(Action::Probe),
+                Command::Probe(..) | Command::ProbeNode(..) | Command::CheckAll(_) => {
+                    Some(Action::Probe)
+                }
                 Command::FetchSubscription(..) => Some(Action::SubscriptionFetch),
                 Command::Readiness => Some(Action::WindowsSnapshot),
                 Command::Recover => Some(Action::NetworkRecovery),
@@ -412,7 +416,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                         match result {
                             Ok(p) => {
                                 let sum = p.summary();
-                                let text=format!("Готовы {} узлов, Xray-адреса: {}. Предупреждения: {}. Непроверенные группы: {}. Заблокированные группы: {}. Неподтверждённые выбранные маршруты используются только после явного согласия.",sum.selected_nodes,sum.xray_resolved,sum.warnings,sum.unverified_groups.join(", "),sum.blocked_groups.join(", "));
+                                let text=format!("Готовы {} узлов, Xray-адреса: {}.\nНепроверенные группы: {}. Заблокированные группы: {}.\nНеподтверждённые выбранные маршруты используются только после явного согласия.\n{}",sum.selected_nodes,sum.xray_resolved,sum.unverified_groups.join(", "),sum.blocked_groups.join(", "),readiness_text(&p.readiness()));
                                 if sum.warnings == 0
                                     && sum.unverified_groups.is_empty()
                                     && sum.blocked_groups.is_empty()
@@ -439,6 +443,16 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                                     Event::TunPrepared(text)
                                 }
                             }
+                            Err(Error::Conflict) => match windows_network::read_snapshot(&[]) {
+                                Ok(s) => {
+                                    let r = windows_network::assess(&s);
+                                    if !r.blockers.is_empty() {
+                                        let _ = event_tx.send(Event::Readiness(readiness_text(&r)));
+                                    }
+                                    Event::Failed(Error::Conflict)
+                                }
+                                Err(_) => Event::Failed(Error::Conflict),
+                            },
                             Err(e) => Event::Failed(e),
                         }
                     }
@@ -491,38 +505,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                     }
                 }
                 Command::Readiness => match windows_network::read_snapshot(&[]) {
-                    Ok(s) => {
-                        let r = windows_network::assess(&s);
-                        let mut text=format!("Проверки Windows: препятствий {}, предупреждений {}, локальных адаптеров {}. {}",r.blockers.len(),r.warnings.len(),r.ignored_local_count,if r.ipv4_only{"IPv4-only"}else{"IPv6 проверен"});
-                        for c in r.blockers.iter().chain(&r.warnings) {
-                            use windows_network::Reason::*;
-                            let label = match c.reason {
-                                Admin => "Требуются права администратора",
-                                SystemProxy => "Системный прокси",
-                                DefaultRoute => "Маршрут по умолчанию",
-                                SplitRoute => "Конфликт split-маршрута",
-                                Forwarding => "Пересылка пакетов",
-                                WeakHost => "WeakHost",
-                                UnknownIdentity => "Не подтверждён интерфейс",
-                                PublicRoute => "Нелокальный маршрут",
-                                AdapterDns => "DNS виртуального адаптера",
-                                AdapterUnknown => "Не подтверждён виртуальный адаптер",
-                                LocalDns => "Локальный DNS, требуется подтверждение",
-                                OtherVpn => "Другой VPN-процесс",
-                                Ipv6Egress => "Не подтверждён IPv6",
-                            };
-                            text.push_str("\n");
-                            text.push_str(label);
-                            if let Some(name) = &c.name {
-                                text.push_str(": ");
-                                text.push_str(name);
-                            }
-                            if let Some(pid) = c.pid {
-                                text.push_str(&format!(" · PID {pid}"));
-                            }
-                        }
-                        Event::Readiness(text)
-                    }
+                    Ok(s) => Event::Readiness(readiness_text(&windows_network::assess(&s))),
                     Err(e) => Event::Failed(e),
                 },
                 Command::Select(g, n) => match session.as_mut() {
@@ -541,6 +524,16 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                         Err(e) => Event::Failed(e),
                     },
                     None => Event::Failed(Error::Missing),
+                },
+                Command::ProbeNode(n, t) => match session.as_mut() {
+                    Some(s) => {
+                        let p = s.probe_node(&n, Duration::from_secs(u64::from(t.clamp(2, 30))));
+                        if let Some(h) = history.as_ref() {
+                            let _ = h.record("default", &n, &p, smartroute_native::history::now());
+                        }
+                        Event::NodeProbe(n, probe_label(&p))
+                    }
+                    None => Event::Failed(Error::Conflict),
                 },
                 Command::Probe(g, n, t) => match session.as_mut() {
                     Some(s) => {
@@ -615,6 +608,47 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
     (cmd_tx, event_rx, handle)
 }
 
+fn readiness_text(r: &windows_network::Readiness) -> String {
+    let mut text = format!(
+        "Проверки Windows: препятствий {}, предупреждений {}, локальных адаптеров {}. {}",
+        r.blockers.len(),
+        r.warnings.len(),
+        r.ignored_local_count,
+        if r.ipv4_only {
+            "IPv4-only"
+        } else {
+            "IPv6 проверен"
+        }
+    );
+    for c in r.blockers.iter().chain(&r.warnings) {
+        use windows_network::Reason::*;
+        let label = match c.reason {
+            Admin => "Требуются права администратора",
+            SystemProxy => "Системный прокси",
+            DefaultRoute => "Маршрут по умолчанию",
+            SplitRoute => "Конфликт split-маршрута",
+            Forwarding => "Пересылка пакетов",
+            WeakHost => "WeakHost",
+            UnknownIdentity => "Не подтверждён интерфейс",
+            PublicRoute => "Нелокальный маршрут",
+            AdapterDns => "DNS виртуального адаптера",
+            AdapterUnknown => "Не подтверждён виртуальный адаптер",
+            LocalDns => "Локальный DNS, требуется подтверждение",
+            OtherVpn => "Другой VPN-процесс",
+            Ipv6Egress => "Не подтверждён IPv6",
+        };
+        text.push_str("\n");
+        text.push_str(label);
+        if let Some(name) = &c.name {
+            text.push_str(": ");
+            text.push_str(name);
+        }
+        if let Some(pid) = c.pid {
+            text.push_str(&format!(" · PID {pid}"));
+        }
+    }
+    text
+}
 fn ensure_core(
     store: &CoreStore,
     kind: CoreKind,

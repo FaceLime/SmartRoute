@@ -390,9 +390,26 @@ pub fn run(
     }
     result
 }
-/// Disposable CI verifies two separate child handshakes with one stable owner.
-/// Neither opens a vault nor connects any networking engine.
-pub fn smoke(exe: &Path) -> Result<()> {
+/// Disposable CI verifies two separate child handshakes with one network
+/// session, including a persistent HTTP CONNECT socket that survives handoff.
+/// System capture is allowed only in an explicitly opted-in GitHub Windows VM.
+pub fn smoke(exe: &Path, tun: bool) -> Result<()> {
+    use smartroute_native::{
+        runtime::{CoreSession, VerifiedCore},
+        state::Mode,
+        windows_network,
+    };
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+    };
+    if tun
+        && (!cfg!(windows)
+            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("SMARTROUTE_DISPOSABLE_TUN_TEST").as_deref() != Ok("1"))
+    {
+        return Err(Error::Insecure);
+    }
     let mut m = Model {
         revision: 0,
         state: State::initial(),
@@ -402,12 +419,9 @@ pub fn smoke(exe: &Path) -> Result<()> {
         pending: false,
         busy: false,
     };
-    // The test runner supplies an official core extracted by the pinned fixture
-    // downloader. This creates only a local isolated proxy, never system capture.
     let mut session = None;
     let mut base = None;
     if let Some(path) = std::env::var_os("SMARTROUTE_TEST_CORE") {
-        use smartroute_native::runtime::{CoreSession, VerifiedCore};
         let path = PathBuf::from(path);
         let bytes = std::fs::read(&path).map_err(|_| Error::Io)?;
         use sha2::{Digest, Sha256};
@@ -416,11 +430,84 @@ pub fn smoke(exe: &Path) -> Result<()> {
         let root =
             std::env::temp_dir().join(format!("sr-owner-smoke-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir(&root).map_err(|_| Error::Io)?;
-        session = Some(CoreSession::start_isolated(&m.state, &root, &core, None)?);
+        if tun {
+            // Explicit DIRECT-only fixture, no real VPN endpoint.
+            // TUN preflight requires at least one encrypted eligible node;
+            // this reserved .invalid endpoint is never selected or accessed.
+            let dummy=smartroute_native::subscription::parse("vless://00000000-0000-4000-8000-000000000033@example.invalid:443?security=tls&type=tcp")?;
+            m.state
+                .add_subscription("Synthetic DIRECT-only smoke", dummy, 0.)?;
+            for group in m.state.groups.values_mut() {
+                group.mode = Mode::Direct;
+                group.selected = "DIRECT".into();
+                group.allow_direct = true;
+                group.pin.clear();
+            }
+            let plan = smartroute_native::tun::PreparedTun::prepare(
+                &m.state,
+                smartroute_native::hybrid::Dns::Cloudflare,
+                false,
+                |_, _| false,
+            )?
+            .confirm(false, false, false)?;
+            session = Some(CoreSession::start_tun(plan, &root, &core, None)?);
+            m.tun = true;
+        } else {
+            session = Some(CoreSession::start_isolated(&m.state, &root, &core, None)?);
+        }
         m.running = true;
         base = Some(root);
+    } else if tun {
+        return Err(Error::Missing);
     }
     let initial_port = session.as_ref().map(|s| s.proxy_port());
+    // Prove one established connection survives handoff, not only a later
+    // request on a new socket. The isolated fixture never contacts the internet.
+    let mut echo = None;
+    let mut echo_worker = None;
+    if let Some(port) = initial_port {
+        let server = TcpListener::bind("127.0.0.1:0").map_err(|_| Error::Io)?;
+        let dest = server.local_addr().map_err(|_| Error::Io)?;
+        let worker = std::thread::spawn(move || -> std::io::Result<()> {
+            let (mut stream, _) = server.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+            for _ in 0..2 {
+                let mut b = [0u8; 16];
+                stream.read_exact(&mut b)?;
+                stream.write_all(&b)?;
+            }
+            Ok(())
+        });
+        let mut sock = TcpStream::connect_timeout(
+            &format!("127.0.0.1:{port}").parse().unwrap(),
+            Duration::from_secs(3),
+        )
+        .map_err(|_| Error::Io)?;
+        sock.set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|_| Error::Io)?;
+        write!(sock, "CONNECT {dest} HTTP/1.1\r\nHost: {dest}\r\n\r\n").map_err(|_| Error::Io)?;
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            let mut byte = [0u8];
+            sock.read_exact(&mut byte).map_err(|_| Error::Io)?;
+            headers.push(byte[0]);
+            if headers.len() > 8192 {
+                return Err(Error::Limit);
+            }
+        }
+        if !headers.starts_with(b"HTTP/1.1 200") && !headers.starts_with(b"HTTP/1.0 200") {
+            return Err(Error::Io);
+        }
+        let before = *b"before-handoff!!";
+        sock.write_all(&before).map_err(|_| Error::Io)?;
+        let mut got = [0u8; 16];
+        sock.read_exact(&mut got).map_err(|_| Error::Io)?;
+        if got != before {
+            return Err(Error::Io);
+        }
+        echo = Some(sock);
+        echo_worker = Some(worker);
+    }
     let protocol_only = !cfg!(windows);
     let mut one = Peer::start(exe, m.hello(VERSION), protocol_only)?;
     let token = uuid::Uuid::new_v4().simple().to_string();
@@ -440,15 +527,44 @@ pub fn smoke(exe: &Path) -> Result<()> {
     if !one.alive() || !two.alive() {
         return Err(Error::Io);
     }
+    if tun
+        && session
+            .as_ref()
+            .is_none_or(|s| s.system_observation() != windows_network::Observation::Ready)
+    {
+        return Err(Error::Conflict);
+    }
     one.retire();
     if !two.alive() {
         return Err(Error::Io);
     }
     if let Some(s) = session.as_mut() {
-        if !s.running() || Some(s.proxy_port()) != initial_port || s.selected("github")? != "REJECT"
+        if !s.running()
+            || Some(s.proxy_port()) != initial_port
+            || s.selected("github")? != if tun { "DIRECT" } else { "REJECT" }
         {
             return Err(Error::Conflict);
         }
+        if tun
+            && (!s.system_active() || s.system_observation() != windows_network::Observation::Ready)
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    if let Some(mut sock) = echo {
+        let after = *b"after-handoff!!!";
+        sock.write_all(&after).map_err(|_| Error::Io)?;
+        let mut got = [0u8; 16];
+        sock.read_exact(&mut got).map_err(|_| Error::Io)?;
+        if got != after {
+            return Err(Error::Io);
+        }
+    }
+    if let Some(worker) = echo_worker {
+        worker
+            .join()
+            .map_err(|_| Error::Io)?
+            .map_err(|_| Error::Io)?;
     }
     two.retire();
     if let Some(s) = session {

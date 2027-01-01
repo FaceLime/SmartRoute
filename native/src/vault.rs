@@ -4,8 +4,10 @@ use crate::{
     state::{State, VAULT_LIMIT},
     Error, Result,
 };
+#[cfg(any(windows, test))]
+use std::fs;
 use std::{
-    fs::{self, File},
+    fs::File,
     io::Read,
     path::{Path, PathBuf},
 };
