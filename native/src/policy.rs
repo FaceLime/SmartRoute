@@ -45,6 +45,9 @@ pub fn allowed(group: &Group, nodes: &[&Node], id: &str) -> Vec<String> {
 #[serde(rename_all = "snake_case")]
 pub enum Reachability {
     Responded,
+    /// A verified proxy CONNECT and TLS handshake succeeded, but no HTTP
+    /// status was received. Neither service health nor transport failure.
+    Connected,
     TransportFailed,
     Unknown,
 }
@@ -118,6 +121,7 @@ impl Probe {
                 && (reason == "http_access_or_rate_limit"
                     || matches!((code, reason),
                         (401, "http_auth_required") | (403, "http_forbidden")
+                        | (403, "http_api_key_required")
                         | (405, "http_method_not_allowed") | (429, "http_rate_limit")))
             {
                 return evidence(Responded, S::Restricted);
@@ -134,6 +138,18 @@ impl Probe {
                     },
                 );
             }
+        }
+        // Old portable histories used "fail" for any request error after
+        // a successful connector. Preserve the actual partial connectivity
+        // evidence, not the old overbroad transport label. No HTTP response
+        // means we cannot infer service availability or regional denial.
+        if self.http_code.is_none()
+            && matches!(status, "fail" | "uncertain")
+            && matches!(reason, "network_timeout" | "proxy_connect_failed"
+                | "connection_reset" | "network_error" | "invalid_http_response")
+            && self.connect_delay.is_some_and(|d| d.is_finite() && d > 0.0 && d <= 120000.0)
+        {
+            return evidence(Connected, S::Unknown);
         }
         if status == "fail"
             && matches!(
@@ -161,11 +177,16 @@ impl Probe {
     }
 }
 pub fn score(history: &[Probe], mode: Mode) -> Option<f64> {
+    // A latest partial/uncertain result cannot nominate an alternative
+    // using an older successful sample.
+    if history.first()?.evidence().service_status != ServiceStatus::ExpectedResponse {
+        return None;
+    }
     let known: Vec<_> = history
         .iter()
         .filter(|h| {
-            h.status == "ok"
-                || h.status == "fail" && h.evidence().reachability != Reachability::Responded
+            h.evidence().service_status == ServiceStatus::ExpectedResponse
+                || h.evidence().reachability == Reachability::TransportFailed
         })
         .collect();
     if known.first()?.status != "ok" {
@@ -477,6 +498,38 @@ mod tests {
                 .reachability,
             Reachability::TransportFailed
         );
+    }
+    #[test]
+    fn connected_without_http_is_never_transport_failure_or_success() {
+        let mut partial = probe("fail", "network_error", None);
+        partial.delay = None;
+        partial.connect_delay = Some(450.);
+        assert_eq!(partial.evidence().reachability, Reachability::Connected);
+        assert_eq!(partial.evidence().service_status, ServiceStatus::Unknown);
+        let mut recent = partial.clone();
+        recent.status = "uncertain".into();
+        recent.reason = Some("network_timeout".into());
+        assert_eq!(recent.evidence().reachability, Reachability::Connected);
+        assert_eq!(score(&[partial.clone()], Mode::Stable), None);
+        let ok = probe("ok", "expected_http_status", Some(200));
+        // A latest partial result may not nominate a candidate using an
+        // older success. Older partial results do not count as transport
+        // failures after a new successful observation.
+        assert_eq!(score(&[partial.clone(),ok.clone()], Mode::Stable), None);
+        assert_eq!(score(&[ok.clone(),partial.clone()], Mode::Stable), score(&[ok.clone()], Mode::Stable));
+        let state = State::initial();
+        let opts = vec!["N-current".to_owned(), "N-alt".to_owned(), "REJECT".to_owned()];
+        let mut h = Histories::new();
+        h.insert("N-current".into(), vec![partial.clone(); state.settings.errors]);
+        h.insert("N-alt".into(), vec![ok; state.settings.successes]);
+        assert_eq!(choose("gemini", &state.groups["gemini"], "N-current", &opts, &h, &state.settings, 0., 10_000.), None);
+        partial.connect_delay = None;
+        assert_eq!(partial.evidence().reachability, Reachability::TransportFailed);
+        partial.connect_delay = Some(0.);
+        assert_eq!(partial.evidence().reachability, Reachability::TransportFailed);
+        partial.connect_delay = Some(450.);
+        partial.reason = Some("tls_certificate".into());
+        assert_eq!(partial.evidence().reachability, Reachability::TransportFailed);
     }
     #[test]
     fn protected_and_regional() {

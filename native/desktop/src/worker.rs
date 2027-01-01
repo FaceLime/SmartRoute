@@ -303,7 +303,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                             let label = if n == "REJECT" {
                                 "REJECT · заблокировано".into()
                             } else {
-                                let p = s.probe_preset(
+                                let p = s.probe_preset_diagnostic(
                                     &g,
                                     &n,
                                     Duration::from_secs(u64::from(t.clamp(2, 20))),
@@ -645,7 +645,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                     Some(s) => match s.selected(&g) {
                         Ok(n) if n == "REJECT" => Event::Probe(g, "REJECT · заблокировано".into()),
                         Ok(n) => {
-                        let p = s.probe_preset(&g, &n, Duration::from_secs(u64::from(t.clamp(2, 20))));
+                        let p = s.probe_preset_diagnostic(&g, &n, Duration::from_secs(u64::from(t.clamp(2, 20))));
                         if let Some(h) = history.as_ref() {
                             let _ = h.record(&g, &n, &p, smartroute_native::history::now());
                             let _ = h.event_probe(Action::Probe, probe_outcome(&p), &g, &n, &p);
@@ -827,6 +827,15 @@ fn manual_probe_label(s: &mut CoreSession, group: &str, node: &str, web: &Probe,
         if let Some(h) = history { let _ = h.event_probe(Action::AnthropicApiProbe, probe_outcome(&api), group, node, &api); }
         label = format!("{label} · Claude Web\nAPI (без ключа): {}", probe_label(&api));
     }
+    if group == "gemini" {
+        // Anonymous metadata connectivity only; never generates content,
+        // consumes an API key, or becomes policy evidence for the Web service.
+        let api = s.probe_gemini_api(node, Duration::from_secs(u64::from(timeout.clamp(2, 20))));
+        if let Some(h) = history {
+            let _ = h.event_probe(Action::GeminiApiProbe, probe_outcome(&api), group, node, &api);
+        }
+        label = format!("{label} · Gemini Web\nAPI (без ключа, не генерация): {}", probe_label(&api));
+    }
     // Only the explicit manual test performs geolocation. No IP or
     // country is stored to disk; cache is session-scoped for batch efficiency.
     let country = countries.get(s, group, node, timeout);
@@ -842,7 +851,11 @@ fn manual_probe_label(s: &mut CoreSession, group: &str, node: &str, web: &Probe,
     with_country(label, country.as_ref())
 }
 fn probe_outcome(p: &Probe) -> Outcome {
-    match p.evidence().service_status {
+    let evidence = p.evidence();
+    if evidence.reachability == smartroute_native::policy::Reachability::Connected {
+        return Outcome::Uncertain;
+    }
+    match evidence.service_status {
         ServiceStatus::ExpectedResponse => Outcome::Ok,
         _ if p.status == "fail" || p.status == "error" => Outcome::Error,
         _ => Outcome::Uncertain,
@@ -857,6 +870,7 @@ pub(crate) fn probe_detail(p: &Probe) -> String {
         ServiceStatus::LegalRestriction => "Правовое ограничение",
         ServiceStatus::Restricted => match p.http_code {
             Some(401) => "Требуется авторизация",
+            Some(403) if p.reason.as_deref() == Some("http_api_key_required") => "Требуется API-ключ",
             Some(403) => "Доступ ограничен; регион не подтверждён",
             Some(429) => "Слишком много запросов",
             Some(405) => "Метод не поддержан",
@@ -865,10 +879,10 @@ pub(crate) fn probe_detail(p: &Probe) -> String {
         ServiceStatus::ServiceError => "Ошибка сервиса",
         ServiceStatus::UnexpectedResponse => "Неожиданный HTTP-ответ",
         ServiceStatus::Unknown => {
-            if evidence.reachability == smartroute_native::policy::Reachability::TransportFailed {
-                "Сетевое соединение не подтверждено"
-            } else {
-                "Проверка не завершена"
+            match evidence.reachability {
+                smartroute_native::policy::Reachability::Connected => "TCP/TLS подтверждены; HTTP-ответ не получен",
+                smartroute_native::policy::Reachability::TransportFailed => "Сетевое соединение не подтверждено",
+                _ => "Проверка не завершена",
             }
         }
     };
@@ -1051,5 +1065,31 @@ impl Scheduler {
             return (n == current).then(|| Event::BackgroundProbe(g.clone(), with_country(probe_label(&p), countries.cached(g,&n).and_then(|v| v.as_ref()))));
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod gemini_diagnostic_labels {
+    use super::*;
+    #[test]
+    fn confirmed_connector_without_http_is_uncertain_not_transport_failure() {
+        let mut p = Probe { status:"uncertain".into(), reason:Some("network_error".into()), http_code:None, delay:None, connect_delay:Some(450.) };
+        assert!(probe_detail(&p).starts_with("TCP/TLS подтверждены; HTTP-ответ не получен"));
+        assert!(probe_detail(&p).contains("TCP+TLS 450 мс"));
+        assert!(!probe_detail(&p).contains("HTTPS "));
+        assert!(matches!(probe_outcome(&p), Outcome::Uncertain));
+        // Same evidence in imported/older fail rows remains uncertain.
+        p.status="fail".into();
+        assert!(matches!(probe_outcome(&p), Outcome::Uncertain));
+        p.connect_delay=None;
+        assert!(probe_detail(&p).starts_with("Сетевое соединение не подтверждено"));
+    }
+    #[test]
+    fn gemini_api_key_requirement_is_not_generic_forbidden_or_geography() {
+        let mut api=Probe { status:"uncertain".into(), reason:Some("http_api_key_required".into()), http_code:Some(403), delay:Some(117.), connect_delay:Some(55.) };
+        assert!(probe_detail(&api).starts_with("Требуется API-ключ · HTTP 403"));
+        assert!(matches!(probe_outcome(&api), Outcome::Uncertain));
+        api.reason=Some("http_forbidden".into());
+        assert!(probe_detail(&api).starts_with("Доступ ограничен; регион не подтверждён"));
     }
 }

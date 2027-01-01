@@ -35,6 +35,7 @@ const REASONS: &[&str] = &[
     "http_legal_restriction",
     "http_access_or_rate_limit",
     "http_auth_required",
+    "http_api_key_required",
     "http_forbidden",
     "http_rate_limit",
     "http_method_not_allowed",
@@ -89,6 +90,7 @@ pub enum Action {
     NodeProbe,
     ChatgptRegionProbe,
     AnthropicApiProbe,
+    GeminiApiProbe,
     SubscriptionFetch,
     NetworkRecovery,
     WindowsSnapshot,
@@ -299,7 +301,7 @@ impl History {
         self.write_event(action, outcome, None, None)
     }
     pub fn event_probe(&self, action: Action, outcome: Outcome, group: &str, node: &str, p: &Probe) -> Result<()> {
-        if !matches!(action,Action::Probe|Action::NodeProbe|Action::ChatgptRegionProbe|Action::AnthropicApiProbe) { return Err(Error::Invalid); }
+        if !matches!(action,Action::Probe|Action::NodeProbe|Action::ChatgptRegionProbe|Action::AnthropicApiProbe|Action::GeminiApiProbe) { return Err(Error::Invalid); }
         let ctx=EventContext{group:group.into(),node:node.into(),probe:Some(p.clone())};
         self.write_event(action,outcome,Some(ctx),None)
     }
@@ -365,6 +367,7 @@ impl History {
                 "node_probe",
                 "chatgpt_region_probe",
                 "anthropic_api_probe",
+                "gemini_api_probe",
                 "subscription_fetch",
                 "network_recovery",
                 "windows_snapshot",
@@ -504,6 +507,30 @@ mod tests {
             fresh.connect_delay=Some(60.);
             history.record("github",id,&fresh,now()).unwrap();
             assert!(history.recent("github",id).unwrap().iter().any(|row|row.1.connect_delay==Some(60.)));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn gemini_api_is_local_diagnostic_event_not_web_health_sample() {
+        let dir = std::env::temp_dir().join(format!("sr-db-gemini-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&dir).unwrap();
+        {
+            let h = History::open(&dir).unwrap();
+            let id = "N-0123456789abcdef0123";
+            let p = Probe {
+                status: "uncertain".into(),
+                reason: Some("http_api_key_required".into()),
+                http_code: Some(403),
+                delay: Some(7500.),
+                connect_delay: Some(4400.),
+            };
+            h.event_probe(Action::GeminiApiProbe, Outcome::Uncertain, "gemini", id, &p).unwrap();
+            let entry = h.entries().unwrap().remove(0);
+            assert_eq!(entry.action, "gemini_api_probe");
+            assert_eq!(entry.context.unwrap().probe.unwrap().reason.as_deref(), Some("http_api_key_required"));
+            assert!(h.recent("gemini", id).unwrap().is_empty());
+            let report = std::fs::read_to_string(h.export(None).unwrap()).unwrap();
+            assert!(!report.contains(id));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

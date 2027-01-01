@@ -805,6 +805,29 @@ impl CoreSession {
         }
         self.probe_target(node, &preset.2, &preset.3, timeout)
     }
+    /// Explicit user-requested/batch diagnostic. Unlike probe_preset,
+    /// Gemini Web uses a bounded longer response-header budget because
+    /// a legitimate HTTPS header response can exceed the default 5s.
+    /// No production selectors are changed.
+    pub fn probe_preset_diagnostic(&mut self, group: &str, node: &str, timeout: Duration) -> crate::policy::Probe {
+        self.probe_preset(group, node, diagnostic_probe_timeout(group, timeout))
+    }
+    /// Documented Gemini API read-only metadata endpoint, without an API
+    /// key or account credentials. Independent manual evidence only;
+    /// do not record into route health history or infer generation access.
+    pub fn probe_gemini_api(&mut self, node: &str, timeout: Duration) -> crate::policy::Probe {
+        if node == "REJECT" || !self.running()
+            || !self.allowed.get("SR-gemini").is_some_and(|s| s.contains(node))
+        {
+            return crate::probe::outcome("error", "probe_selector_failed", None, None);
+        }
+        self.probe_target(
+            node,
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            "200",
+            diagnostic_probe_timeout("gemini", timeout),
+        )
+    }
     /// An independent anonymous API check must never upgrade a restricted
     /// Claude Web response into available. Only used for manual diagnostics.
     pub fn probe_anthropic_api(&mut self, node: &str, timeout: Duration) -> crate::policy::Probe {
@@ -930,6 +953,19 @@ impl CoreSession {
     }
 }
 
+/// A user-triggered Gemini diagnostic may need a little more time for
+/// response headers than the default background health check. Keep the
+/// existing globally validated 2–20s range; do not extend routine probes.
+fn diagnostic_probe_timeout(group: &str, requested: Duration) -> Duration {
+    if group == "gemini"
+        && (Duration::from_secs(2)..=Duration::from_secs(20)).contains(&requested)
+    {
+        requested.max(Duration::from_secs(12))
+    } else {
+        requested
+    }
+}
+
 impl Drop for CoreSession {
     fn drop(&mut self) {
         let _ = self.stop_system();
@@ -974,4 +1010,20 @@ pub fn recover_marker(root: &Path) -> Result<()> {
     }
     drop(f);
     fs::remove_file(marker).map_err(|_| Error::Access)
+}
+
+#[cfg(test)]
+mod diagnostic_timeout_tests {
+    use super::*;
+    #[test]
+    fn only_explicit_gemini_diagnostic_uses_extended_valid_budget() {
+        assert_eq!(diagnostic_probe_timeout("gemini", Duration::from_secs(5)), Duration::from_secs(12));
+        assert_eq!(diagnostic_probe_timeout("gemini", Duration::from_secs(15)), Duration::from_secs(15));
+        assert_eq!(diagnostic_probe_timeout("gemini", Duration::from_secs(20)), Duration::from_secs(20));
+        assert_eq!(diagnostic_probe_timeout("chatgpt", Duration::from_secs(5)), Duration::from_secs(5));
+        assert_eq!(diagnostic_probe_timeout("github", Duration::from_secs(5)), Duration::from_secs(5));
+        // Invalid inputs stay invalid at the existing https validation.
+        assert_eq!(diagnostic_probe_timeout("gemini", Duration::from_secs(1)), Duration::from_secs(1));
+        assert_eq!(diagnostic_probe_timeout("gemini", Duration::from_secs(21)), Duration::from_secs(21));
+    }
 }

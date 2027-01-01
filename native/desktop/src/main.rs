@@ -70,6 +70,8 @@ fn probe_kind(s: &str) -> i32 {
     } else if s.starts_with("Правовое ограничение")
         || s.starts_with("Доступ/частота")
         || s.starts_with("Требуется авторизация")
+        || s.starts_with("Требуется API-ключ")
+        || s.starts_with("TCP/TLS подтверждены; HTTP-ответ не получен")
         || s.starts_with("Доступ ограничен")
         || s.starts_with("Слишком много запросов")
         || s.starts_with("Метод не поддержан")
@@ -362,6 +364,12 @@ fn compact_probe(result: &str) -> String {
         let piece=piece.trim();
         piece.strip_prefix("HTTPS ").unwrap_or(piece).strip_suffix(" мс")?.parse::<u64>().ok()
     });
+    if line.starts_with("TCP/TLS подтверждены; HTTP-ответ не получен") {
+        return connect.map(|c| format!("TLS {c} мс · нет HTTP")).unwrap_or_else(|| "TLS есть · нет HTTP".into());
+    }
+    if line.starts_with("Требуется API-ключ") {
+        return "403 · API-ключ".into();
+    }
     match probe_kind(line) {
         1 => match (connect,delay) {
             (Some(c), Some(d)) => format!("TLS {c} · HTTPS {d} мс"),
@@ -476,6 +484,7 @@ fn journal_action(entry: &smartroute_native::history::Entry, state: &State) -> S
         "node_probe" => "Проверка узла",
         "chatgpt_region_probe" => "ChatGPT: проверка региона",
         "anthropic_api_probe" => "Claude API: проверка без ключа",
+        "gemini_api_probe" => "Gemini API: проверка без ключа",
         "subscription_fetch" => "Загрузка подписки",
         "network_recovery" => "Восстановление подключения",
         "windows_snapshot" => "Проверка сети Windows",
@@ -498,7 +507,7 @@ fn journal_action(entry: &smartroute_native::history::Entry, state: &State) -> S
             .filter(|s|!s.is_empty()).unwrap_or_else(||"VPN-узел (нет в подписке)".into()),
     };
     let mut desc = if entry.action=="node_probe" { format!("{base}: {route}") }
-        else if matches!(entry.action.as_str(),"anthropic_api_probe"|"chatgpt_region_probe") { format!("{base} · {route}") }
+        else if matches!(entry.action.as_str(),"anthropic_api_probe"|"gemini_api_probe"|"chatgpt_region_probe") { format!("{base} · {route}") }
         else { format!("{base}: {group} · {route}") };
     if let Some(p)=ctx.probe.as_ref() { desc.push_str(" · ");desc.push_str(&worker::probe_detail(p)); }
     desc
@@ -518,6 +527,14 @@ fn set_probe_result(row: &mut GroupRow, result: &str) {
 #[cfg(test)]
 mod service_card_tests {
     use super::*;
+    #[test]
+    fn gemini_connector_only_and_api_auth_are_amber_not_offline() {
+        let no_http="TCP/TLS подтверждены; HTTP-ответ не получен · TCP+TLS 450 мс · Gemini Web\nAPI (без ключа, не генерация): Требуется API-ключ · HTTP 403";
+        assert_eq!(probe_kind(no_http),4);
+        assert_eq!(compact_probe(no_http),"TLS 450 мс · нет HTTP");
+        assert_eq!(probe_kind("Требуется API-ключ · HTTP 403"),4);
+        assert_eq!(compact_probe("Требуется API-ключ · HTTP 403"),"403 · API-ключ");
+    }
     #[test]
     fn cards_show_only_confirmed_exit_country() {
         let ok = "Ответ соответствует ожидаемому · HTTP 200 · 142 мс · 17:20:30\nВыход: FI";
@@ -2029,10 +2046,11 @@ fn app(
                 row.route = txt("Синтетический тестовый маршрут · очень длинное название");
                 row.options = ModelRc::new(VecModel::from(vec![row.route.clone(), txt("DIRECT")]));
                 row.selected_index = 0;
-                let label = match i % 4 {
+                let label = match i % 5 {
                     0 => "Ответ соответствует ожидаемому · HTTP 200 · TCP+TLS 61 мс · HTTPS 329 мс · 17:20:30\nВыход: FI",
                     1 => "Требуется авторизация · HTTP 401 · 101 мс\nВыход: PL",
                     2 => "Доступ ограничен · HTTP 403 · 93 мс\nВыход: CH",
+                    3 => "TCP/TLS подтверждены; HTTP-ответ не получен · TCP+TLS 450 мс · Gemini Web\nAPI (без ключа, не генерация): Требуется API-ключ · HTTP 403\nВыход: FI",
                     _ => "Региональное ограничение · HTTP 403 · 88 мс\nВыход: —",
                 };
                 set_probe_result(&mut row, label);

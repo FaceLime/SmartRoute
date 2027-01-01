@@ -197,6 +197,70 @@ fn openai_region_response(mut response: Response) -> bool {
     if response.by_ref().take((BODY_LIMIT+1) as u64).read_to_end(&mut body).is_err() { return false; }
     openai_region_json(&body)
 }
+// This exact public origin is checked separately from Gemini Developer API.
+// Match the old Python probe's HTTP/1.1 + close behavior: a successful TLS
+// handshake followed by a failed HTTP/2 stream is not a failed VPN route.
+fn gemini_web_target(target: &url::Url) -> bool {
+    target.scheme() == "https"
+        && target.host_str() == Some("gemini.google.com")
+        && target.port_or_known_default() == Some(443)
+        && target.path() == "/"
+        && target.username().is_empty()
+        && target.password().is_none()
+        && target.fragment().is_none()
+        && target.query().is_none()
+}
+fn gemini_api_target(target: &url::Url) -> bool {
+    target.scheme() == "https"
+        && target.host_str() == Some("generativelanguage.googleapis.com")
+        && target.port_or_known_default() == Some(443)
+        && target.path() == "/v1beta/models"
+        && target.username().is_empty()
+        && target.password().is_none()
+        && target.fragment().is_none()
+        && target.query().is_none()
+}
+// Anonymous metadata requests may receive a Google RPC missing-consumer
+// identity error. Never infer a country restriction or usable generation
+// from arbitrary 403, permission denied, or billing-related responses.
+fn gemini_api_key_required_json(body: &[u8]) -> bool {
+    if body.len() > BODY_LIMIT { return false; }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else { return false; };
+    let Some(error) = value.get("error") else { return false; };
+    if error.get("code").and_then(|v| v.as_u64()) != Some(403)
+        || error.get("status").and_then(|v| v.as_str()) != Some("PERMISSION_DENIED")
+    { return false; }
+    let explicit = error.get("details").and_then(|v| v.as_array()).is_some_and(|details| {
+        details.iter().any(|d| {
+            d.get("@type").and_then(|v| v.as_str()) == Some("type.googleapis.com/google.rpc.ErrorInfo")
+                && d.get("domain").and_then(|v| v.as_str()) == Some("googleapis.com")
+                && d.get("reason").and_then(|v| v.as_str()) == Some("API_KEY_REQUIRED")
+        })
+    });
+    let missing_consumer = error.get("message").and_then(|v| v.as_str()).is_some_and(|s| {
+        s == "Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API consumer identity to call this API."
+    });
+    explicit || missing_consumer
+}
+fn gemini_api_key_required_response(mut response: Response) -> bool {
+    let h = response.headers();
+    let header = |k| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !header(CONTENT_TYPE).split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+        || !matches!(header(CONTENT_ENCODING).trim().to_ascii_lowercase().as_str(), "" | "identity")
+    { return false; }
+    let len = match h.get(CONTENT_LENGTH) {
+        Some(v) => match v.to_str().ok().and_then(|s| s.parse::<usize>().ok()) {
+            Some(n) if n <= BODY_LIMIT => Some(n),
+            _ => return false,
+        },
+        None => None,
+    };
+    let mut body = Vec::new();
+    if response.by_ref().take((BODY_LIMIT+1) as u64).read_to_end(&mut body).is_err()
+        || body.len() > BODY_LIMIT || len.is_some_and(|n| n != body.len())
+    { return false; }
+    gemini_api_key_required_json(&body)
+}
 fn expected(code: u16, spec: &str) -> bool {
     spec.split('/').any(|p| {
         let (l, h) = p.split_once('-').unwrap_or((p, p));
@@ -258,15 +322,20 @@ pub(crate) fn https(port: u16, secret: &str, target: &str, spec: &str, timeout: 
         Err(_) => return outcome("error", "probe_internal_error", None, None),
     };
     let timing = ConnectTiming::default();
-    let client = match Client::builder()
+    let gemini_web = gemini_web_target(&target);
+    let gemini_api = gemini_api_target(&target);
+    let builder = Client::builder()
         .connector_layer(timing.clone())
         .no_proxy()
         .proxy(proxy)
         .redirect(Policy::none())
         .connect_timeout(timeout)
         .timeout(timeout)
-        .user_agent("SmartRoute-HTTPS-Probe/1")
-        .build()
+        .user_agent("SmartRoute-HTTPS-Probe/1");
+    // Match the existing Python HTTP/1.1 probe for the exact Gemini Web
+    // origin; other service protocols and all TLS checks stay unchanged.
+    let builder = if gemini_web { builder.http1_only() } else { builder };
+    let client = match builder.build()
     {
         Ok(c) => c,
         Err(_) => return outcome("error", "probe_internal_error", None, None),
@@ -277,12 +346,14 @@ pub(crate) fn https(port: u16, secret: &str, target: &str, spec: &str, timeout: 
         .header("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
         .header("Accept-Encoding", "identity");
     if anthropic_api { request = request.header("anthropic-version", "2023-06-01"); }
+    if gemini_web { request = request.header("Connection", "close"); }
     let response = match request.send()
     {
         Ok(r) => r,
         Err(e) => {
+            let connection = timing.milliseconds();
             let mut failure = outcome(
-                "fail",
+                if connection.is_some() { "uncertain" } else { "fail" },
                 if e.is_timeout() {
                     "network_timeout"
                 } else if e.is_connect() {
@@ -293,7 +364,7 @@ pub(crate) fn https(port: u16, secret: &str, target: &str, spec: &str, timeout: 
                 None,
                 None,
             );
-            failure.connect_delay = timing.milliseconds();
+            failure.connect_delay = connection;
             return failure;
         }
     };
@@ -302,8 +373,20 @@ pub(crate) fn https(port: u16, secret: &str, target: &str, spec: &str, timeout: 
     let explicit_redirect = response.headers().get(LOCATION).and_then(|v| v.to_str().ok())
         .is_some_and(|location| claude_region_redirect(response.url(), code, location));
     let openai_endpoint = response.url().host_str() == Some("api.openai.com") && response.url().path() == "/compliance/cookie_requirements";
-    let region = explicit_redirect || (code == 403 && if openai_endpoint { openai_region_response(response) } else { region_denial(response, timeout) });
-    let mut probe = classify(code, region, spec, delay);
+    // For ordinary 2xx/3xx responses the request is a headers-only
+    // availability diagnostic. Never download the potentially large Web body.
+    // Restricted Gemini API metadata is separate, and a 403 becomes
+    // missing-key evidence only from the strict bounded Google RPC body.
+    let mut probe = if code == 403 && gemini_api {
+        if gemini_api_key_required_response(response) {
+            outcome("uncertain", "http_api_key_required", delay, Some(code))
+        } else {
+            classify(code, false, spec, delay)
+        }
+    } else {
+        let region = explicit_redirect || (code == 403 && if openai_endpoint { openai_region_response(response) } else { region_denial(response, timeout) });
+        classify(code, region, spec, delay)
+    };
     probe.connect_delay = timing.milliseconds().filter(|v| delay.is_some_and(|total| *v <= total));
     probe
 }
@@ -407,6 +490,67 @@ mod tests {
         }
         assert!(!claude_region_redirect(&url::Url::parse("https://example.com").unwrap(), 302, "https://claude.com/app-unavailable-in-region"));
         assert_eq!(classify(302, true, "200-399", None).evidence().service_status, ServiceStatus::RegionalRestriction);
+    }
+    #[test]
+    fn http1_header_probe_does_not_wait_for_incomplete_body() {
+        use std::{io::Write, net::TcpListener, sync::mpsc};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done, wait) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") && headers.len() < 4096 {
+                let mut byte = [0u8;1];
+                socket.read_exact(&mut byte).unwrap();
+                headers.push(byte[0]);
+            }
+            let request = String::from_utf8(headers).unwrap();
+            assert!(request.starts_with("GET / HTTP/1.1\r\n"));
+            assert!(request.to_ascii_lowercase().contains("connection: close"));
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nConnection: close\r\n\r\nfirst bytes only").unwrap();
+            // The body deliberately never completes before the client
+            // reports headers. An implementation reading the body blocks.
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
+        let client = Client::builder().no_proxy().http1_only()
+            .timeout(Duration::from_secs(2)).build().unwrap();
+        let response = client.get(format!("http://{addr}/"))
+            .header("Connection","close").send().unwrap();
+        assert_eq!(response.status().as_u16(),200);
+        done.send(()).unwrap();
+        drop(response);
+        server.join().unwrap();
+    }
+    #[test]
+    fn exact_gemini_web_and_metadata_origins_are_distinct() {
+        let web = url::Url::parse("https://gemini.google.com/").unwrap();
+        let api = url::Url::parse("https://generativelanguage.googleapis.com/v1beta/models").unwrap();
+        assert!(gemini_web_target(&web));
+        assert!(!gemini_api_target(&web));
+        assert!(gemini_api_target(&api));
+        assert!(!gemini_web_target(&api));
+        for other in ["https://gemini.google.com.evil.invalid/", "https://gemini.google.com:444/", "https://gemini.google.com/?x=1", "http://gemini.google.com/", "https://generativelanguage.googleapis.com/v1beta/models?key=fake", "https://generativelanguage.googleapis.com/v1beta/models/a:generateContent"] {
+            let other = url::Url::parse(other).unwrap();
+            assert!(!gemini_web_target(&other));
+            assert!(!gemini_api_target(&other));
+        }
+    }
+    #[test]
+    fn google_anonymous_key_evidence_not_generic_403() {
+        assert!(gemini_api_key_required_json(br#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"googleapis.com","reason":"API_KEY_REQUIRED"}]}}"#));
+        assert!(gemini_api_key_required_json(br#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API consumer identity to call this API."}}"#));
+        for body in [
+            br#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"quota limit"}}"#.as_slice(),
+            br#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"googleapis.com","reason":"API_KEY_SERVICE_BLOCKED"}]}}"#.as_slice(),
+            br#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"wrong.example","reason":"API_KEY_REQUIRED"}]}}"#.as_slice(),
+            br#"{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"User location is not supported for the API use."}}"#.as_slice(),
+            br#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"API_KEY_REQUIRED"}}"#.as_slice(),
+        ] { assert!(!gemini_api_key_required_json(body)); }
+        let p = outcome("uncertain", "http_api_key_required", Some(100.), Some(403));
+        assert_eq!(p.evidence().reachability, Reachability::Responded);
+        assert_eq!(p.evidence().service_status, ServiceStatus::Restricted);
     }
     #[test]
     fn trace_only_retains_valid_country() {
