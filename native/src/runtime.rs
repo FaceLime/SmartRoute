@@ -1,0 +1,509 @@
+//! Isolated core lifecycle. This module has NO TUN or DNS enable endpoint.
+//! Process and configs are private to a newly created portable runtime folder.
+use crate::{
+    config::{Compiled, Ports},
+    state::State,
+    Error, Result,
+};
+use reqwest::{blocking::Client, redirect::Policy, Method};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, OpenOptions},
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub struct VerifiedCore {
+    path: PathBuf,
+    digest: String,
+}
+impl VerifiedCore {
+    /// Callers must get expected digest from an independently verified official asset;
+    /// the digest is not a substitute for trusted provenance.
+    pub fn from_verified_digest(path: &Path, expected: &str) -> Result<Self> {
+        let m = fs::symlink_metadata(path).map_err(|_| Error::Access)?;
+        if !m.is_file() || m.file_type().is_symlink() || m.len() > 150_000_000 {
+            return Err(Error::Insecure);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if m.file_attributes() & 0x400 != 0 {
+                return Err(Error::Insecure);
+            }
+        }
+        let mut f = fs::File::open(path).map_err(|_| Error::Access)?;
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut f, &mut hasher).map_err(|_| Error::Io)?;
+        let digest = format!("{:x}", hasher.finalize());
+        if digest != expected.to_ascii_lowercase() {
+            return Err(Error::Insecure);
+        }
+        let path = path.canonicalize().map_err(|_| Error::Access)?;
+        Ok(Self { path, digest })
+    }
+    fn recheck(&self) -> Result<()> {
+        Self::from_verified_digest(&self.path, &self.digest).map(|_| ())
+    }
+}
+struct RunDir(PathBuf);
+impl RunDir {
+    fn new(root: &Path) -> Result<Self> {
+        let m = fs::symlink_metadata(root).map_err(|_| Error::Access)?;
+        if !m.is_dir() || m.file_type().is_symlink() {
+            return Err(Error::Insecure);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if m.file_attributes() & 0x400 != 0 {
+                return Err(Error::Insecure);
+            }
+        }
+        let root = root.canonicalize().map_err(|_| Error::Access)?;
+        let p = root.join(format!("sr-run-{}", uuid::Uuid::new_v4().simple()));
+        let mut b = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        b.create(&p).map_err(|_| Error::Access)?;
+        Ok(Self(p))
+    }
+    fn file(&self, name: &str, v: &Value) -> Result<PathBuf> {
+        let p = self.0.join(name);
+        let mut o = OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let mut f = o.open(&p).map_err(|_| Error::Access)?;
+        serde_json::to_writer(&mut f, v).map_err(|_| Error::Io)?;
+        f.sync_all().map_err(|_| Error::Io)?;
+        Ok(p)
+    }
+}
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+#[cfg(windows)]
+mod job {
+    use crate::{Error, Result};
+    use std::{os::windows::io::AsRawHandle, process::Child, ptr};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        },
+    };
+    pub struct Job(HANDLE);
+    // Owning Windows kernel handle may be used and closed from worker threads.
+    unsafe impl Send for Job {}
+    impl Job {
+        pub fn attach(child: &Child) -> Result<Self> {
+            unsafe {
+                let h = CreateJobObjectW(ptr::null(), ptr::null());
+                if h.is_null() {
+                    return Err(Error::Io);
+                }
+                let job = Self(h);
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    h,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const _,
+                    std::mem::size_of_val(&info) as u32,
+                ) == 0
+                    || AssignProcessToJobObject(h, child.as_raw_handle() as HANDLE) == 0
+                {
+                    return Err(Error::Io);
+                }
+                Ok(job)
+            }
+        }
+    }
+    impl Drop for Job {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+struct OwnedChild {
+    child: Child,
+    #[cfg(windows)]
+    _job: job::Job,
+}
+impl OwnedChild {
+    fn spawn(command: &mut Command) -> Result<Self> {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        let child = command.spawn().map_err(|_| Error::Io)?;
+        #[cfg(windows)]
+        {
+            let mut child = child;
+            let job = match job::Job::attach(&child) {
+                Ok(j) => j,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
+            };
+            Ok(Self { child, _job: job })
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self { child })
+        }
+    }
+    fn running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+    fn wait_for_exit(&mut self, limit: Duration) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    return if status.success() {
+                        Ok(())
+                    } else {
+                        Err(Error::Invalid)
+                    }
+                }
+                Ok(None) if start.elapsed() < limit => thread::sleep(Duration::from_millis(25)),
+                Ok(None) => return Err(Error::Io),
+                Err(_) => return Err(Error::Io),
+            }
+        }
+    }
+}
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+fn command(core: &VerifiedCore) -> Command {
+    let mut c = Command::new(&core.path);
+    for (key, _) in std::env::vars_os() {
+        let upper = key.to_string_lossy().to_ascii_uppercase();
+        if [
+            "CLASH_",
+            "MIHOMO_",
+            "XRAY_",
+            "XRAY.",
+            "V2RAY_",
+            "V2RAY.",
+            "SKIP_SYSTEM_IPV6_CHECK",
+            "SSLKEYLOGFILE",
+            "HYSTERIA_",
+        ]
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+        {
+            c.env_remove(key);
+        }
+    }
+    c.env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy");
+    c
+}
+fn reserve_ports(state: &State) -> Result<(Ports, Vec<TcpListener>)> {
+    let mut held = Vec::new();
+    let mut take = || -> Result<u16> {
+        let l = TcpListener::bind("127.0.0.1:0").map_err(|_| Error::Io)?;
+        let port = l.local_addr().map_err(|_| Error::Io)?.port();
+        held.push(l);
+        Ok(port)
+    };
+    let mixed = take()?;
+    let controller = take()?;
+    let probes = (0..state.settings.parallel)
+        .map(|_| take())
+        .collect::<Result<Vec<_>>>()?;
+    let mut bridges = BTreeMap::new();
+    for n in state
+        .all_nodes()
+        .into_iter()
+        .filter(|n| !n.excluded && n.is_xray())
+    {
+        bridges.insert(n.id.clone(), take()?);
+    }
+    Ok((
+        Ports {
+            mixed,
+            controller,
+            probes,
+            bridges,
+        },
+        held,
+    ))
+}
+fn local(addr: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], addr))
+}
+fn socks_auth(port: u16, secret: &str) -> Result<()> {
+    let mut t = TcpStream::connect_timeout(&local(port), Duration::from_millis(350))
+        .map_err(|_| Error::Io)?;
+    t.set_read_timeout(Some(Duration::from_millis(500)))
+        .map_err(|_| Error::Io)?;
+    t.set_write_timeout(Some(Duration::from_millis(500)))
+        .map_err(|_| Error::Io)?;
+    t.write_all(&[5, 1, 2]).map_err(|_| Error::Io)?;
+    let mut r = [0; 2];
+    t.read_exact(&mut r).map_err(|_| Error::Io)?;
+    if r != [5, 2] {
+        return Err(Error::Insecure);
+    }
+    let user = b"smartroute";
+    let pass = secret.as_bytes();
+    let mut msg = vec![1, user.len() as u8];
+    msg.extend(user);
+    msg.push(pass.len() as u8);
+    msg.extend(pass);
+    t.write_all(&msg).map_err(|_| Error::Io)?;
+    t.read_exact(&mut r).map_err(|_| Error::Io)?;
+    if r != [1, 0] {
+        return Err(Error::Insecure);
+    }
+    Ok(())
+}
+/// A session is an owned process set. No attaching to arbitrary running processes.
+pub struct CoreSession {
+    mihomo: OwnedChild,
+    xray: Option<OwnedChild>,
+    _dir: RunDir,
+    compiled: Compiled,
+    client: Client,
+    allowed: BTreeMap<String, BTreeSet<String>>,
+}
+impl CoreSession {
+    pub fn start_isolated(
+        state: &State,
+        root: &Path,
+        mihomo: &VerifiedCore,
+        xray: Option<&VerifiedCore>,
+    ) -> Result<Self> {
+        let (ports, held) = reserve_ports(state)?;
+        let secret = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let compiled = crate::config::compile_isolated(state, ports, secret)?;
+        let dir = RunDir::new(root)?;
+        let mpath = dir.file("mihomo.json", &compiled.mihomo)?;
+        let xpath = compiled
+            .xray
+            .as_ref()
+            .map(|cfg| dir.file("xray.json", cfg))
+            .transpose()?;
+        // Validate the official pinned binary before releasing the loopback port reservations.
+        mihomo.recheck()?;
+        let mut validate = OwnedChild::spawn(
+            command(mihomo)
+                .arg("-t")
+                .arg("-d")
+                .arg(&dir.0)
+                .arg("-f")
+                .arg(&mpath),
+        )?;
+        validate.wait_for_exit(Duration::from_secs(30))?;
+        drop(validate);
+        if let Some(path) = xpath.as_ref() {
+            let xray = xray.ok_or(Error::Missing)?;
+            xray.recheck()?;
+            let mut validate = OwnedChild::spawn(
+                command(xray)
+                    .arg("run")
+                    .arg("-test")
+                    .arg("-config")
+                    .arg(path),
+            )?;
+            validate.wait_for_exit(Duration::from_secs(30))?;
+            drop(validate);
+        }
+        drop(held);
+        let bridge = if let Some(path) = xpath.as_ref() {
+            let xray = xray.ok_or(Error::Missing)?;
+            xray.recheck()?;
+            let mut bridge = OwnedChild::spawn(command(xray).arg("run").arg("-config").arg(path))?;
+            let start = Instant::now();
+            loop {
+                if !bridge.running() {
+                    return Err(Error::Io);
+                }
+                if compiled
+                    .ports
+                    .bridges
+                    .values()
+                    .all(|p| socks_auth(*p, &compiled.secret).is_ok())
+                {
+                    break;
+                }
+                if start.elapsed() > Duration::from_secs(10) {
+                    return Err(Error::Io);
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Some(bridge)
+        } else {
+            None
+        };
+        mihomo.recheck()?;
+        let process =
+            OwnedChild::spawn(command(mihomo).arg("-d").arg(&dir.0).arg("-f").arg(&mpath))?;
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_millis(500))
+            .timeout(Duration::from_secs(2))
+            .build()
+            .map_err(|_| Error::Io)?;
+        let allowed = compiled.mihomo["proxy-groups"]
+            .as_array()
+            .ok_or(Error::Invalid)?
+            .iter()
+            .map(|v| {
+                Ok((
+                    v["name"].as_str().ok_or(Error::Invalid)?.to_owned(),
+                    v["proxies"]
+                        .as_array()
+                        .ok_or(Error::Invalid)?
+                        .iter()
+                        .map(|n| n.as_str().map(str::to_owned).ok_or(Error::Invalid))
+                        .collect::<Result<BTreeSet<_>>>()?,
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let mut session = Self {
+            mihomo: process,
+            xray: bridge,
+            _dir: dir,
+            compiled,
+            client,
+            allowed,
+        };
+        let start = Instant::now();
+        loop {
+            if !session.running() {
+                return Err(Error::Io);
+            }
+            if session.confirm_isolated().is_ok() {
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(12) {
+                return Err(Error::Io);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        fs::remove_file(mpath).map_err(|_| Error::Io)?;
+        if let Some(p) = xpath {
+            fs::remove_file(p).map_err(|_| Error::Io)?;
+        }
+        Ok(session)
+    }
+    pub fn running(&mut self) -> bool {
+        self.mihomo.running() && self.xray.as_mut().is_none_or(OwnedChild::running)
+    }
+    fn api(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
+        let url = format!(
+            "http://127.0.0.1:{}{}",
+            self.compiled.ports.controller, path
+        );
+        let mut req = self
+            .client
+            .request(method, &url)
+            .bearer_auth(&self.compiled.secret);
+        if let Some(v) = body {
+            req = req.json(&v)
+        }
+        let r = req.send().map_err(|_| Error::Io)?;
+        if !r.status().is_success() {
+            return Err(Error::Io);
+        }
+        let mut raw = Vec::new();
+        r.take(3_000_001)
+            .read_to_end(&mut raw)
+            .map_err(|_| Error::Io)?;
+        if raw.len() > 3_000_000 {
+            return Err(Error::Limit);
+        }
+        if raw.is_empty() {
+            Ok(Value::Null)
+        } else {
+            serde_json::from_slice(&raw).map_err(|_| Error::Invalid)
+        }
+    }
+    fn confirm_isolated(&self) -> Result<()> {
+        let v = self.api(Method::GET, "/version", None)?;
+        let c = self.api(Method::GET, "/configs", None)?;
+        if v["meta"] != true
+            || c["mixed-port"].as_u64() != Some(self.compiled.ports.mixed as u64)
+            || c.pointer("/tun/enable").and_then(Value::as_bool) != Some(false)
+        {
+            return Err(Error::Insecure);
+        }
+        for p in std::iter::once(self.compiled.ports.mixed)
+            .chain(self.compiled.ports.probes.iter().copied())
+        {
+            TcpStream::connect_timeout(&local(p), Duration::from_millis(300))
+                .map_err(|_| Error::Io)?;
+        }
+        Ok(())
+    }
+    pub fn select(&mut self, group: &str, node: &str) -> Result<()> {
+        if !self.running() || !crate::state::known_group(group) {
+            return Err(Error::Invalid);
+        }
+        let name = format!("SR-{group}");
+        if !self.allowed.get(&name).is_some_and(|s| s.contains(node)) {
+            return Err(Error::Unsupported);
+        }
+        let path = format!("/proxies/{name}");
+        self.api(Method::PUT, &path, Some(json!({"name":node})))?;
+        if self.api(Method::GET, &path, None)?["now"].as_str() != Some(node) {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    pub fn selected(&self, group: &str) -> Result<String> {
+        if !crate::state::known_group(group) {
+            return Err(Error::Invalid);
+        }
+        self.api(Method::GET, &format!("/proxies/SR-{group}"), None)?["now"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(Error::Invalid)
+    }
+    pub fn proxy_port(&self) -> u16 {
+        self.compiled.ports.mixed
+    }
+}

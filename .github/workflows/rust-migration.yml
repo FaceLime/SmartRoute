@@ -21,7 +21,14 @@ jobs:
           git fetch --depth 1 origin "${GITHUB_SHA}"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Fetch pinned official isolated test cores
+        run: |
+          python3 scripts/get_test_core.py "$RUNNER_TEMP/mihomo-test"
+          python3 scripts/get_test_xray.py "$RUNNER_TEMP/xray-test"
       - name: Native backend tests
+        env:
+          SMARTROUTE_TEST_CORE: ${{ runner.temp }}/mihomo-test
+          SMARTROUTE_TEST_XRAY: ${{ runner.temp }}/xray-test
         working-directory: native
         run: |
           cargo test --locked --all-targets
@@ -47,6 +54,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          py -3.12 tests/get_windows_test_cores.py "$env:RUNNER_TEMP\sr-native-test"
+          $env:SMARTROUTE_TEST_CORE = "$env:RUNNER_TEMP\sr-native-test\mihomo.exe"
+          $env:SMARTROUTE_TEST_XRAY = "$env:RUNNER_TEMP\sr-native-test\xray.exe"
           cargo test --locked --all-targets
           cargo run --locked -- --initial-summary
       - name: Build native desktop
