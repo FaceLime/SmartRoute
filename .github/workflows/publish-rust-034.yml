@@ -1,0 +1,90 @@
+name: Publish tested SmartRoute Rust 0.3.4 preview
+on:
+  push:
+    branches: [rust-migration]
+    paths:
+      - .github/workflows/publish-rust-034.yml
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: smartroute-rust-034-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.event.head_commit.message == 'Publish already-tested SmartRoute Rust 0.3.4 preview'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TESTED_SHA: '40a05f9b2d842e9a054183d82f30d041b200f866'
+      RUN_ID: '53179692233'
+      ARTIFACT_ID: '18419350236'
+      ZIP: 'SmartRoute-Rust-0.3.4-Preview-Windows-x64.zip'
+      ARCHIVE_SHA: '370e592fb4933b1cdbd5f99dcd93352294671b29dd6e6b942c966a7d9c4d13dc'
+    steps:
+      - name: Confirm exact successful CI run and artifact metadata
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > run.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > artifact.json
+          python3 - <<'PY'
+          import json, os
+          run=json.load(open('run.json'))
+          art=json.load(open('artifact.json'))
+          assert run['head_sha']==os.environ['TESTED_SHA']
+          assert run['head_branch']=='rust-migration'
+          assert run['status']=='completed' and run['conclusion']=='success'
+          assert art['workflow_run']['id']==int(os.environ['RUN_ID'])
+          assert art['workflow_run']['head_sha']==os.environ['TESTED_SHA']
+          assert art['name']=='SmartRoute-Rust-Preview-Windows-x64'
+          assert art['digest']=='sha256:'+os.environ['ARCHIVE_SHA']
+          assert art['size_in_bytes']==13011556 and not art['expired']
+          PY
+      - name: Download and verify exact tested CI archive
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$ZIP"
+          python3 - <<'PY'
+          import hashlib, os, pathlib, struct, zipfile
+          path=pathlib.Path(os.environ['ZIP'])
+          digest=hashlib.sha256(path.read_bytes()).hexdigest()
+          assert digest==os.environ['ARCHIVE_SHA']
+          with zipfile.ZipFile(path) as z:
+              names=z.namelist()
+              assert len(names)==5 and set(names)=={'SmartRoute.exe','SHA256SUMS.txt','README.txt','LICENSES/Slint-GPL-3.0-only.txt','LICENSES/Slint-Royalty-free-2.0.md'}
+              assert z.testzip() is None
+              exe=z.read('SmartRoute.exe')
+              exe_digest=hashlib.sha256(exe).hexdigest()
+              assert exe_digest==z.read('SHA256SUMS.txt').decode().split()[0]
+              print('VERIFIED_RELEASE_EXE_SHA256',exe_digest)
+              pe=struct.unpack_from('<I',exe,60)[0]
+              assert exe[:2]==b'MZ' and exe[pe:pe+4]==b'PE\x00\x00'
+              assert struct.unpack_from('<H',exe,pe+4)[0]==0x8664
+              assert struct.unpack_from('<H',exe,pe+24+68)[0]==2
+          pathlib.Path(str(path)+'.sha256').write_text(f'{digest}  {path.name}\n',encoding='ascii')
+          print('VERIFIED_RELEASE_ZIP_SHA256',digest)
+          PY
+      - name: Publish versioned Rust prerelease without changing latest stable
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'EOF'
+          ## SmartRoute 0.3.4 — Rust Preview (Windows x64)
+
+          Отдельная предварительная нативная сборка Rust + Slint. Стабильная Python-ветка не заменяется.
+
+          - Векторные иконки проверки, маршрута и сброса, подписи при наведении и различимые состояния кнопок.
+          - Исправлено обрезание карточек и легенды теста сервисов.
+          - Проверка Gemini Web: TLS, HTTP/1.1, отдельный ограниченный таймаут ручной проверки; ответ без HTTP не считается подтверждением доступности сервиса.
+          - Дополнительная анонимная проверка Gemini API; результат не подтверждает доступность авторизованных запросов.
+          - Windows CI: 59 тестов сетевой части, интеграционные тесты, 9 тестов интерфейса, визуальные проверки при двух размерах окна и TUN smoke на отдельной Windows VM.
+
+          **Важно:** предварительный релиз. Проверки выполнены на отдельной среде, а не на рабочем подключении пользователя. Полное обновление требует перезапуска владельца сессии; не распаковывайте поверх работающей установки. 
+
+          SmartRoute не предоставляет VPN-ключи, подписки или доступ к VPN-провайдерам. Официальные ядра загружаются программой при необходимости с проверкой SHA-256.
+          EOF
+          gh release create v0.3.4-rust-preview "$ZIP" "$ZIP.sha256" --repo "$GITHUB_REPOSITORY" --target "$TESTED_SHA" --title "SmartRoute 0.3.4 Rust Preview" --notes-file notes.md --prerelease --latest=false
+          gh release view v0.3.4-rust-preview --repo "$GITHUB_REPOSITORY" --json tagName,isPrerelease,isDraft,assets,url
