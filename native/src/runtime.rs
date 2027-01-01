@@ -78,13 +78,9 @@ impl RunDir {
         }
         let root = root.canonicalize().map_err(|_| Error::Access)?;
         let p = root.join(format!("sr-run-{}", uuid::Uuid::new_v4().simple()));
-        let mut b = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            b.mode(0o700);
+        if !crate::elevation::create_private(&p)? {
+            return Err(Error::Conflict);
         }
-        b.create(&p).map_err(|_| Error::Access)?;
         Ok(Self(p))
     }
     fn file(&self, name: &str, v: &Value) -> Result<PathBuf> {
@@ -755,6 +751,12 @@ impl CoreSession {
         }
         row
     }
+    pub fn allowed_routes(&self, group: &str) -> Vec<String> {
+        self.allowed
+            .get(&format!("SR-{group}"))
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
+    }
     pub fn selected_routes(&self) -> Vec<(String, String)> {
         crate::state::presets()
             .iter()
@@ -770,4 +772,57 @@ impl Drop for CoreSession {
     fn drop(&mut self) {
         let _ = self.stop_system();
     }
+}
+
+/// Explicit marker recovery after a prior crash. No OS settings are changed;
+/// only the native marker is removed when no capture remnants can be observed.
+pub fn recover_marker(root: &Path) -> Result<()> {
+    use crate::windows_network::{self, Reason};
+    let dir = crate::safe_fs::DirectoryLock::open(root)?;
+    let marker = dir.path.join("tun-recovery.json");
+    let f = crate::safe_fs::lock_file(&marker)?;
+    let mut b = vec![];
+    f.take(4097)
+        .read_to_end(&mut b)
+        .map_err(|_| Error::Access)?;
+    if b.len() > 4096 {
+        return Err(Error::Limit);
+    }
+    let v: Value = serde_json::from_slice(&b).map_err(|_| Error::Invalid)?;
+    let name = v["device"].as_str().ok_or(Error::Invalid)?;
+    if v["version"] != 1
+        || name.len() != 19
+        || !name.starts_with("SmartRoute-")
+        || !name[11..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(Error::Insecure);
+    }
+    let snapshot = windows_network::read_snapshot(&[])?;
+    let r = windows_network::assess(&snapshot);
+    if r.blockers.iter().any(|c| c.reason != Reason::Admin)
+        || snapshot.adapters.iter().any(|a| {
+            a.name == name && a.up
+                || a.dns
+                    .iter()
+                    .any(|ip| matches!(ip.to_string().as_str(), "198.18.0.2" | "fdfe:dcba:9876::2"))
+        })
+        || snapshot.routes.iter().any(|r| {
+            r.prefix.prefix_len() == 1
+                || r.prefix.to_string().starts_with("198.18.0.")
+                || r.prefix.to_string().starts_with("fdfe:dcba:9876::")
+        })
+    {
+        return Err(Error::Recovery);
+    }
+    let mut f = crate::safe_fs::lock_file(&marker)?;
+    let mut now = vec![];
+    (&mut f)
+        .take(4097)
+        .read_to_end(&mut now)
+        .map_err(|_| Error::Access)?;
+    if now != b {
+        return Err(Error::Conflict);
+    }
+    drop(f);
+    fs::remove_file(marker).map_err(|_| Error::Access)
 }

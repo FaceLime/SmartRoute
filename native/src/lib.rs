@@ -52,3 +52,9 @@ pub mod windows_network;
 pub mod hybrid;
 
 pub mod tun;
+
+pub mod elevation;
+
+pub mod history;
+
+pub mod apps;

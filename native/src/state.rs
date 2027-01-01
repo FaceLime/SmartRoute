@@ -146,6 +146,19 @@ pub struct Rule {
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct TunPreferences {
+    pub quad9: bool,
+    pub hybrid: bool,
+}
+impl Default for TunPreferences {
+    fn default() -> Self {
+        Self {
+            quad9: false,
+            hybrid: true,
+        }
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct State {
     pub subs: Vec<Subscription>,
@@ -153,7 +166,11 @@ pub struct State {
     pub rules: Vec<Rule>,
     #[serde(default)]
     pub app_routes: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps_inventory: Option<crate::apps::Known>,
     pub settings: Settings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_tun: Option<TunPreferences>,
     #[serde(default)]
     pub last_good: Option<Value>,
     #[serde(flatten)]
@@ -275,6 +292,40 @@ impl State {
             }
         }
         Ok(())
+    }
+    pub fn add_rule(&mut self, kind: &str, value: &str, group: &str, priority: i32) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let id = format!(
+            "native-{:x}",
+            Sha256::digest(format!("{kind}\x1f{value}\x1f{group}").as_bytes())
+        );
+        let mut rule = Rule {
+            id,
+            kind: kind.into(),
+            value: value.into(),
+            group: group.into(),
+            priority,
+            enabled: true,
+            extra: Map::new(),
+        };
+        crate::config::validate_rule(&rule)?;
+        if self.rules.iter().any(|r| r.id == rule.id) {
+            return Err(Error::Conflict);
+        }
+        rule.id.truncate(40);
+        if self.rules.iter().any(|r| r.id == rule.id) {
+            return Err(Error::Conflict);
+        }
+        self.rules.push(rule);
+        self.validate()
+    }
+    pub fn remove_rule(&mut self, id: &str) -> Result<()> {
+        let n = self.rules.len();
+        self.rules.retain(|r| r.id != id);
+        if self.rules.len() == n {
+            return Err(Error::Missing);
+        }
+        self.validate()
     }
     pub fn all_nodes(&self) -> Vec<&Node> {
         let mut seen = BTreeSet::new();

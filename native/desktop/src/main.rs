@@ -21,6 +21,8 @@ struct Runtime {
     data: Option<std::path::PathBuf>,
     results: std::collections::BTreeMap<String, String>,
     remote: Option<subscription::RemoteImport>,
+    inventory: Vec<smartroute_native::apps::App>,
+    pending_direct: Option<String>,
 }
 fn txt(s: impl AsRef<str>) -> SharedString {
     s.as_ref().into()
@@ -132,6 +134,10 @@ fn render(ui: &AppWindow, state: &State, results: &std::collections::BTreeMap<St
                     route: txt(route),
                     options: ModelRc::new(VecModel::from(labels)),
                     selected_index,
+                    mode_index: modes().iter().position(|v| *v == g.mode).unwrap_or(0) as i32,
+                    region: txt(&g.region),
+                    allow_direct: g.allow_direct,
+                    paused: g.paused,
                     result: txt(results
                         .get(&p.0)
                         .map(String::as_str)
@@ -140,6 +146,155 @@ fn render(ui: &AppWindow, state: &State, results: &std::collections::BTreeMap<St
             })
             .collect::<Vec<_>>(),
     )));
+}
+fn modes() -> &'static [Mode] {
+    &[
+        Mode::Direct,
+        Mode::Vpn,
+        Mode::DirectFirst,
+        Mode::VpnFirst,
+        Mode::Latency,
+        Mode::Stable,
+        Mode::Fixed,
+        Mode::Region,
+        Mode::Auto,
+        Mode::Block,
+    ]
+}
+fn render_settings(ui: &AppWindow, state: &State) {
+    let s = &state.settings;
+    ui.set_auto_check(s.auto);
+    ui.set_active_secs(s.active as i32);
+    ui.set_reserve_secs(s.reserve as i32);
+    ui.set_timeout_secs(s.timeout as i32);
+    ui.set_cooldown_secs(s.cooldown as i32);
+    ui.set_error_limit(s.errors as i32);
+    ui.set_success_limit(s.successes as i32);
+    ui.set_rules(ModelRc::new(VecModel::from(
+        state
+            .rules
+            .iter()
+            .map(|r| RuleRow {
+                id: txt(&r.id),
+                kind: txt(&r.kind),
+                value: txt(&r.value),
+                group: txt(&r.group),
+            })
+            .collect::<Vec<_>>(),
+    )));
+}
+fn save_state(ui: &AppWindow, r: &mut Runtime, candidate: State) {
+    match r
+        .vault
+        .as_ref()
+        .ok_or(smartroute_native::Error::Access)
+        .and_then(|v| v.save(&candidate))
+    {
+        Ok(()) => {
+            r.state = candidate;
+            render(ui, &r.state, &r.results);
+            render_settings(ui, &r.state);
+            ui.set_status(txt("Настройки сохранены"));
+        }
+        Err(e) => ui.set_status(error(e)),
+    }
+}
+fn app_choices() -> Vec<(String, String)> {
+    let mut choices = vec![
+        ("inherit".into(), "По общим правилам".into()),
+        ("DIRECT".into(), "DIRECT (без VPN)".into()),
+    ];
+    choices.extend(
+        state::presets()
+            .into_iter()
+            .map(|p| (p.0.clone(), p.1.clone())),
+    );
+    choices
+}
+fn render_apps(ui: &AppWindow, r: &Runtime) {
+    let choices = app_choices();
+    let mut rows = r.inventory.clone();
+    for id in r.state.app_routes.keys() {
+        if !rows.iter().any(|a| &a.id == id) {
+            rows.push(smartroute_native::apps::App {
+                id: id.clone(),
+                name: "Ранее настроенное приложение".into(),
+                path: None,
+                source: "saved".into(),
+                reason: Some("missing_executable".into()),
+            });
+        }
+    }
+    ui.set_apps(ModelRc::new(VecModel::from(
+        rows.iter()
+            .map(|a| {
+                let chosen = r
+                    .state
+                    .app_routes
+                    .get(&a.id)
+                    .and_then(|v| v.get("choice"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("inherit");
+                let is_new = r
+                    .state
+                    .apps_inventory
+                    .as_ref()
+                    .is_some_and(|k| k.new_ids.contains(&a.id));
+                AppRow {
+                    id: txt(&a.id),
+                    name: txt(&a.name),
+                    state: txt(if is_new {
+                        "Новое приложение"
+                    } else if a.path.is_none() {
+                        "Путь не подтверждён"
+                    } else {
+                        "Путь подтверждён"
+                    }),
+                    options: ModelRc::new(VecModel::from(
+                        choices.iter().map(|(_, v)| txt(v)).collect::<Vec<_>>(),
+                    )),
+                    selected_index: choices.iter().position(|(id, _)| id == chosen).unwrap_or(0)
+                        as i32,
+                    available: a.path.is_some(),
+                }
+            })
+            .collect::<Vec<_>>(),
+    )));
+}
+fn save_app(ui: &AppWindow, r: &mut Runtime, id: &str, choice: &str, confirm: bool) {
+    let app = r
+        .inventory
+        .iter()
+        .find(|a| a.id == id)
+        .cloned()
+        .or_else(|| {
+            if choice == "inherit" && r.state.app_routes.contains_key(id) {
+                Some(smartroute_native::apps::App {
+                    id: id.into(),
+                    name: String::new(),
+                    path: None,
+                    source: "saved".into(),
+                    reason: None,
+                })
+            } else {
+                None
+            }
+        });
+    let Some(app) = app else { return };
+    let mut candidate = r.state.clone();
+    match smartroute_native::apps::assign(&mut candidate, &app, choice, confirm).and_then(|_| {
+        r.vault
+            .as_ref()
+            .ok_or(smartroute_native::Error::Access)?
+            .save(&candidate)
+    }) {
+        Ok(()) => {
+            r.state = candidate;
+            ui.set_status(txt("Правило приложения сохранено"));
+        }
+        Err(e) => ui.set_status(error(e)),
+    }
+    render_apps(ui, r);
 }
 fn app(
     runtime: Runtime,
@@ -154,6 +309,120 @@ fn app(
         let r = runtime.borrow();
         render(&ui, &r.state, &r.results);
     }
+    {
+        let r = runtime.borrow();
+        let pref = r.state.native_tun.unwrap_or_default();
+        ui.set_quad9(pref.quad9);
+        ui.set_hybrid(pref.hybrid);
+        render_settings(&ui, &r.state);
+    }
+    let r = runtime.clone();
+    let weak = ui.as_weak();
+    ui.on_save_tun_options(move || {
+        if let Some(ui) = weak.upgrade() {
+            if ui.get_running() || ui.get_busy() || ui.get_tun_pending() {
+                return;
+            }
+            let mut r = r.borrow_mut();
+            let mut candidate = r.state.clone();
+            candidate.native_tun = Some(state::TunPreferences {
+                quad9: ui.get_quad9(),
+                hybrid: ui.get_hybrid(),
+            });
+            save_state(&ui, &mut r, candidate);
+        }
+    });
+    let r = runtime.clone();
+    let weak = ui.as_weak();
+    ui.on_save_settings(move || {
+        if let Some(ui) = weak.upgrade() {
+            if ui.get_running() || ui.get_busy() || ui.get_tun_pending() {
+                return;
+            }
+            let mut r = r.borrow_mut();
+            let mut candidate = r.state.clone();
+            let a = &mut candidate.settings;
+            a.auto = ui.get_auto_check();
+            a.active = ui.get_active_secs() as u32;
+            a.reserve = ui.get_reserve_secs() as u32;
+            a.timeout = ui.get_timeout_secs() as u32;
+            a.cooldown = ui.get_cooldown_secs() as u32;
+            a.errors = ui.get_error_limit() as usize;
+            a.successes = ui.get_success_limit() as usize;
+            save_state(&ui, &mut r, candidate);
+        }
+    });
+    let r = runtime.clone();
+    let weak = ui.as_weak();
+    ui.on_edit_group(move |id, index, region, direct, paused| {
+        if let Some(ui) = weak.upgrade() {
+            if ui.get_running() || ui.get_busy() || ui.get_tun_pending() {
+                return;
+            }
+            let mut r = r.borrow_mut();
+            let mut candidate = r.state.clone();
+            let Some(mode) = usize::try_from(index)
+                .ok()
+                .and_then(|i| modes().get(i))
+                .copied()
+            else {
+                return;
+            };
+            if let Some(g) = candidate.groups.get_mut(id.as_str()) {
+                g.mode = mode;
+                g.region = region.to_string();
+                g.paused = paused;
+                g.allow_direct = direct;
+                if mode == Mode::Fixed {
+                    g.pin = g.selected.clone()
+                } else {
+                    g.pin.clear()
+                }
+                let allowed = smartroute_native::policy::allowed(g, &r.state.all_nodes(), &id);
+                if !allowed.contains(&g.selected) {
+                    g.selected = "REJECT".into();
+                    if mode == Mode::Fixed {
+                        g.pin = "REJECT".into();
+                    }
+                }
+                save_state(&ui, &mut r, candidate);
+            }
+        }
+    });
+    let r = runtime.clone();
+    let weak = ui.as_weak();
+    ui.on_add_rule(move |kind, value, group, confirm| {
+        if let Some(ui) = weak.upgrade() {
+            if ui.get_running() || ui.get_busy() || ui.get_tun_pending() {
+                return;
+            }
+            if group == "DIRECT" && !confirm {
+                ui.set_status(txt("Подтверди прямое подключение явно"));
+                return;
+            }
+            let mut r = r.borrow_mut();
+            let mut candidate = r.state.clone();
+            match candidate.add_rule(&kind, &value, &group, 100) {
+                Ok(()) => save_state(&ui, &mut r, candidate),
+                Err(e) => ui.set_status(error(e)),
+            }
+        }
+    });
+    let r = runtime.clone();
+    let weak = ui.as_weak();
+    ui.on_remove_rule(move |id| {
+        if let Some(ui) = weak.upgrade() {
+            if ui.get_running() || ui.get_busy() || ui.get_tun_pending() {
+                return;
+            }
+            let mut r = r.borrow_mut();
+            let mut candidate = r.state.clone();
+            match candidate.remove_rule(&id) {
+                Ok(()) => save_state(&ui, &mut r, candidate),
+                Err(e) => ui.set_status(error(e)),
+            }
+        }
+    });
     let r = runtime.clone();
     let weak = ui.as_weak();
     ui.on_preview_import(move |links| {
@@ -254,11 +523,26 @@ fn app(
             }
         }
     });
+    ui.set_admin(smartroute_native::elevation::elevated().unwrap_or(false));
+    let weak = ui.as_weak();
+    ui.on_elevate(move || {
+        if let Some(ui) = weak.upgrade() {
+            if ui.get_running() || ui.get_busy() || ui.get_tun_pending() {
+                return;
+            }
+            match smartroute_native::elevation::request() {
+                Ok(()) => {
+                    let _ = slint::quit_event_loop();
+                }
+                Err(e) => ui.set_status(error(e)),
+            }
+        }
+    });
     let worker = runtime.borrow().data.clone().map(worker::spawn);
     let timer = slint::Timer::default();
     let mut shutdown = None;
-    if let Some((tx, rx)) = worker {
-        shutdown = Some(tx.clone());
+    if let Some((tx, rx, handle)) = worker {
+        shutdown = Some((tx.clone(), handle));
         let weak = ui.as_weak();
         let t = tx.clone();
         ui.on_fetch_subscription(move |url| {
@@ -345,6 +629,19 @@ fn app(
         let r = runtime.clone();
         ui.on_prepare_tun(move || {
             if let Some(ui) = weak.upgrade() {
+                {
+                    let mut r = r.borrow_mut();
+                    let mut candidate = r.state.clone();
+                    candidate.native_tun = Some(state::TunPreferences {
+                        quad9: ui.get_quad9(),
+                        hybrid: ui.get_hybrid(),
+                    });
+                    if r.vault.as_ref().is_none_or(|v| v.save(&candidate).is_err()) {
+                        ui.set_status(txt("Не удалось сохранить параметры TUN"));
+                        return;
+                    }
+                    r.state = candidate;
+                }
                 ui.set_busy(true);
                 ui.set_running(false);
                 ui.set_tun_active(false);
@@ -467,9 +764,106 @@ fn app(
             }
         });
         let weak = ui.as_weak();
+        let t = tx.clone();
+        ui.on_scan_apps(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_status(txt("Сканирование приложений…"));
+                let _ = t.send(Command::ScanApps);
+            }
+        });
+        let weak = ui.as_weak();
+        let r = runtime.clone();
+        ui.on_choose_app(move |id, index| {
+            if let Some(ui) = weak.upgrade() {
+                if ui.get_running() || ui.get_busy() || ui.get_tun_pending() {
+                    return;
+                }
+                let mut r = r.borrow_mut();
+                let choices = app_choices();
+                if let Some((choice, _)) = usize::try_from(index).ok().and_then(|i| choices.get(i))
+                {
+                    if choice == "DIRECT" {
+                        r.pending_direct = Some(id.to_string());
+                        ui.set_app_confirm(true);
+                        ui.set_status(txt(
+                            "DIRECT отправит трафик приложения без VPN. Подтверди явно.",
+                        ));
+                        render_apps(&ui, &r);
+                    } else {
+                        r.pending_direct = None;
+                        ui.set_app_confirm(false);
+                        save_app(&ui, &mut r, &id, choice, false);
+                    }
+                }
+            }
+        });
+        let weak = ui.as_weak();
+        let r = runtime.clone();
+        ui.on_confirm_app(move |accept| {
+            if let Some(ui) = weak.upgrade() {
+                let mut r = r.borrow_mut();
+                let id = r.pending_direct.take();
+                ui.set_app_confirm(false);
+                if accept && !ui.get_running() && !ui.get_busy() && !ui.get_tun_pending() {
+                    if let Some(id) = id {
+                        save_app(&ui, &mut r, &id, "DIRECT", true);
+                    }
+                } else {
+                    render_apps(&ui, &r);
+                }
+            }
+        });
+        let weak = ui.as_weak();
+        let t = tx.clone();
+        ui.on_history(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_busy(true);
+                let _ = t.send(Command::History);
+            }
+        });
+        let weak = ui.as_weak();
+        let t = tx.clone();
+        ui.on_export_diagnostics(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_busy(true);
+                let _ = t.send(Command::ExportDiagnostics);
+            }
+        });
+        let weak = ui.as_weak();
+        let t = tx.clone();
+        ui.on_import_history(move |path| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_busy(true);
+                let _ = t.send(Command::ImportHistory(path.to_string()));
+            }
+        });
+        let weak = ui.as_weak();
+        let t = tx.clone();
+        ui.on_recover(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_busy(true);
+                let _ = t.send(Command::Recover);
+            }
+        });
+        let weak = ui.as_weak();
+        let t = tx.clone();
+        let r = runtime.clone();
+        ui.on_check_all(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_busy(true);
+                let _ = t.send(Command::CheckAll(r.borrow().state.clone()));
+            }
+        });
+        let _ = tx.send(Command::ScanApps);
+        let weak = ui.as_weak();
         let r = runtime.clone();
         let rx = std::cell::RefCell::new(rx);
-        timer.start(slint::TimerMode::Repeated,Duration::from_millis(100),move||{if let Some(ui)=weak.upgrade(){while let Ok(event)=rx.borrow_mut().try_recv(){ui.set_busy(false);match event{Event::Done(s)=>ui.set_status(txt(s)),Event::Fetched(remote,id)=>{let mut r=r.borrow_mut();if let Some(id)=id{let mut candidate=r.state.clone();let now=SystemTime::now().duration_since(UNIX_EPOCH).map(|d|d.as_secs_f64()).unwrap_or(0.);match candidate.refresh_remote(&id,remote,now).and_then(|_|r.vault.as_ref().ok_or(smartroute_native::Error::Access)?.save(&candidate)){Ok(())=>{r.state=candidate;render(&ui,&r.state,&r.results);ui.set_status(txt("Подписка обновлена"));},Err(e)=>ui.set_status(error(e))}}else{let report=&remote.import.report;ui.set_status(txt(format!("Принято: {}; отклонено: {}; дубликаты: {}",report.accepted,report.rejected,report.duplicates)));ui.set_import_ready(report.accepted>0&&report.rejected==0&&ui.get_links().as_str().trim()==remote.url);r.preview=None;r.remote=Some(remote);}},Event::Running(running,s)=>{ui.set_running(running);ui.set_status(txt(s));},Event::Stopped=>{ui.set_running(false);ui.set_tun_active(false);ui.set_status(txt("Собственные ядра остановлены"));},Event::TunPrepared(s)=>{ui.set_running(false);ui.set_tun_pending(true);ui.set_readiness(txt(s));ui.set_status(txt("Требуется подтверждение маршрутов"));},Event::TunCancelled=>{ui.set_tun_pending(false);ui.set_status(txt("Запуск TUN отменён"));},Event::TunRunning(s,routes)=>{ui.set_running(true);ui.set_tun_active(true);ui.set_tun_pending(false);let mut r=r.borrow_mut();for(g,n)in routes{if let Some(group)=r.state.groups.get_mut(&g){group.selected=n;}}render(&ui,&r.state,&r.results);ui.set_status(txt(s));},Event::TunStopped(s)=>{ui.set_running(false);ui.set_tun_active(false);ui.set_tun_pending(false);ui.set_status(txt(s));},Event::Readiness(s)=>{ui.set_readiness(txt(s));ui.set_status(txt("Проверка Windows выполнена"));},Event::Failed(e)=>ui.set_status(error(e)),Event::Probe(g,s)=>{let mut r=r.borrow_mut();r.results.insert(g,s);render(&ui,&r.state,&r.results)},Event::Selected(g,n)=>{let mut r=r.borrow_mut();let mut candidate=r.state.clone();if let Some(group)=candidate.groups.get_mut(&g){group.selected=n;if group.mode==Mode::Fixed{group.pin=group.selected.clone();}}let stored=r.vault.as_ref().ok_or(smartroute_native::Error::Access).and_then(|v|v.save(&candidate));r.state=candidate;r.results.remove(&g);ui.set_status(if stored.is_ok(){txt("Маршрут переключён ядром и сохранён")}else{txt("Ядро переключило маршрут, но сохранить настройки не удалось")});render(&ui,&r.state,&r.results)}}}}});
+        timer.start(slint::TimerMode::Repeated,Duration::from_millis(100),move||{if let Some(ui)=weak.upgrade(){while let Ok(event)=rx.borrow_mut().try_recv(){if !matches!(&event,Event::Inventory(_)|Event::AutoSelected(..)|Event::BackgroundProbe(..)){ui.set_busy(false);}match event{Event::Done(s)=>ui.set_status(txt(s)),
+Event::Inventory(scan)=>{let mut r=r.borrow_mut();let mut candidate=r.state.clone();let merged=candidate.apps_inventory.clone().unwrap_or_default().merge(&scan);if candidate.apps_inventory.as_ref()!=Some(&merged)&&scan.supported{candidate.apps_inventory=Some(merged);if r.vault.as_ref().is_some_and(|v|v.save(&candidate).is_ok()){r.state=candidate;}}r.inventory=scan.apps;ui.set_apps_note(txt(if !scan.supported{"Инвентаризация доступна на Windows"}else if !scan.complete{"Часть реестра недоступна"}else{"Сканирование завершено"}));render_apps(&ui,&r);},
+Event::History(rows)=>{ui.set_entries(ModelRc::new(VecModel::from(rows.iter().map(|v|EventRow{timestamp:txt(&v.timestamp),action:txt(&v.action),outcome:txt(&v.outcome)}).collect::<Vec<_>>())));ui.set_status(txt("Журнал загружен"));},
+Event::Diagnostic(path)=>{ui.set_report_path(txt(&path));ui.set_status(txt("Диагностический отчёт сохранён"));},
+Event::AutoSelected(g,n,reason)=>{let mut r=r.borrow_mut();let mut candidate=r.state.clone();if let Some(group)=candidate.groups.get_mut(&g){group.selected=n;}let stored=r.vault.as_ref().is_some_and(|v|v.save(&candidate).is_ok());r.state=candidate;ui.set_status(txt(if stored{format!("Автоматически переключён {g}: {reason}")}else{format!("Маршрут переключён, но запись не удалась: {reason}")}));render(&ui,&r.state,&r.results);},
+Event::BackgroundProbe(g,s)=>{let mut r=r.borrow_mut();r.results.insert(g,s);render(&ui,&r.state,&r.results);},Event::Fetched(remote,id)=>{let mut r=r.borrow_mut();if let Some(id)=id{let mut candidate=r.state.clone();let now=SystemTime::now().duration_since(UNIX_EPOCH).map(|d|d.as_secs_f64()).unwrap_or(0.);match candidate.refresh_remote(&id,remote,now).and_then(|_|r.vault.as_ref().ok_or(smartroute_native::Error::Access)?.save(&candidate)){Ok(())=>{r.state=candidate;render(&ui,&r.state,&r.results);ui.set_status(txt("Подписка обновлена"));},Err(e)=>ui.set_status(error(e))}}else{let report=&remote.import.report;ui.set_status(txt(format!("Принято: {}; отклонено: {}; дубликаты: {}",report.accepted,report.rejected,report.duplicates)));ui.set_import_ready(report.accepted>0&&report.rejected==0&&ui.get_links().as_str().trim()==remote.url);r.preview=None;r.remote=Some(remote);}},Event::Running(running,s)=>{ui.set_running(running);ui.set_status(txt(s));},Event::Stopped=>{ui.set_running(false);ui.set_tun_active(false);ui.set_status(txt("Собственные ядра остановлены"));},Event::TunPrepared(s)=>{ui.set_running(false);ui.set_tun_pending(true);ui.set_readiness(txt(s));ui.set_status(txt("Требуется подтверждение маршрутов"));},Event::TunCancelled=>{ui.set_tun_pending(false);ui.set_status(txt("Запуск TUN отменён"));},Event::TunRunning(s,routes)=>{ui.set_running(true);ui.set_tun_active(true);ui.set_tun_pending(false);let mut r=r.borrow_mut();for(g,n)in routes{if let Some(group)=r.state.groups.get_mut(&g){group.selected=n;}}let stored=r.vault.as_ref().is_some_and(|v|v.save(&r.state).is_ok());render(&ui,&r.state,&r.results);ui.set_status(txt(if stored{s}else{format!("{s}; настройки не сохранены")}));},Event::TunStopped(s)=>{ui.set_running(false);ui.set_tun_active(false);ui.set_tun_pending(false);ui.set_status(txt(s));},Event::Readiness(s)=>{ui.set_readiness(txt(s));ui.set_status(txt("Проверка Windows выполнена"));},Event::Failed(e)=>ui.set_status(error(e)),Event::Probe(g,s)=>{let mut r=r.borrow_mut();r.results.insert(g,s);render(&ui,&r.state,&r.results)},Event::Selected(g,n)=>{let mut r=r.borrow_mut();let mut candidate=r.state.clone();if let Some(group)=candidate.groups.get_mut(&g){group.selected=n;if group.mode==Mode::Fixed{group.pin=group.selected.clone();}}let stored=r.vault.as_ref().ok_or(smartroute_native::Error::Access).and_then(|v|v.save(&candidate));r.state=candidate;r.results.remove(&g);ui.set_status(if stored.is_ok(){txt("Маршрут переключён ядром и сохранён")}else{txt("Ядро переключило маршрут, но сохранить настройки не удалось")});render(&ui,&r.state,&r.results)}}}}});
     }
     if smoke {
         slint::Timer::single_shot(Duration::from_millis(250), || {
@@ -477,8 +871,9 @@ fn app(
         });
     }
     ui.run()?;
-    if let Some(tx) = shutdown {
+    if let Some((tx, handle)) = shutdown {
         let _ = tx.send(Command::Shutdown);
+        let _ = handle.join();
     }
     Ok(())
 }
@@ -496,6 +891,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 data: None,
                 results: Default::default(),
                 remote: None,
+                inventory: vec![],
+                pending_direct: None,
             },
             "Проверка окна",
             true,
@@ -506,7 +903,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parent()
         .ok_or("Missing application directory")?
         .join("data");
-    let (state, vault, status) = match Vault::open(&data) {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let restart = args.len() == 2 && args[0] == "--elevated-user";
+    if restart
+        && args[1]
+            .to_str()
+            .is_none_or(|sid| smartroute_native::elevation::verify_elevated_user(sid).is_err())
+    {
+        return app(
+            Runtime {
+                state: State::initial(),
+                vault: None,
+                preview: None,
+                data: None,
+                results: Default::default(),
+                remote: None,
+                inventory: vec![],
+                pending_direct: None,
+            },
+            "Повышение прав отклонено: должна быть та же учётная запись Windows",
+            false,
+        );
+    }
+    let mut opened = Vault::open(&data);
+    if restart {
+        let start = std::time::Instant::now();
+        while matches!(opened, Err(smartroute_native::Error::Conflict))
+            && start.elapsed() < Duration::from_secs(8)
+        {
+            std::thread::sleep(Duration::from_millis(150));
+            opened = Vault::open(&data);
+        }
+    }
+    let (state, vault, status) = match opened {
         Ok(v) => match v.load() {
             Ok(s) => (s, Some(v), "Локальные данные загружены".to_owned()),
             Err(e) => (State::initial(), None, error(e).to_string()),
@@ -521,6 +950,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             preview: None,
             results: Default::default(),
             remote: None,
+            inventory: vec![],
+            pending_direct: None,
         },
         &status,
         false,

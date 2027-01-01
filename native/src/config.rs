@@ -429,7 +429,7 @@ impl Compiled {
         self.ports.bridges.len()
     }
 }
-fn validate_rule(r: &state::Rule) -> Result<String> {
+pub fn validate_rule(r: &state::Rule) -> Result<String> {
     let s = &r.value;
     if s.len() > 512 || s.is_empty() || s.contains(',') || s.chars().any(|c| c.is_control()) {
         return Err(Error::Invalid);
@@ -482,15 +482,14 @@ pub fn compile_isolated(state: &State, ports: Ports, secret: String) -> Result<C
     {
         return Err(Error::Invalid);
     }
-    if !state.app_routes.is_empty() {
-        return Err(Error::Unsupported);
-    }
+    let app_rules = crate::apps::rules(&state.app_routes)?;
     let nodes: Vec<_> = state
         .all_nodes()
         .into_iter()
         .filter(|n| !n.excluded)
         .collect();
     let mut rules = LAN.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    rules.extend(app_rules);
     let mut user_rules: Vec<_> = state.rules.iter().filter(|r| r.enabled).collect();
     user_rules.sort_by_key(|r| r.priority);
     for r in user_rules {

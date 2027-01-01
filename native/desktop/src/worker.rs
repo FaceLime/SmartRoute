@@ -1,6 +1,8 @@
 //! One worker owns the isolated network session. Slint thread stays responsive.
 use smartroute_native::{
+    apps::Inventory,
     core_store::{CoreKind, CoreStore},
+    history::{Action, History, Outcome},
     hybrid::Dns,
     policy::{Probe, ServiceStatus},
     runtime::CoreSession,
@@ -23,12 +25,23 @@ pub enum Command {
     CancelTun,
     Stop,
     Readiness,
+    Recover,
+    ScanApps,
+    History,
+    ExportDiagnostics,
+    ImportHistory(String),
+    CheckAll(State),
     Select(String, String),
     Probe(String, String, u32),
     Shutdown,
 }
 pub enum Event {
     Done(String),
+    Inventory(Inventory),
+    History(Vec<smartroute_native::history::Entry>),
+    Diagnostic(String),
+    AutoSelected(String, String, String),
+    BackgroundProbe(String, String),
     Fetched(
         smartroute_native::subscription::RemoteImport,
         Option<String>,
@@ -44,11 +57,19 @@ pub enum Event {
     Failed(Error),
     Stopped,
 }
-pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>) {
+pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHandle<()>) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
-    thread::spawn(move || {
+    let handle = thread::spawn(move || {
         let mut session: Option<CoreSession> = None;
+        let mut active_state: Option<State> = None;
+        let mut pending_state: Option<State> = None;
+        let history = History::open(&data).ok();
+        let mut scan_at = std::time::Instant::now() - Duration::from_secs(60);
+        let scanning = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut scheduler = Scheduler::default();
+        let mut batch = std::collections::VecDeque::<(String, String, u32)>::new();
+
         let mut prepared: Option<PreparedTun> = None;
         let mut measured =
             std::collections::BTreeMap::<(String, String), (Probe, std::time::Instant)>::new();
@@ -67,6 +88,10 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>) {
                 Ok(c) => c,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if scan_at.elapsed() > Duration::from_secs(60) {
+                        scan_at = std::time::Instant::now();
+                        scan_async(&event_tx, &scanning);
+                    }
                     if let Some(s) = session.as_mut() {
                         let running = s.running();
                         let system = s.system_active();
@@ -85,10 +110,117 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>) {
                             }
                         }
                     }
+                    if let Some((g, n, t)) = batch.pop_front() {
+                        if let Some(s) = session.as_mut() {
+                            let label = if n == "REJECT" {
+                                "REJECT · заблокировано".into()
+                            } else {
+                                let p = s.probe_preset(
+                                    &g,
+                                    &n,
+                                    Duration::from_secs(u64::from(t.min(5))),
+                                );
+                                if let Some(h) = history.as_ref() {
+                                    let _ = h.record(&g, &n, &p, smartroute_native::history::now());
+                                }
+                                measured
+                                    .insert((g.clone(), n), (p.clone(), std::time::Instant::now()));
+                                probe_label(&p)
+                            };
+                            let _ = event_tx.send(Event::BackgroundProbe(g, label));
+                        } else {
+                            batch.clear();
+                        }
+                    } else if let (Some(s), Some(state), Some(h)) =
+                        (session.as_mut(), active_state.as_mut(), history.as_ref())
+                    {
+                        if let Some(event) = scheduler.tick(s, state, h) {
+                            let _ = event_tx.send(event);
+                        }
+                    }
                     continue;
                 }
             };
+            if matches!(
+                &cmd,
+                Command::Stop | Command::Start(_) | Command::PrepareTun(..) | Command::Shutdown
+            ) {
+                batch.clear();
+            }
+            let action = match &cmd {
+                Command::Install(_) => Some(Action::CoreInstall),
+                Command::Start(_) => Some(Action::IsolatedStart),
+                Command::PrepareTun(..) => Some(Action::TunPrepare),
+                Command::ConfirmTun => Some(Action::TunStart),
+                Command::Stop => Some(Action::Stop),
+                Command::Select(..) => Some(Action::RouteSelect),
+                Command::Probe(..) | Command::CheckAll(_) => Some(Action::Probe),
+                Command::FetchSubscription(..) => Some(Action::SubscriptionFetch),
+                Command::Readiness => Some(Action::WindowsSnapshot),
+                Command::Recover => Some(Action::NetworkRecovery),
+                _ => None,
+            };
             let event = match cmd {
+                Command::History => match history
+                    .as_ref()
+                    .ok_or(Error::Access)
+                    .and_then(|h| h.entries())
+                {
+                    Ok(rows) => Event::History(rows),
+                    Err(e) => Event::Failed(e),
+                },
+                Command::ScanApps => {
+                    scan_at = std::time::Instant::now();
+                    scan_async(&event_tx, &scanning);
+                    Event::Done("Сканирование приложений запущено".into())
+                }
+                Command::ExportDiagnostics => {
+                    let snapshot = if session.is_none() {
+                        windows_network::read_snapshot(&[])
+                            .ok()
+                            .map(|s| windows_network::assess(&s))
+                    } else {
+                        None
+                    };
+                    match history
+                        .as_ref()
+                        .ok_or(Error::Access)
+                        .and_then(|h| h.export(snapshot.as_ref()))
+                    {
+                        Ok(p) => Event::Diagnostic(p.display().to_string()),
+                        Err(e) => Event::Failed(e),
+                    }
+                }
+                Command::ImportHistory(path) => match History::open(&data)
+                    .and_then(|mut h| h.import_legacy(std::path::Path::new(&path)))
+                {
+                    Ok(n) => Event::Done(format!("Импортировано обезличенных измерений: {n}")),
+                    Err(e) => Event::Failed(e),
+                },
+                Command::Recover => {
+                    if session.is_some() {
+                        Event::Failed(Error::Conflict)
+                    } else {
+                        match smartroute_native::runtime::recover_marker(&data) {
+                            Ok(()) => Event::Done(
+                                "Следы TUN не обнаружены; отметка восстановления снята".into(),
+                            ),
+                            Err(e) => Event::Failed(e),
+                        }
+                    }
+                }
+                Command::CheckAll(state) => {
+                    if let Some(s) = session.as_ref() {
+                        batch = s
+                            .selected_routes()
+                            .into_iter()
+                            .map(|(g, n)| (g, n, state.settings.timeout))
+                            .collect();
+                        Event::Done("Проверки поставлены в очередь".into())
+                    } else {
+                        Event::Failed(Error::Missing)
+                    }
+                }
                 Command::FetchSubscription(url, id) => {
                     match smartroute_native::subscription::fetch(&url) {
                         Ok(remote) => Event::Fetched(remote, id),
@@ -132,6 +264,8 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>) {
                         match result {
                             Ok(s) => {
                                 session = Some(s);
+                                active_state = Some(state.clone());
+                                scheduler = Scheduler::default();
                                 Event::Running(true,"Изолированное ядро запущено: Windows TUN, DNS и системный прокси не изменены".into())
                             }
                             Err(e) => Event::Failed(e),
@@ -140,6 +274,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>) {
                 }
                 Command::PrepareTun(state, quad9, hybrid) => {
                     prepared = None;
+                    pending_state = Some(state.clone());
                     if session.as_ref().is_some_and(CoreSession::system_active) {
                         Event::Failed(Error::Conflict)
                     } else {
@@ -174,7 +309,9 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>) {
                                     match p.confirm(false, false, false).and_then(start_system) {
                                         Ok(s) => {
                                             let routes = s.selected_routes();
+                                            active_state = pending_state.take();
                                             session = Some(s);
+                                            scheduler = Scheduler::default();
                                             Event::TunRunning("TUN включён, системные маршруты и DNS подтверждены".into(),routes)
                                         }
                                         Err(e) => Event::Failed(e),
@@ -196,7 +333,9 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>) {
                 {
                     Ok(s) => {
                         let routes = s.selected_routes();
+                        active_state = pending_state.take();
                         session = Some(s);
+                        scheduler = Scheduler::default();
                         Event::TunRunning(
                             "TUN включён, системные маршруты и DNS подтверждены".into(),
                             routes,
@@ -263,7 +402,17 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>) {
                 },
                 Command::Select(g, n) => match session.as_mut() {
                     Some(s) => match s.select(&g, &n) {
-                        Ok(()) => Event::Selected(g, n),
+                        Ok(()) => {
+                            if let Some(state) = active_state.as_mut() {
+                                if let Some(group) = state.groups.get_mut(&g) {
+                                    group.selected = n.clone();
+                                }
+                            }
+                            scheduler
+                                .last_change
+                                .insert(g.clone(), smartroute_native::history::now());
+                            Event::Selected(g, n)
+                        }
                         Err(e) => Event::Failed(e),
                     },
                     None => Event::Failed(Error::Missing),
@@ -271,6 +420,9 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>) {
                 Command::Probe(g, n, t) => match session.as_mut() {
                     Some(s) => {
                         let p = s.probe_preset(&g, &n, Duration::from_secs(u64::from(t)));
+                        if let Some(h) = history.as_ref() {
+                            let _ = h.record(&g, &n, &p, smartroute_native::history::now());
+                        }
                         let evidence = p.evidence();
                         measured.insert(
                             (g.clone(), n.clone()),
@@ -310,11 +462,243 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>) {
                 },
                 Command::Shutdown => break,
             };
+            if let (Some(h), Some(action)) = (history.as_ref(), action) {
+                let _ = h.event(
+                    action,
+                    match &event {
+                        Event::Failed(_) => Outcome::Error,
+                        Event::TunPrepared(_) => Outcome::Uncertain,
+                        _ => Outcome::Ok,
+                    },
+                );
+            }
             if event_tx.send(event).is_err() {
                 break;
             }
         }
-        drop(session);
+        if let Some(s) = session.take() {
+            let outcome = if s.stop().is_ok() {
+                Outcome::Ok
+            } else {
+                Outcome::Error
+            };
+            if let Some(h) = history.as_ref() {
+                let _ = h.event(Action::Stop, outcome);
+            }
+        }
     });
-    (cmd_tx, event_rx)
+    (cmd_tx, event_rx, handle)
+}
+
+fn scan_async(tx: &Sender<Event>, running: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::Ordering;
+    if running.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let running = running.clone();
+    let tx = tx.clone();
+    thread::spawn(move || {
+        let scan = smartroute_native::apps::scan();
+        let _ = tx.send(Event::Inventory(scan));
+        running.store(false, Ordering::Release);
+    });
+}
+fn probe_label(p: &Probe) -> String {
+    let evidence = p.evidence();
+    let label = match evidence.service_status {
+        ServiceStatus::ExpectedResponse => "Ответ соответствует ожидаемому",
+        ServiceStatus::RegionalRestriction => "Региональное ограничение",
+        ServiceStatus::LegalRestriction => "Правовое ограничение",
+        ServiceStatus::Restricted => "Доступ/частота запросов ограничены",
+        ServiceStatus::ServiceError => "Ошибка сервиса",
+        ServiceStatus::UnexpectedResponse => "Неожиданный HTTP-ответ",
+        ServiceStatus::Unknown => {
+            if evidence.reachability == smartroute_native::policy::Reachability::TransportFailed {
+                "Сетевое соединение не подтверждено"
+            } else {
+                "Проверка не завершена"
+            }
+        }
+    };
+    format!(
+        "{}{}{}",
+        label,
+        p.http_code
+            .map(|n| format!(" · HTTP {n}"))
+            .unwrap_or_default(),
+        p.delay
+            .map(|v| format!(" · {} мс", v as u64))
+            .unwrap_or_default()
+    )
+}
+#[derive(Default)]
+struct Scheduler {
+    cursor: usize,
+    last_change: std::collections::BTreeMap<String, f64>,
+}
+impl Scheduler {
+    fn tick(&mut self, session: &mut CoreSession, state: &mut State, h: &History) -> Option<Event> {
+        use smartroute_native::{
+            history::now,
+            policy::{self, Reachability},
+        };
+        if !state.settings.auto || !session.running() {
+            return None;
+        }
+        let presets = smartroute_native::state::presets();
+        let t = now();
+        for _ in 0..presets.len() {
+            let g = &presets[self.cursor % presets.len()].0;
+            self.cursor = (self.cursor + 1) % presets.len();
+            let group = state.groups.get(g)?.clone();
+            if group.paused || group.mode == smartroute_native::state::Mode::Block {
+                continue;
+            }
+            let current = session.selected(g).ok()?;
+            let opts = session.allowed_routes(g);
+            let recent = h.recent(g, &current).unwrap_or_default();
+            let last = recent.first();
+            let due = last
+                .is_none_or(|(ts, p)| t - ts >= f64::from(state.settings.active.max(p.backoff())));
+            let regional = last.is_some_and(|(ts, p)| {
+                t - ts <= f64::from(state.settings.active.max(900)) * 2.0
+                    && p.evidence().service_status == ServiceStatus::RegionalRestriction
+            });
+            let transport_failed = recent.iter().take(state.settings.errors).count()
+                >= state.settings.errors
+                && recent.iter().take(state.settings.errors).all(|(ts, p)| {
+                    t - ts <= f64::from(state.settings.active) * state.settings.errors as f64 * 2.0
+                        && p.evidence().reachability == Reachability::TransportFailed
+                });
+            let protected = smartroute_native::state::protected(g);
+            let repair = !protected
+                && (regional
+                    || transport_failed
+                    || current == "REJECT"
+                    || group.mode == smartroute_native::state::Mode::DirectFirst
+                        && current != "DIRECT"
+                    || group.mode == smartroute_native::state::Mode::VpnFirst
+                        && current == "DIRECT")
+                && !matches!(
+                    group.mode,
+                    smartroute_native::state::Mode::Fixed
+                        | smartroute_native::state::Mode::Direct
+                        | smartroute_native::state::Mode::Block
+                )
+                && group.pin.is_empty();
+            let candidate = if due && current != "REJECT" {
+                Some(current.clone())
+            } else if repair {
+                opts.iter()
+                    .filter(|n| {
+                        n.as_str() != current
+                            && n.as_str() != "REJECT"
+                            && (!regional || n.as_str() != "DIRECT")
+                    })
+                    .take(state.settings.candidates as usize)
+                    .find(|n| {
+                        h.recent(g, n)
+                            .ok()
+                            .and_then(|v| v.first().cloned())
+                            .is_none_or(|(ts, p)| {
+                                t - ts >= f64::from(state.settings.recover.max(p.backoff()))
+                            })
+                    })
+                    .cloned()
+            } else {
+                None
+            };
+            let n = if let Some(n) = candidate { n } else { continue };
+            let p = session.probe_preset(
+                g,
+                &n,
+                Duration::from_secs(u64::from(state.settings.timeout.min(5))),
+            );
+            let _ = h.record(g, &n, &p, now());
+            let _ = h.event(
+                Action::Probe,
+                if p.evidence().service_status == ServiceStatus::ExpectedResponse {
+                    Outcome::Ok
+                } else {
+                    Outcome::Uncertain
+                },
+            );
+            // Only recent authenticated positive alternatives qualify. Region repair never
+            // uses ordinary HTTP 403, legal restrictions, CONNECT failures or DIRECT.
+            let mut hist = std::collections::BTreeMap::new();
+            for candidate in &opts {
+                if candidate == "REJECT" {
+                    continue;
+                }
+                let rows = h
+                    .recent(g, candidate)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(ts, _)| {
+                        t - ts <= f64::from(state.settings.reserve.max(state.settings.active)) * 2.0
+                    })
+                    .map(|(_, p)| p)
+                    .collect::<Vec<_>>();
+                hist.insert(candidate.clone(), rows);
+            }
+            let last_change = self
+                .last_change
+                .get(g)
+                .copied()
+                .unwrap_or(t - f64::from(state.settings.cooldown));
+            let current_probe = hist.get(&current).and_then(|h| h.first());
+            let target = if let Some(cp) = current_probe
+                .filter(|p| p.evidence().service_status == ServiceStatus::RegionalRestriction)
+            {
+                policy::regional_candidate(
+                    g,
+                    &group,
+                    &group,
+                    &group,
+                    &current,
+                    cp,
+                    &hist,
+                    &opts,
+                    &opts,
+                    &state.settings,
+                    last_change,
+                    t,
+                )
+            } else {
+                policy::choose(
+                    g,
+                    &group,
+                    &current,
+                    &opts,
+                    &hist,
+                    &state.settings,
+                    last_change,
+                    t,
+                )
+            };
+            if !protected {
+                if let Some(target) = target.filter(|x| x != &current) {
+                    if session.select(g, &target).is_ok() {
+                        self.last_change.insert(g.clone(), now());
+                        if let Some(v) = state.groups.get_mut(g) {
+                            v.selected = target.clone();
+                        }
+                        let _ = h.event(Action::AutoSwitch, Outcome::Ok);
+                        return Some(Event::AutoSelected(
+                            g.clone(),
+                            target,
+                            if regional {
+                                "Региональное ограничение"
+                            } else {
+                                "Проверенный альтернативный маршрут"
+                            }
+                            .into(),
+                        ));
+                    }
+                }
+            }
+            return Some(Event::BackgroundProbe(g.clone(), probe_label(&p)));
+        }
+        None
+    }
 }

@@ -4,13 +4,12 @@ use crate::{
     state::{State, VAULT_LIMIT},
     Error, Result,
 };
-#[cfg(windows)]
-use std::io::Write;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
 };
+#[cfg(windows)]
 fn safe_metadata(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return false;
@@ -24,6 +23,7 @@ fn safe_metadata(meta: &fs::Metadata) -> bool {
     }
     true
 }
+#[cfg(windows)]
 fn check_dirs(path: &Path) -> Result<()> {
     for p in path.ancestors() {
         if p.as_os_str().is_empty() {
@@ -37,31 +37,11 @@ fn check_dirs(path: &Path) -> Result<()> {
     Ok(())
 }
 fn read_regular(path: &Path) -> Result<Vec<u8>> {
-    check_dirs(path.parent().ok_or(Error::Invalid)?)?;
-    let m = fs::symlink_metadata(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            Error::Missing
-        } else {
-            Error::Access
-        }
-    })?;
-    if !safe_metadata(&m) || !m.is_file() {
-        return Err(Error::Insecure);
-    }
+    let _guard = crate::safe_fs::DirectoryLock::open(path.parent().ok_or(Error::Invalid)?)?;
+    let f = crate::safe_fs::lock_file(path)?;
+    let m = f.metadata().map_err(|_| Error::Access)?;
     if m.len() > VAULT_LIMIT as u64 {
         return Err(Error::Limit);
-    }
-    let mut o = OpenOptions::new();
-    o.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        o.custom_flags(0x00200000).share_mode(1);
-    }
-    let f = o.open(path).map_err(|_| Error::Access)?;
-    let m = f.metadata().map_err(|_| Error::Access)?;
-    if !safe_metadata(&m) || !m.is_file() {
-        return Err(Error::Insecure);
     }
     let mut bytes = Vec::new();
     f.take(VAULT_LIMIT as u64 + 1)
@@ -105,7 +85,6 @@ mod windows {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn LocalFree(data: *mut c_void) -> *mut c_void;
-        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
     }
     struct Output(Blob);
     impl Drop for Output {
@@ -161,16 +140,6 @@ mod windows {
         }
         Ok(unsafe { std::slice::from_raw_parts(dest.0.data, dest.0.len as usize) }.to_vec())
     }
-    pub fn replace(src: &Path, dst: &Path) -> Result<()> {
-        use std::os::windows::ffi::OsStrExt;
-        let src: Vec<u16> = src.as_os_str().encode_wide().chain([0]).collect();
-        let dst: Vec<u16> = dst.as_os_str().encode_wide().chain([0]).collect();
-        if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0x1 | 0x8) } == 0 {
-            Err(Error::Io)
-        } else {
-            Ok(())
-        }
-    }
 }
 #[cfg(windows)]
 fn crypt(data: &[u8], decrypt: bool) -> Result<Vec<u8>> {
@@ -197,6 +166,8 @@ pub fn inspect_legacy(path: &Path) -> Result<State> {
 pub struct Vault {
     data: PathBuf,
     _lock: File,
+    #[cfg(windows)]
+    _dir: crate::safe_fs::DirectoryLock,
 }
 impl Vault {
     pub fn open(data: &Path) -> Result<Self> {
@@ -208,18 +179,16 @@ impl Vault {
         #[cfg(windows)]
         {
             check_dirs(data.parent().ok_or(Error::Invalid)?)?;
-            match fs::create_dir(data) {
-                Ok(()) => (),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-                Err(_) => return Err(Error::Access),
-            }
-            check_dirs(data)?;
+            let _parent =
+                crate::safe_fs::DirectoryLock::open(data.parent().ok_or(Error::Invalid)?)?;
+            crate::elevation::create_private(data)?;
+            let dir = crate::safe_fs::DirectoryLock::open(data)?;
             // Refuse to write an existing Python installation; user imports from the old vault explicitly.
             if fs::symlink_metadata(data.join("settings.dpapi")).is_ok() {
                 return Err(Error::Conflict);
             }
             let p = data.join("native.lock");
-            let mut opts = OpenOptions::new();
+            let mut opts = std::fs::OpenOptions::new();
             use std::os::windows::fs::OpenOptionsExt;
             opts.read(true)
                 .write(true)
@@ -232,9 +201,25 @@ impl Vault {
             if !m.is_file() || !safe_metadata(&m) {
                 return Err(Error::Insecure);
             }
+            let sid = crate::elevation::sid()?;
+            let owner = dir.path.join("native-user.sid");
+            match read_regular(&owner) {
+                Ok(v) if v == sid.as_bytes() => (),
+                Ok(_) => return Err(Error::Insecure),
+                Err(Error::Missing) => {
+                    // Existing native data must decrypt under the current identity before claiming it.
+                    match inspect_legacy(&dir.path.join("native-settings.dpapi")) {
+                        Ok(_) | Err(Error::Missing) => (),
+                        Err(e) => return Err(e),
+                    }
+                    crate::safe_fs::atomic_replace(&dir, "native-user.sid", sid.as_bytes())?;
+                }
+                Err(e) => return Err(e),
+            }
             Ok(Self {
                 data: data.to_owned(),
                 _lock: lock,
+                _dir: dir,
             })
         }
     }
@@ -253,38 +238,12 @@ impl Vault {
         }
         #[cfg(windows)]
         {
-            check_dirs(&self.data)?;
-            let dst = self.data.join("native-settings.dpapi");
-            match fs::symlink_metadata(&dst) {
-                Ok(m) if !m.is_file() || !safe_metadata(&m) => return Err(Error::Insecure),
-                Ok(_) => (),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(_) => return Err(Error::Access),
-            }
             let mut raw = state.json()?;
             let result = crypt(&raw, false);
             wipe(&mut raw);
             let encrypted = result?;
-            // A file directly in data inherits the intended user's folder DACL. No moved 0700 admin-only directory.
-            let tmp = self
-                .data
-                .join(format!(".vault-{}.tmp", uuid::Uuid::new_v4().simple()));
-            let result = (|| {
-                let mut f = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&tmp)
-                    .map_err(|_| Error::Access)?;
-                f.write_all(&encrypted)
-                    .and_then(|_| f.sync_all())
-                    .map_err(|_| Error::Io)?;
-                drop(f);
-                windows::replace(&tmp, &dst)
-            })();
-            if result.is_err() {
-                let _ = fs::remove_file(&tmp);
-            }
-            result
+            crate::safe_fs::atomic_replace(&self._dir, "native-settings.dpapi", &encrypted)
+                .map(|_| ())
         }
     }
 }
@@ -323,6 +282,84 @@ mod tests {
                     .first()
                     != Some(&b'{')
             );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn same_user_without_administrator_group_can_reopen_vault() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, LocalFree, HANDLE},
+            Security::{
+                Authorization::ConvertStringSidToSidW, CreateRestrictedToken,
+                ImpersonateLoggedOnUser, RevertToSelf, DISABLE_MAX_PRIVILEGE, SID_AND_ATTRIBUTES,
+                TOKEN_DUPLICATE, TOKEN_QUERY,
+            },
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
+        };
+        let dir =
+            std::env::temp_dir().join(format!("sr-native-restricted-{}", uuid::Uuid::new_v4()));
+        {
+            let vault = Vault::open(&dir).unwrap();
+            vault.save(&State::initial()).unwrap();
+        }
+        unsafe {
+            let mut original: HANDLE = null_mut();
+            let mut restricted: HANDLE = null_mut();
+            let mut admins = null_mut();
+            let sid: Vec<u16> = "S-1-5-32-544".encode_utf16().chain([0]).collect();
+            assert_ne!(
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_DUPLICATE | TOKEN_QUERY,
+                    &mut original
+                ),
+                0
+            );
+            assert_ne!(ConvertStringSidToSidW(sid.as_ptr(), &mut admins), 0);
+            let disabled = SID_AND_ATTRIBUTES {
+                Sid: admins,
+                Attributes: 0,
+            };
+            let created = CreateRestrictedToken(
+                original,
+                DISABLE_MAX_PRIVILEGE,
+                1,
+                &disabled,
+                0,
+                null(),
+                0,
+                null(),
+                &mut restricted,
+            );
+            LocalFree(admins);
+            CloseHandle(original);
+            assert_ne!(created, 0);
+            let ok = ImpersonateLoggedOnUser(restricted);
+            CloseHandle(restricted);
+            assert_ne!(ok, 0);
+            struct Revert;
+            impl Drop for Revert {
+                fn drop(&mut self) {
+                    unsafe {
+                        RevertToSelf();
+                    }
+                }
+            }
+            let revert = Revert;
+            let result = (|| {
+                let vault = Vault::open(&dir)?;
+                let mut state = vault.load()?;
+                state.native_tun = Some(crate::state::TunPreferences {
+                    quad9: true,
+                    hybrid: false,
+                });
+                vault.save(&state)?;
+                Ok::<_, Error>(vault.load()?.native_tun.unwrap().quad9)
+            })();
+            drop(revert);
+            assert_eq!(result, Ok(true));
         }
         fs::remove_dir_all(dir).unwrap();
     }
