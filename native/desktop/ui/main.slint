@@ -21,6 +21,17 @@ component PageScroll inherits ScrollView {
     horizontal-scrollbar-policy: always-off;
     content-width: self.visible-width;
 }
+component TestStatusMark inherits Rectangle {
+    in property <GroupRow> group;
+    width: 17px; height: 17px; border-radius: self.width/2;
+    background: root.group.result-kind == 1 ? #184b40 : root.group.result-kind == 3 ? #532c36 : root.group.result-kind == 0 ? #283b50 : #53432a;
+    Image {
+        source: root.group.result-kind == 1 ? @image-url("status-success.svg") : root.group.result-kind == 2 ? @image-url("status-region.svg") : root.group.result-kind == 3 ? @image-url("status-error.svg") : root.group.result-kind == 4 ? @image-url("status-warning.svg") : @image-url("status-unknown.svg");
+        width: Math.min(13px, parent.width - 4px); height: self.width;
+        x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+        image-fit: contain;
+    }
+}
 component ServiceCard inherits Rectangle {
     in property <GroupRow> group;
     in property <bool> ready;
@@ -126,17 +137,6 @@ component RoundAction inherits Rectangle {
             Text { text: root.label; color: #edf5fd; font-size: 12px; wrap: word-wrap; max-width: 260px; }
             if !root.action-enabled : Text { text: root.disabled-hint; color: #f3c477; font-size: 11px; wrap: word-wrap; max-width: 260px; }
         }
-    }
-}
-component TestStatusMark inherits Rectangle {
-    in property <GroupRow> group;
-    width: 17px; height: 17px; border-radius: self.width/2;
-    background: root.group.result-kind == 1 ? #184b40 : root.group.result-kind == 3 ? #532c36 : root.group.result-kind == 0 ? #283b50 : #53432a;
-    Image {
-        source: root.group.result-kind == 1 ? @image-url("status-success.svg") : root.group.result-kind == 2 ? @image-url("status-region.svg") : root.group.result-kind == 3 ? @image-url("status-error.svg") : root.group.result-kind == 4 ? @image-url("status-warning.svg") : @image-url("status-unknown.svg");
-        width: Math.min(13px, parent.width - 4px); height: self.width;
-        x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
-        image-fit: contain;
     }
 }
 component TestCountryTag inherits Rectangle {
