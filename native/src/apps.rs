@@ -25,7 +25,7 @@ pub struct Known {
     #[serde(default)]
     pub new_ids: Vec<String>,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Inventory {
     pub supported: bool,
     pub complete: bool,

@@ -157,6 +157,9 @@ impl PreparedTun {
             created: Instant::now(),
         })
     }
+    pub fn planned_routes(&self) -> BTreeMap<String, String> {
+        self.routes.selected.clone()
+    }
     pub fn summary(&self) -> Summary {
         let r = windows_network::assess(&self.before);
         let blocked = self

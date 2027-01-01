@@ -85,7 +85,7 @@ pub enum Outcome {
 fn enum_name<T: Serialize>(v: T) -> String {
     serde_json::to_value(v).unwrap().as_str().unwrap().into()
 }
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize)]
 pub struct Entry {
     pub timestamp: String,
     pub action: String,

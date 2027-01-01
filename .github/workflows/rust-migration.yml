@@ -74,7 +74,27 @@ jobs:
           $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exec))
           $pe = [BitConverter]::ToInt32($bytes, 0x3c)
           if ([BitConverter]::ToUInt16($bytes, $pe + 24 + 68) -ne 2) { throw 'Release executable is not GUI subsystem' }
-          # Migration is a development branch. No release or installer is published yet.
+          $env:SMARTROUTE_TEST_CORE = "$env:RUNNER_TEMP\sr-native-test\mihomo.exe"
+          $p = Start-Process -FilePath $exec -ArgumentList '--owner-smoke' -PassThru
+          if (!$p.WaitForExit(60000)) { $p.Kill(); throw 'Native owner handoff did not exit' }
+          if ($p.ExitCode -ne 0) { throw 'Native owner handoff or isolated session continuity failed' }
+          Write-Host "OWNER_HANDOFF_AND_ISOLATED_CORE_CONFIRMED"
+          py -3.12 -c "import sys; sys.path.insert(0,'../../scripts'); from make_icon import frames; from pathlib import Path; data=Path('target/release/smartroute-desktop.exe').read_bytes(); assert all(x in data for x in frames('ui/SmartRoute.ico')), 'missing executable icon resources'"
+
+          # Migration is a development branch. Package only as a CI artifact.
+          $out = Join-Path $env:RUNNER_TEMP 'SmartRoute-Rust-Preview'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          Copy-Item $exec (Join-Path $out 'SmartRoute.exe')
+          Copy-Item 'LICENSES' (Join-Path $out 'LICENSES') -Recurse
+          @('Development preview, not a production release.', 'Extract into a NEW separate folder; do not overwrite an existing Python installation.', 'UI and owner use local inherited pipes; normal closing stops the owner session.', 'Mihomo/Xray installed from official pinned archives by the application.') | Set-Content (Join-Path $out 'README.txt') -Encoding UTF8
+          Get-FileHash (Join-Path $out 'SmartRoute.exe') -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  SmartRoute.exe" } | Set-Content (Join-Path $out 'SHA256SUMS.txt') -Encoding ASCII
+      - name: Save Rust development package
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartRoute-Rust-Preview-Windows-x64
+          path: ${{ runner.temp }}/SmartRoute-Rust-Preview
+          if-no-files-found: error
+          retention-days: 7
   windows-tun-smoke:
     runs-on: windows-2025
     timeout-minutes: 10

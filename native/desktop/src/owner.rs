@@ -1,0 +1,461 @@
+//! The root executable owns the vault, worker and VPN session. Updating the
+//! GUI launches a verified candidate via private inherited pipes. The previous
+//! GUI stays alive until the candidate shows its window and acknowledges.
+use crate::{
+    ipc::{Hello, Peer, Request, Response, VERSION},
+    worker::{self, Command, Event},
+};
+use smartroute_native::{
+    state::State,
+    update::{self, Offer, VerifiedUi, Version},
+    vault::Vault,
+    Error, Result,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
+};
+struct Model {
+    revision: u64,
+    state: State,
+    status: String,
+    running: bool,
+    tun: bool,
+    pending: bool,
+    busy: bool,
+}
+impl Model {
+    fn hello(&self, v: Version) -> Hello {
+        Hello {
+            revision: self.revision,
+            protocol: update::PROTOCOL,
+            owner_api: update::OWNER_API,
+            nonce: uuid::Uuid::new_v4().simple().to_string(),
+            version: v,
+            state: self.state.clone(),
+            status: self.status.clone(),
+            running: self.running,
+            busy: self.busy,
+            tun: self.tun,
+            pending: self.pending,
+            admin: smartroute_native::elevation::elevated().unwrap_or(false),
+        }
+    }
+    fn observe(&mut self, vault: &Vault, event: &Event) -> bool {
+        let changed = matches!(
+            event,
+            Event::TunRunning(..) | Event::Selected(..) | Event::AutoSelected(..)
+        );
+        if !matches!(
+            event,
+            Event::Inventory(_)
+                | Event::AutoSelected(..)
+                | Event::BackgroundProbe(..)
+                | Event::CoreAvailability(..)
+                | Event::ScanStarted
+        ) {
+            self.busy = false
+        }
+        match event {
+            Event::Running(on, s) => {
+                self.running = *on;
+                self.status = s.clone();
+            }
+            Event::TunRunning(s, routes) => {
+                self.running = true;
+                self.tun = true;
+                self.pending = false;
+                self.status = s.clone();
+                for (g, n) in routes {
+                    if let Some(group) = self.state.groups.get_mut(g) {
+                        group.selected = n.clone();
+                    }
+                }
+                let _ = vault.save(&self.state);
+            }
+            Event::TunPrepared(s) => {
+                self.running = false;
+                self.pending = true;
+                self.status = s.clone();
+            }
+            Event::TunCancelled => {
+                self.pending = false;
+                self.status = "Запуск TUN отменён".into();
+            }
+            Event::TunStopped(s) => {
+                self.running = false;
+                self.tun = false;
+                self.pending = false;
+                self.status = s.clone();
+            }
+            Event::Stopped => {
+                self.running = false;
+                self.tun = false;
+                self.pending = false;
+                self.status = "Ядра остановлены".into();
+            }
+            Event::Selected(g, n) | Event::AutoSelected(g, n, _) => {
+                if let Some(group) = self.state.groups.get_mut(g) {
+                    group.selected = n.clone();
+                    if matches!(group.mode, smartroute_native::state::Mode::Fixed) {
+                        group.pin = n.clone();
+                    }
+                }
+                let _ = vault.save(&self.state);
+            }
+            Event::Done(s) => self.status = s.clone(),
+            _ => (),
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
+}
+enum UpdateResult {
+    Checked(Result<Option<Offer>>),
+    Staged(Result<VerifiedUi>),
+}
+fn status(peer: &Peer, msg: impl Into<String>) -> Result<()> {
+    peer.send(Response::Event(Event::UpdateStatus(msg.into())))
+}
+pub fn run(
+    root: PathBuf,
+    data: PathBuf,
+    vault: Vault,
+    state: State,
+    initial_status: String,
+    auto_connect: bool,
+) -> Result<()> {
+    let mut model = Model {
+        revision: 0,
+        state,
+        status: initial_status,
+        running: false,
+        tun: false,
+        pending: false,
+        busy: auto_connect,
+    };
+    let (cmd, events, worker) = worker::spawn(data.clone());
+    let mut selected = update::active(&data, VERSION).ok();
+    let mut peer = match selected
+        .as_ref()
+        .and_then(|ui| Peer::start(ui.path(), model.hello(ui.version()), false).ok())
+    {
+        Some(p) => p,
+        None => {
+            selected = None;
+            match Peer::start(&root, model.hello(VERSION), false) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = cmd.send(Command::Shutdown);
+                    let _ = worker.join();
+                    return Err(e);
+                }
+            }
+        }
+    };
+    if auto_connect {
+        let p = model.state.native_tun.unwrap_or_default();
+        if cmd
+            .send(Command::PrepareTun(model.state.clone(), p.quad9, p.hybrid))
+            .is_err()
+        {
+            peer.retire();
+            let _ = worker.join();
+            return Err(Error::Io);
+        }
+    }
+    let (update_tx, updates) = mpsc::channel();
+    let mut update_busy = false;
+    let mut offer: Option<Offer> = None;
+    let mut deferred: Option<Request> = None;
+    let (refresh_tx, refresh_rx) = mpsc::channel::<(
+        String,
+        f64,
+        Result<smartroute_native::subscription::RemoteImport>,
+    )>();
+    let mut refresh_busy = false;
+    let mut refresh_attempts = std::collections::BTreeMap::<String, std::time::Instant>::new();
+    let result = (|| -> Result<()> {
+        loop {
+            if !peer.alive() {
+                return Ok(());
+            }
+            while let Ok(event) = events.try_recv() {
+                if matches!(&event, Event::Running(true, _) | Event::TunRunning(..)) {
+                    let _ = cmd.send(Command::CheckCores);
+                }
+                if model.observe(&vault, &event) {
+                    peer.send(Response::Event(Event::StateReplaced(
+                        model.state.clone(),
+                        model.revision,
+                        String::new(),
+                    )))?;
+                }
+                peer.send(Response::Event(event))?;
+            }
+            while let Ok((id, old, result)) = refresh_rx.try_recv() {
+                refresh_busy = false;
+                if model
+                    .state
+                    .subs
+                    .iter()
+                    .any(|s| s.id == id && s.auto && s.updated == old)
+                {
+                    if let Ok(remote) = result {
+                        let mut draft = model.state.clone();
+                        if draft
+                            .refresh_remote(&id, remote, smartroute_native::history::now())
+                            .and_then(|_| vault.save(&draft))
+                            .is_ok()
+                        {
+                            model.state = draft;
+                            model.revision = model.revision.wrapping_add(1);
+                            peer.send(Response::Event(Event::StateReplaced(model.state.clone(),model.revision,if model.running{"Подписка обновлена в черновике; действующее ядро и маршруты не изменены".into()}else{"Подписка автоматически обновлена".into()})))?;
+                        }
+                    }
+                }
+            }
+            if !refresh_busy && !model.pending && !model.busy && !update_busy {
+                let now = smartroute_native::history::now();
+                if let Some(sub) = model.state.subs.iter().find(|s| {
+                    s.auto
+                        && !s.url.is_empty()
+                        && now - s.updated >= 3600.
+                        && refresh_attempts
+                            .get(&s.id)
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(600))
+                }) {
+                    refresh_busy = true;
+                    refresh_attempts.insert(sub.id.clone(), std::time::Instant::now());
+                    let id = sub.id.clone();
+                    let old = sub.updated;
+                    let url = sub.url.clone();
+                    let tx = refresh_tx.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send((id, old, smartroute_native::subscription::fetch(&url)));
+                    });
+                }
+            }
+            if worker.is_finished() {
+                return Err(Error::Recovery);
+            }
+            while let Ok(res) = updates.try_recv() {
+                update_busy = false;
+                match res{
+                    UpdateResult::Checked(Ok(Some(o)))=>{peer.send(Response::Event(Event::UpdateOffer(o.version().to_string(),o.notes().into())))?;offer=Some(o);},
+                    UpdateResult::Checked(Ok(None))=>{offer=None;status(&peer,"Совместимого нового Rust-интерфейса нет")?;},
+                    UpdateResult::Checked(Err(_))=>{offer=None;status(&peer,"Не удалось получить подтверждённые метаданные GitHub; ядро продолжает работу")?;},
+                    UpdateResult::Staged(Err(_))=>status(&peer,"Не удалось проверить и подготовить обновление; текущий интерфейс и VPN не изменены")?,
+                    UpdateResult::Staged(Ok(staged))=>{
+                        // No handoff while pending or in an in-flight foreground operation.
+                        if model.pending||model.busy{status(&peer,"Обновление подготовлено; завершите текущую операцию и повторите установку")?;continue}
+                        let freeze=uuid::Uuid::new_v4().simple().to_string();
+                        peer.send(Response::Event(Event::Freeze(freeze.clone())))?;
+                        match peer.requests.recv_timeout(Duration::from_secs(3)){
+                            Ok(Request::Quiesced(n)) if n==freeze=>(),
+                            Ok(Request::Close)=>return Ok(()),
+                            Ok(other)=>{deferred=Some(other);peer.send(Response::Event(Event::Resume))?;status(&peer,"Интерфейс ещё выполняет команду; повторите установку")?;continue;},
+                            Err(_)=>{peer.send(Response::Event(Event::Resume))?;status(&peer,"Интерфейс не подтвердил готовность; обновление отложено")?;continue;}
+                        }
+                        let candidate=Peer::start(staged.path(),model.hello(staged.version()),false);
+                        match candidate{
+                            Ok(mut next)=>{
+                                if !peer.alive(){next.retire();return Ok(())}
+                                match peer.requests.try_recv(){Ok(Request::Close)=>{next.retire();return Ok(())},Ok(other)=>{next.retire();deferred=Some(other);peer.send(Response::Event(Event::Resume))?;status(&peer,"Команда старого окна получена; обновление отложено")?;continue},Err(mpsc::TryRecvError::Disconnected)=>{next.retire();return Ok(())},Err(mpsc::TryRecvError::Empty)=>()}
+                                // The owner retains exactly the existing worker. Events that
+                                // occurred during handshake are queued and delivered to new GUI.
+                                if update::activate(&data,&staged).is_err(){next.retire();peer.send(Response::Event(Event::Resume))?;status(&peer,"Не удалось сохранить подтверждённое обновление; старый интерфейс оставлен")?;continue}
+                                peer.retire();
+                                peer=next;selected=Some(staged);offer=None;
+                                status(&peer,"Интерфейс обновлён; ядра, TUN и DNS не перезапускались")?;
+                            }
+                            Err(_)=>{peer.send(Response::Event(Event::Resume))?;status(&peer,"Новый интерфейс не подтвердил запуск; продолжаем со старым")?},
+                        }
+                    }
+                }
+            }
+            let req = match deferred
+                .take()
+                .map(Ok)
+                .unwrap_or_else(|| peer.requests.recv_timeout(Duration::from_millis(80)))
+            {
+                Ok(v) => v,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            };
+            match req {
+                Request::Close => return Ok(()),
+                Request::Save(id, rev, state) => {
+                    let r = if rev != model.revision {
+                        Err(Error::Conflict)
+                    } else {
+                        vault.save(&state).map(|_| {
+                            model.state = state;
+                            model.revision = model.revision.wrapping_add(1);
+                            model.revision
+                        })
+                    };
+                    peer.send(Response::Saved(id, r))?;
+                }
+                Request::Work(work) => {
+                    if matches!(work, Command::Shutdown) {
+                        return Err(Error::Insecure);
+                    }
+                    // Prevent uncontrolled injection of unsaved draft state into the session.
+                    let work = match work {
+                        Command::Start(_) => Command::Start(model.state.clone()),
+                        Command::PrepareTun(_, q, h) => {
+                            Command::PrepareTun(model.state.clone(), q, h)
+                        }
+                        Command::CheckAll(_) => Command::CheckAll(model.state.clone()),
+                        x => x,
+                    };
+                    if !matches!(work, Command::ScanApps | Command::CheckCores) {
+                        model.busy = true
+                    }
+                    cmd.send(work).map_err(|_| Error::Io)?;
+                }
+                Request::Elevation(connect) => {
+                    if model.running || model.pending || model.busy || update_busy {
+                        peer.send(Response::Event(Event::Failed(Error::Conflict)))?;
+                        continue;
+                    }
+                    match if connect {
+                        smartroute_native::elevation::request_for_tun()
+                    } else {
+                        smartroute_native::elevation::request()
+                    } {
+                        Ok(()) => {
+                            peer.retire();
+                            return Ok(());
+                        }
+                        Err(e) => peer.send(Response::Event(Event::Failed(e)))?,
+                    }
+                }
+                Request::CheckUpdate => {
+                    if update_busy {
+                        continue;
+                    }
+                    update_busy = true;
+                    let current = selected
+                        .as_ref()
+                        .map(VerifiedUi::version)
+                        .unwrap_or(VERSION);
+                    let tx = update_tx.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(UpdateResult::Checked(update::discover(current)));
+                    });
+                }
+                Request::ApplyUpdate(version, pref) => {
+                    if update_busy
+                        || model.busy
+                        || model.pending
+                        || offer.as_ref().is_none_or(|o| o.version() != version)
+                    {
+                        status(
+                            &peer,
+                            "Сначала проверьте совместимое обновление; завершите текущую команду",
+                        )?;
+                        continue;
+                    }
+                    update_busy = true;
+                    let current = selected
+                        .as_ref()
+                        .map(VerifiedUi::version)
+                        .unwrap_or(VERSION);
+                    let tx = update_tx.clone();
+                    let data = data.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(UpdateResult::Staged(update::stage(
+                            &data, current, version, pref,
+                        )));
+                    });
+                }
+                Request::Quiesced(_) => (),
+                Request::Ready(..) | Request::Shown(..) => return Err(Error::Insecure),
+            }
+        }
+    })();
+    // Closing/crashing the active GUI stops our real worker and restores network
+    // state, except for deliberate handoff handled above.
+    peer.retire();
+    let _ = cmd.send(Command::Shutdown);
+    let joined = worker.join();
+    drop(selected);
+    if joined.is_err() {
+        return Err(Error::Recovery);
+    }
+    result
+}
+/// Disposable CI verifies two separate child handshakes with one stable owner.
+/// Neither opens a vault nor connects any networking engine.
+pub fn smoke(exe: &Path) -> Result<()> {
+    let mut m = Model {
+        revision: 0,
+        state: State::initial(),
+        status: "IPC smoke".into(),
+        running: false,
+        tun: false,
+        pending: false,
+        busy: false,
+    };
+    // The test runner supplies an official core extracted by the pinned fixture
+    // downloader. This creates only a local isolated proxy, never system capture.
+    let mut session = None;
+    let mut base = None;
+    if let Some(path) = std::env::var_os("SMARTROUTE_TEST_CORE") {
+        use smartroute_native::runtime::{CoreSession, VerifiedCore};
+        let path = PathBuf::from(path);
+        let bytes = std::fs::read(&path).map_err(|_| Error::Io)?;
+        use sha2::{Digest, Sha256};
+        let core =
+            VerifiedCore::from_verified_digest(&path, &format!("{:x}", Sha256::digest(&bytes)))?;
+        let root =
+            std::env::temp_dir().join(format!("sr-owner-smoke-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&root).map_err(|_| Error::Io)?;
+        session = Some(CoreSession::start_isolated(&m.state, &root, &core, None)?);
+        m.running = true;
+        base = Some(root);
+    }
+    let initial_port = session.as_ref().map(|s| s.proxy_port());
+    let protocol_only = !cfg!(windows);
+    let mut one = Peer::start(exe, m.hello(VERSION), protocol_only)?;
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    one.send(Response::Event(Event::Freeze(token.clone())))?;
+    let start = std::time::Instant::now();
+    loop {
+        let timeout = Duration::from_secs(8)
+            .checked_sub(start.elapsed())
+            .ok_or(Error::Io)?;
+        match one.requests.recv_timeout(timeout).map_err(|_| Error::Io)? {
+            Request::Quiesced(n) if n == token => break,
+            Request::Work(Command::ScanApps | Command::CheckCores) => continue,
+            _ => return Err(Error::Insecure),
+        }
+    }
+    let mut two = Peer::start(exe, m.hello(VERSION), protocol_only)?;
+    if !one.alive() || !two.alive() {
+        return Err(Error::Io);
+    }
+    one.retire();
+    if !two.alive() {
+        return Err(Error::Io);
+    }
+    if let Some(s) = session.as_mut() {
+        if !s.running() || Some(s.proxy_port()) != initial_port || s.selected("github")? != "REJECT"
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    two.retire();
+    if let Some(s) = session {
+        s.stop()?;
+    }
+    if let Some(path) = base {
+        std::fs::remove_dir(path).map_err(|_| Error::Io)?;
+    }
+    Ok(())
+}

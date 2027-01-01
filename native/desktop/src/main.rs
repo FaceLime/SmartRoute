@@ -12,13 +12,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 slint::include_modules!();
+mod ipc;
+mod owner;
 mod worker;
 use worker::{Command, Event};
 struct Runtime {
     state: State,
-    vault: Option<Vault>,
+    vault: Option<ipc::Client>,
     preview: Option<String>,
-    data: Option<std::path::PathBuf>,
     results: std::collections::BTreeMap<String, String>,
     remote: Option<subscription::RemoteImport>,
     inventory: Vec<smartroute_native::apps::App>,
@@ -68,6 +69,7 @@ fn render(ui: &AppWindow, state: &State, results: &std::collections::BTreeMap<St
                 name: txt(&s.name),
                 nodes: s.nodes.len() as i32,
                 remote: !s.url.is_empty(),
+                auto_refresh: s.auto,
                 expiry: txt(s
                     .expiry
                     .map(|v| format!("Срок: {}", v))
@@ -290,7 +292,11 @@ fn save_app(ui: &AppWindow, r: &mut Runtime, id: &str, choice: &str, confirm: bo
     }) {
         Ok(()) => {
             r.state = candidate;
-            ui.set_status(txt("Правило приложения сохранено"));
+            ui.set_status(txt(if ui.get_running() {
+                "Правило приложения сохранено в черновике; текущая сессия не изменена"
+            } else {
+                "Правило приложения сохранено"
+            }));
         }
         Err(e) => ui.set_status(error(e)),
     }
@@ -300,9 +306,17 @@ fn app(
     runtime: Runtime,
     initial_status: &str,
     smoke: bool,
+    connection: Option<ipc::ChildConnection>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let ui = AppWindow::new()?;
     let runtime = Rc::new(RefCell::new(runtime));
+    if let Some(c) = connection.as_ref() {
+        ui.set_running(c.hello.running);
+        ui.set_busy(c.hello.busy);
+        ui.set_tun_active(c.hello.tun);
+        ui.set_tun_pending(c.hello.pending);
+        ui.set_admin(c.hello.admin);
+    }
     ui.set_status(txt(initial_status));
     ui.set_ready(runtime.borrow().vault.is_some());
     {
@@ -314,6 +328,7 @@ fn app(
         let pref = r.state.native_tun.unwrap_or_default();
         ui.set_quad9(pref.quad9);
         ui.set_hybrid(pref.hybrid);
+        ui.set_auto_recover(pref.auto_recover);
         render_settings(&ui, &r.state);
     }
     let r = runtime.clone();
@@ -328,6 +343,7 @@ fn app(
             candidate.native_tun = Some(state::TunPreferences {
                 quad9: ui.get_quad9(),
                 hybrid: ui.get_hybrid(),
+                auto_recover: ui.get_auto_recover(),
             });
             save_state(&ui, &mut r, candidate);
         }
@@ -420,6 +436,25 @@ fn app(
             match candidate.remove_rule(&id) {
                 Ok(()) => save_state(&ui, &mut r, candidate),
                 Err(e) => ui.set_status(error(e)),
+            }
+        }
+    });
+    let weak = ui.as_weak();
+    let r = runtime.clone();
+    ui.on_auto_refresh(move |id, on| {
+        if let Some(ui) = weak.upgrade() {
+            if ui.get_busy() || ui.get_tun_pending() {
+                return;
+            }
+            let mut r = r.borrow_mut();
+            let mut candidate = r.state.clone();
+            if let Some(s) = candidate
+                .subs
+                .iter_mut()
+                .find(|s| s.id == id.as_str() && !s.url.is_empty())
+            {
+                s.auto = on;
+                save_state(&ui, &mut r, candidate);
             }
         }
     });
@@ -523,26 +558,68 @@ fn app(
             }
         }
     });
-    ui.set_admin(smartroute_native::elevation::elevated().unwrap_or(false));
     let weak = ui.as_weak();
+    let elevation_client = runtime.borrow().vault.clone();
     ui.on_elevate(move || {
         if let Some(ui) = weak.upgrade() {
             if ui.get_running() || ui.get_busy() || ui.get_tun_pending() {
                 return;
             }
-            match smartroute_native::elevation::request() {
+            match elevation_client
+                .as_ref()
+                .ok_or(smartroute_native::Error::Access)
+                .and_then(|v| v.send(ipc::Request::Elevation(false)))
+            {
                 Ok(()) => {
-                    let _ = slint::quit_event_loop();
+                    ui.set_busy(true);
                 }
                 Err(e) => ui.set_status(error(e)),
             }
         }
     });
-    let worker = runtime.borrow().data.clone().map(worker::spawn);
+    let retired = Rc::new(std::cell::Cell::new(false));
     let timer = slint::Timer::default();
-    let mut shutdown = None;
-    if let Some((tx, rx, handle)) = worker {
-        shutdown = Some((tx.clone(), handle));
+    let close_client = runtime.borrow().vault.clone();
+    if let Some(connection) = connection {
+        connection.ready()?;
+        ui.show()?;
+        connection.shown()?;
+        let tx = connection.commands;
+        let rx = connection.events;
+        let retired_event = retired.clone();
+        let weak = ui.as_weak();
+        let c = connection.client.clone();
+        ui.on_check_update(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_update_busy(true);
+                ui.set_update_offer(txt(""));
+                if c.send(ipc::Request::CheckUpdate).is_err() {
+                    ui.set_update_busy(false);
+                }
+            }
+        });
+        let weak = ui.as_weak();
+        let c = connection.client.clone();
+        ui.on_apply_update(move |version, source| {
+            if let Some(ui) = weak.upgrade() {
+                use smartroute_native::update::{Mirror, Preference, Source, Version};
+                if let Ok(v) = Version::parse(&version) {
+                    let pref = Preference {
+                        source: match source {
+                            1 => Source::Auto,
+                            2 => Source::Mirror,
+                            _ => Source::Official,
+                        },
+                        mirror: Mirror::GhProxyCom,
+                    };
+                    ui.set_update_busy(true);
+                    if c.send(ipc::Request::ApplyUpdate(v, pref)).is_err() {
+                        ui.set_update_busy(false);
+                    }
+                }
+            }
+        });
+
         let weak = ui.as_weak();
         let t = tx.clone();
         ui.on_fetch_subscription(move |url| {
@@ -635,12 +712,33 @@ fn app(
                     candidate.native_tun = Some(state::TunPreferences {
                         quad9: ui.get_quad9(),
                         hybrid: ui.get_hybrid(),
+                        auto_recover: ui.get_auto_recover(),
                     });
                     if r.vault.as_ref().is_none_or(|v| v.save(&candidate).is_err()) {
                         ui.set_status(txt("Не удалось сохранить параметры TUN"));
                         return;
                     }
                     r.state = candidate;
+                }
+                if !ui.get_admin() {
+                    if ui.get_running() {
+                        ui.set_status(txt("Сначала останови изолированное ядро"));
+                        return;
+                    }
+                    match r
+                        .borrow()
+                        .vault
+                        .as_ref()
+                        .ok_or(smartroute_native::Error::Access)
+                        .and_then(|v| v.send(ipc::Request::Elevation(true)))
+                    {
+                        Ok(()) => {
+                            ui.set_busy(true);
+                            ui.set_status(txt("Запрашиваются права администратора"));
+                        }
+                        Err(e) => ui.set_status(error(e)),
+                    }
+                    return;
                 }
                 ui.set_busy(true);
                 ui.set_running(false);
@@ -775,7 +873,7 @@ fn app(
         let r = runtime.clone();
         ui.on_choose_app(move |id, index| {
             if let Some(ui) = weak.upgrade() {
-                if ui.get_running() || ui.get_busy() || ui.get_tun_pending() {
+                if ui.get_busy() || ui.get_tun_pending() {
                     return;
                 }
                 let mut r = r.borrow_mut();
@@ -804,7 +902,7 @@ fn app(
                 let mut r = r.borrow_mut();
                 let id = r.pending_direct.take();
                 ui.set_app_confirm(false);
-                if accept && !ui.get_running() && !ui.get_busy() && !ui.get_tun_pending() {
+                if accept && !ui.get_busy() && !ui.get_tun_pending() {
                     if let Some(id) = id {
                         save_app(&ui, &mut r, &id, "DIRECT", true);
                     }
@@ -855,15 +953,222 @@ fn app(
             }
         });
         let _ = tx.send(Command::ScanApps);
+        let _ = tx.send(Command::CheckCores);
         let weak = ui.as_weak();
         let r = runtime.clone();
         let rx = std::cell::RefCell::new(rx);
-        timer.start(slint::TimerMode::Repeated,Duration::from_millis(100),move||{if let Some(ui)=weak.upgrade(){while let Ok(event)=rx.borrow_mut().try_recv(){if !matches!(&event,Event::Inventory(_)|Event::AutoSelected(..)|Event::BackgroundProbe(..)){ui.set_busy(false);}match event{Event::Done(s)=>ui.set_status(txt(s)),
-Event::Inventory(scan)=>{let mut r=r.borrow_mut();let mut candidate=r.state.clone();let merged=candidate.apps_inventory.clone().unwrap_or_default().merge(&scan);if candidate.apps_inventory.as_ref()!=Some(&merged)&&scan.supported{candidate.apps_inventory=Some(merged);if r.vault.as_ref().is_some_and(|v|v.save(&candidate).is_ok()){r.state=candidate;}}r.inventory=scan.apps;ui.set_apps_note(txt(if !scan.supported{"Инвентаризация доступна на Windows"}else if !scan.complete{"Часть реестра недоступна"}else{"Сканирование завершено"}));render_apps(&ui,&r);},
-Event::History(rows)=>{ui.set_entries(ModelRc::new(VecModel::from(rows.iter().map(|v|EventRow{timestamp:txt(&v.timestamp),action:txt(&v.action),outcome:txt(&v.outcome)}).collect::<Vec<_>>())));ui.set_status(txt("Журнал загружен"));},
-Event::Diagnostic(path)=>{ui.set_report_path(txt(&path));ui.set_status(txt("Диагностический отчёт сохранён"));},
-Event::AutoSelected(g,n,reason)=>{let mut r=r.borrow_mut();let mut candidate=r.state.clone();if let Some(group)=candidate.groups.get_mut(&g){group.selected=n;}let stored=r.vault.as_ref().is_some_and(|v|v.save(&candidate).is_ok());r.state=candidate;ui.set_status(txt(if stored{format!("Автоматически переключён {g}: {reason}")}else{format!("Маршрут переключён, но запись не удалась: {reason}")}));render(&ui,&r.state,&r.results);},
-Event::BackgroundProbe(g,s)=>{let mut r=r.borrow_mut();r.results.insert(g,s);render(&ui,&r.state,&r.results);},Event::Fetched(remote,id)=>{let mut r=r.borrow_mut();if let Some(id)=id{let mut candidate=r.state.clone();let now=SystemTime::now().duration_since(UNIX_EPOCH).map(|d|d.as_secs_f64()).unwrap_or(0.);match candidate.refresh_remote(&id,remote,now).and_then(|_|r.vault.as_ref().ok_or(smartroute_native::Error::Access)?.save(&candidate)){Ok(())=>{r.state=candidate;render(&ui,&r.state,&r.results);ui.set_status(txt("Подписка обновлена"));},Err(e)=>ui.set_status(error(e))}}else{let report=&remote.import.report;ui.set_status(txt(format!("Принято: {}; отклонено: {}; дубликаты: {}",report.accepted,report.rejected,report.duplicates)));ui.set_import_ready(report.accepted>0&&report.rejected==0&&ui.get_links().as_str().trim()==remote.url);r.preview=None;r.remote=Some(remote);}},Event::Running(running,s)=>{ui.set_running(running);ui.set_status(txt(s));},Event::Stopped=>{ui.set_running(false);ui.set_tun_active(false);ui.set_status(txt("Собственные ядра остановлены"));},Event::TunPrepared(s)=>{ui.set_running(false);ui.set_tun_pending(true);ui.set_readiness(txt(s));ui.set_status(txt("Требуется подтверждение маршрутов"));},Event::TunCancelled=>{ui.set_tun_pending(false);ui.set_status(txt("Запуск TUN отменён"));},Event::TunRunning(s,routes)=>{ui.set_running(true);ui.set_tun_active(true);ui.set_tun_pending(false);let mut r=r.borrow_mut();for(g,n)in routes{if let Some(group)=r.state.groups.get_mut(&g){group.selected=n;}}let stored=r.vault.as_ref().is_some_and(|v|v.save(&r.state).is_ok());render(&ui,&r.state,&r.results);ui.set_status(txt(if stored{s}else{format!("{s}; настройки не сохранены")}));},Event::TunStopped(s)=>{ui.set_running(false);ui.set_tun_active(false);ui.set_tun_pending(false);ui.set_status(txt(s));},Event::Readiness(s)=>{ui.set_readiness(txt(s));ui.set_status(txt("Проверка Windows выполнена"));},Event::Failed(e)=>ui.set_status(error(e)),Event::Probe(g,s)=>{let mut r=r.borrow_mut();r.results.insert(g,s);render(&ui,&r.state,&r.results)},Event::Selected(g,n)=>{let mut r=r.borrow_mut();let mut candidate=r.state.clone();if let Some(group)=candidate.groups.get_mut(&g){group.selected=n;if group.mode==Mode::Fixed{group.pin=group.selected.clone();}}let stored=r.vault.as_ref().ok_or(smartroute_native::Error::Access).and_then(|v|v.save(&candidate));r.state=candidate;r.results.remove(&g);ui.set_status(if stored.is_ok(){txt("Маршрут переключён ядром и сохранён")}else{txt("Ядро переключило маршрут, но сохранить настройки не удалось")});render(&ui,&r.state,&r.results)}}}}});
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(100),
+            move || {
+                if let Some(ui) = weak.upgrade() {
+                    while let Ok(event) = rx.borrow_mut().try_recv() {
+                        if !matches!(
+                            &event,
+                            Event::Inventory(_)
+                                | Event::AutoSelected(..)
+                                | Event::BackgroundProbe(..)
+                                | Event::UpdateStatus(_)
+                                | Event::UpdateOffer(..)
+                                | Event::StateReplaced(..)
+                                | Event::CoreAvailability(..)
+                                | Event::ScanStarted
+                        ) {
+                            ui.set_busy(false);
+                        }
+                        match event {
+                            Event::ScanStarted => ui.set_apps_note(txt("Сканирование…")),
+                            Event::CoreAvailability(m, x) => {
+                                ui.set_mihomo_installed(m);
+                                ui.set_xray_installed(x);
+                                ui.set_core_checked(true);
+                            }
+                            Event::StateReplaced(state, rev, status) => {
+                                let mut r = r.borrow_mut();
+                                r.state = state;
+                                if let Some(c) = r.vault.as_ref() {
+                                    c.adopt(rev);
+                                }
+                                render(&ui, &r.state, &r.results);
+                                render_apps(&ui, &r);
+                                if !status.is_empty() {
+                                    ui.set_status(txt(status));
+                                }
+                            }
+                            Event::Freeze(n) => {
+                                ui.set_ready(false);
+                                ui.set_busy(true);
+                                if let Some(c) = r.borrow().vault.as_ref() {
+                                    let _ = c.send(ipc::Request::Quiesced(n));
+                                }
+                            }
+                            Event::Resume => {
+                                ui.set_ready(true);
+                                ui.set_busy(false);
+                            }
+                            Event::Retire => {
+                                retired_event.set(true);
+                                let _ = slint::quit_event_loop();
+                            }
+                            Event::OwnerGone => {
+                                retired_event.set(true);
+                                ui.set_status(txt("Владелец сессии завершился"));
+                                let _ = slint::quit_event_loop();
+                            }
+                            Event::UpdateOffer(version, notes) => {
+                                ui.set_update_busy(false);
+                                ui.set_update_offer(txt(version));
+                                ui.set_update_notes(txt(notes));
+                                ui.set_update_status(txt("Новая версия доступна"));
+                            }
+                            Event::UpdateStatus(s) => {
+                                ui.set_update_busy(false);
+                                ui.set_update_status(txt(s));
+                            }
+                            Event::Done(s) => ui.set_status(txt(s)),
+                            Event::Inventory(scan) => {
+                                let mut r = r.borrow_mut();
+                                let mut candidate = r.state.clone();
+                                let merged = candidate
+                                    .apps_inventory
+                                    .clone()
+                                    .unwrap_or_default()
+                                    .merge(&scan);
+                                if candidate.apps_inventory.as_ref() != Some(&merged)
+                                    && scan.supported
+                                {
+                                    candidate.apps_inventory = Some(merged);
+                                    if r.vault.as_ref().is_some_and(|v| v.save(&candidate).is_ok())
+                                    {
+                                        r.state = candidate;
+                                    }
+                                }
+                                r.inventory = scan.apps;
+                                ui.set_apps_note(txt(if !scan.supported {
+                                    "Инвентаризация доступна на Windows"
+                                } else if !scan.complete {
+                                    "Часть реестра недоступна"
+                                } else {
+                                    "Сканирование завершено"
+                                }));
+                                render_apps(&ui, &r);
+                            }
+                            Event::History(rows) => {
+                                ui.set_entries(ModelRc::new(VecModel::from(
+                                    rows.iter()
+                                        .map(|v| EventRow {
+                                            timestamp: txt(&v.timestamp),
+                                            action: txt(&v.action),
+                                            outcome: txt(&v.outcome),
+                                        })
+                                        .collect::<Vec<_>>(),
+                                )));
+                                ui.set_status(txt("Журнал загружен"));
+                            }
+                            Event::Diagnostic(path) => {
+                                ui.set_report_path(txt(&path));
+                                ui.set_status(txt("Диагностический отчёт сохранён"));
+                            }
+                            Event::AutoSelected(g, _n, reason) => {
+                                ui.set_status(txt(format!(
+                                    "Автоматически переключён {g}: {reason}"
+                                )));
+                            }
+                            Event::BackgroundProbe(g, s) => {
+                                let mut r = r.borrow_mut();
+                                r.results.insert(g, s);
+                                render(&ui, &r.state, &r.results);
+                            }
+                            Event::Fetched(remote, id) => {
+                                let mut r = r.borrow_mut();
+                                if let Some(id) = id {
+                                    let mut candidate = r.state.clone();
+                                    let now = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .map(|d| d.as_secs_f64())
+                                        .unwrap_or(0.);
+                                    match candidate.refresh_remote(&id, remote, now).and_then(
+                                        |_| {
+                                            r.vault
+                                                .as_ref()
+                                                .ok_or(smartroute_native::Error::Access)?
+                                                .save(&candidate)
+                                        },
+                                    ) {
+                                        Ok(()) => {
+                                            r.state = candidate;
+                                            render(&ui, &r.state, &r.results);
+                                            ui.set_status(txt("Подписка обновлена"));
+                                        }
+                                        Err(e) => ui.set_status(error(e)),
+                                    }
+                                } else {
+                                    let report = &remote.import.report;
+                                    ui.set_status(txt(format!(
+                                        "Принято: {}; отклонено: {}; дубликаты: {}",
+                                        report.accepted, report.rejected, report.duplicates
+                                    )));
+                                    ui.set_import_ready(
+                                        report.accepted > 0
+                                            && report.rejected == 0
+                                            && ui.get_links().as_str().trim() == remote.url,
+                                    );
+                                    r.preview = None;
+                                    r.remote = Some(remote);
+                                }
+                            }
+                            Event::Running(running, s) => {
+                                ui.set_running(running);
+                                ui.set_status(txt(s));
+                            }
+                            Event::Stopped => {
+                                ui.set_running(false);
+                                ui.set_tun_active(false);
+                                ui.set_status(txt("Собственные ядра остановлены"));
+                            }
+                            Event::TunPrepared(s) => {
+                                ui.set_running(false);
+                                ui.set_tun_pending(true);
+                                ui.set_readiness(txt(s));
+                                ui.set_status(txt("Требуется подтверждение маршрутов"));
+                            }
+                            Event::TunCancelled => {
+                                ui.set_tun_pending(false);
+                                ui.set_status(txt("Запуск TUN отменён"));
+                            }
+                            Event::TunRunning(s, _routes) => {
+                                ui.set_running(true);
+                                ui.set_tun_active(true);
+                                ui.set_tun_pending(false);
+                                ui.set_status(txt(s));
+                            }
+                            Event::TunStopped(s) => {
+                                ui.set_running(false);
+                                ui.set_tun_active(false);
+                                ui.set_tun_pending(false);
+                                ui.set_status(txt(s));
+                            }
+                            Event::Readiness(s) => {
+                                ui.set_readiness(txt(s));
+                                ui.set_status(txt("Проверка Windows выполнена"));
+                            }
+                            Event::Failed(e) => ui.set_status(error(e)),
+                            Event::Probe(g, s) => {
+                                let mut r = r.borrow_mut();
+                                r.results.insert(g, s);
+                                render(&ui, &r.state, &r.results)
+                            }
+                            Event::Selected(g, _n) => {
+                                let mut r = r.borrow_mut();
+                                r.results.remove(&g);
+                                ui.set_status(txt("Маршрут переключён ядром"));
+                                render(&ui, &r.state, &r.results)
+                            }
+                        }
+                    }
+                }
+            },
+        );
     }
     if smoke {
         slint::Timer::single_shot(Duration::from_millis(250), || {
@@ -871,58 +1176,79 @@ Event::BackgroundProbe(g,s)=>{let mut r=r.borrow_mut();r.results.insert(g,s);ren
         });
     }
     ui.run()?;
-    if let Some((tx, handle)) = shutdown {
-        let _ = tx.send(Command::Shutdown);
-        let _ = handle.join();
+    if !retired.get() {
+        if let Some(c) = close_client {
+            let _ = c.send(ipc::Request::Close);
+        }
     }
     Ok(())
 }
+fn runtime(state: State, vault: Option<ipc::Client>) -> Runtime {
+    Runtime {
+        state,
+        vault,
+        preview: None,
+        results: Default::default(),
+        remote: None,
+        inventory: vec![],
+        pending_direct: None,
+    }
+}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // CI smoke never opens or creates a portable data directory.
-    let smoke = std::env::args_os()
-        .skip(1)
-        .eq([std::ffi::OsString::from("--ui-smoke")]);
-    if smoke {
-        return app(
-            Runtime {
-                state: State::initial(),
-                vault: None,
-                preview: None,
-                data: None,
-                results: Default::default(),
-                remote: None,
-                inventory: vec![],
-                pending_direct: None,
-            },
-            "Проверка окна",
-            true,
-        );
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args == ["--ui-smoke"] {
+        return app(runtime(State::initial(), None), "Проверка окна", true, None);
     }
     let exe = std::env::current_exe()?;
+    if args == ["--owner-smoke"] {
+        return owner::smoke(&exe).map_err(Into::into);
+    }
+    if args == ["--owned-peer-test"] {
+        let c = ipc::ChildConnection::connect()?;
+        c.ready()?;
+        c.shown()?;
+        loop {
+            match c.events.recv_timeout(Duration::from_secs(30)) {
+                Ok(Event::Retire | Event::OwnerGone) | Err(_) => return Ok(()),
+                Ok(Event::Freeze(n)) => {
+                    c.client.send(ipc::Request::Quiesced(n))?;
+                }
+                _ => (),
+            }
+        }
+    }
+    if args == ["--owned-ui"] {
+        let connection = ipc::ChildConnection::connect()?;
+        return app(
+            runtime(
+                connection.hello.state.clone(),
+                Some(connection.client.clone()),
+            ),
+            &connection.hello.status.clone(),
+            false,
+            Some(connection),
+        );
+    }
     let data = exe
         .parent()
         .ok_or("Missing application directory")?
         .join("data");
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let restart = args.len() == 2 && args[0] == "--elevated-user";
+    let auto_connect =
+        args.len() == 3 && args[0] == "--elevated-user" && args[2] == "--connect-tun";
+    let restart = (args.len() == 2 && args[0] == "--elevated-user") || auto_connect;
+    if !args.is_empty() && !restart {
+        return Err("Unsupported invocation".into());
+    }
     if restart
         && args[1]
             .to_str()
             .is_none_or(|sid| smartroute_native::elevation::verify_elevated_user(sid).is_err())
     {
         return app(
-            Runtime {
-                state: State::initial(),
-                vault: None,
-                preview: None,
-                data: None,
-                results: Default::default(),
-                remote: None,
-                inventory: vec![],
-                pending_direct: None,
-            },
+            runtime(State::initial(), None),
             "Повышение прав отклонено: должна быть та же учётная запись Windows",
             false,
+            None,
         );
     }
     let mut opened = Vault::open(&data);
@@ -935,25 +1261,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             opened = Vault::open(&data);
         }
     }
-    let (state, vault, status) = match opened {
+    match opened {
         Ok(v) => match v.load() {
-            Ok(s) => (s, Some(v), "Локальные данные загружены".to_owned()),
-            Err(e) => (State::initial(), None, error(e).to_string()),
+            Ok(state) => owner::run(
+                exe,
+                data,
+                v,
+                state,
+                if auto_connect {
+                    "Проверка TUN после повышения прав".into()
+                } else {
+                    "Локальные данные загружены".into()
+                },
+                auto_connect,
+            )
+            .map_err(Into::into),
+            Err(e) => app(runtime(State::initial(), None), &error(e), false, None),
         },
-        Err(e) => (State::initial(), None, error(e).to_string()),
-    };
-    app(
-        Runtime {
-            state,
-            data: vault.as_ref().map(|_| data),
-            vault,
-            preview: None,
-            results: Default::default(),
-            remote: None,
-            inventory: vec![],
-            pending_direct: None,
-        },
-        &status,
-        false,
-    )
+        Err(e) => app(runtime(State::initial(), None), &error(e), false, None),
+    }
 }

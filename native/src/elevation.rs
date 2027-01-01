@@ -145,7 +145,7 @@ mod native {
             Err(Error::Access)
         }
     }
-    pub fn request() -> Result<()> {
+    pub fn request_impl(connect: bool) -> Result<()> {
         if elevated()? {
             return Err(Error::Conflict);
         }
@@ -154,7 +154,10 @@ mod native {
         let _guard = crate::safe_fs::DirectoryLock::open(parent)?;
         let _file = crate::safe_fs::lock_file(&exe)?;
         let sid = sid()?;
-        let args = ws(&format!("--elevated-user {sid}"));
+        let args = ws(&format!(
+            "--elevated-user {sid}{}",
+            if connect { " --connect-tun" } else { "" }
+        ));
         let result = unsafe {
             ShellExecuteW(
                 ptr::null_mut(),
@@ -172,7 +175,19 @@ mod native {
     }
 }
 #[cfg(windows)]
-pub use native::{create_private, elevated, request, sid};
+pub use native::{create_private, elevated, sid};
+#[cfg(windows)]
+pub fn request() -> Result<()> {
+    native::request_impl(false)
+}
+#[cfg(windows)]
+pub fn request_for_tun() -> Result<()> {
+    native::request_impl(true)
+}
+#[cfg(not(windows))]
+pub fn request_for_tun() -> Result<()> {
+    Err(Error::Platform)
+}
 #[cfg(not(windows))]
 pub fn sid() -> Result<String> {
     Err(Error::Platform)

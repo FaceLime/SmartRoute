@@ -149,6 +149,9 @@ fn crypt(data: &[u8], decrypt: bool) -> Result<Vec<u8>> {
 fn crypt(_: &[u8], _: bool) -> Result<Vec<u8>> {
     Err(Error::Platform)
 }
+pub(crate) fn crypt_local(data: &[u8], decrypt: bool) -> Result<Vec<u8>> {
+    crypt(data, decrypt)
+}
 fn wipe(bytes: &mut [u8]) {
     for b in bytes {
         unsafe { std::ptr::write_volatile(b, 0) }
@@ -354,6 +357,7 @@ mod tests {
                 state.native_tun = Some(crate::state::TunPreferences {
                     quad9: true,
                     hybrid: false,
+                    auto_recover: true,
                 });
                 vault.save(&state)?;
                 Ok::<_, Error>(vault.load()?.native_tun.unwrap().quad9)

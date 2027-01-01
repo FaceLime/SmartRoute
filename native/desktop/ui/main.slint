@@ -1,5 +1,5 @@
 import { Button, ScrollView, TextEdit, LineEdit, ComboBox, CheckBox, SpinBox } from "std-widgets.slint";
-export struct SubscriptionRow { id: string, name: string, nodes: int, remote: bool, expiry: string }
+export struct SubscriptionRow { id: string, name: string, nodes: int, remote: bool, expiry: string, auto-refresh: bool }
 export struct NodeRow { name: string, protocol: string, backend: string, state: string }
 export struct AppRow { id: string, name: string, state: string, options: [string], selected-index: int, available: bool }
 export struct EventRow { timestamp: string, action: string, outcome: string }
@@ -17,12 +17,15 @@ component Metric inherits Rectangle {
 }
 export component AppWindow inherits Window {
     title: "SmartRoute · Rust / разработка";
+    icon: @image-url("SmartRoute.png");
     preferred-width: 1120px; preferred-height: 760px; min-width: 740px; min-height: 520px;
     background: #0c121d; default-font-family: "Segoe UI"; default-font-size: 14px;
+    in property <bool> core-checked; in property <bool> mihomo-installed; in property <bool> xray-installed;
     in property <int> subscriptions; in property <int> count-nodes; in property <int> mihomo; in property <int> xray; in property <int> count-groups;
     in property <[SubscriptionRow]> subs;
     in-out property <bool> remote-mode: false;
     in property <[NodeRow]> nodes; in property <[GroupRow]> groups;
+    in-out property <bool> auto-recover:true;
     in-out property <bool> quad9: false; in-out property <bool> hybrid: true; in property <bool> tun-active: false; in property <bool> tun-pending: false;
     in property <bool> admin: false; callback elevate();
     in property <bool> busy: false; in property <bool> running: false; in property <string> readiness: "";
@@ -31,6 +34,8 @@ export component AppWindow inherits Window {
     in property <[AppRow]> apps; in property <[EventRow]> entries; in property <string> apps-note; in property <bool> app-confirm; in property <string> report-path; in-out property <string> history-path;
     in-out property <bool> auto-check; in-out property <int> active-secs; in-out property <int> reserve-secs; in-out property <int> timeout-secs; in-out property <int> cooldown-secs; in-out property <int> error-limit; in-out property <int> success-limit;
     in property <[RuleRow]> rules; in-out property <string> rule-kind: "DOMAIN-SUFFIX"; in-out property <string> rule-value; in-out property <string> rule-group: "default"; in-out property <bool> direct-rule: false;
+    in property <bool> update-busy; in property <string> update-offer; in property <string> update-notes; in property <string> update-status; callback check-update(); callback apply-update(string,int);
+    callback auto-refresh(string,bool);
     callback save-settings(); callback save-tun-options(); callback edit-group(string,int,string,bool,bool); callback add-rule(string,string,string,bool); callback remove-rule(string);
     callback scan-apps(); callback choose-app(string,int); callback confirm-app(bool); callback history(); callback export-diagnostics(); callback import-history(string); callback recover(); callback check-all();
     callback prepare-tun(); callback confirm-tun(); callback cancel-tun();
@@ -64,10 +69,15 @@ export component AppWindow inherits Window {
             }
             if root.page == 0 : VerticalLayout { spacing: 12px;
                 HorizontalLayout { spacing: 8px; Metric { caption: "Подписки"; value: root.subscriptions; } Metric { caption: "Узлы"; value: root.count-nodes; } Metric { caption: "Группы"; value: root.count-groups; } }
-                HorizontalLayout { spacing: 8px; Metric { caption: "Mihomo"; value: root.mihomo; } Metric { caption: "Xray"; value: root.xray; } }
+                HorizontalLayout { spacing: 8px; Metric { caption: "Mihomo · узлы"; value: root.mihomo; } Metric { caption: "Xray · узлы"; value: root.xray; } }
                 if root.subscriptions == 0 : Button { text: "Добавить подписку"; primary: true; clicked => { root.page = 1; } }
-                HorizontalLayout { spacing: 8px; Button { text: "Установить Mihomo"; enabled: root.ready && !root.busy && !root.running && !root.tun-pending; clicked => { root.install-core(false); } } Button { text: "Установить Xray"; enabled: root.ready && !root.busy && !root.running && !root.tun-pending; clicked => { root.install-core(true); } } Button { text: root.running ? "Остановить ядро" : "Запустить изолированно"; enabled: root.ready && !root.busy && !root.tun-pending; primary: true; clicked => { root.toggle-core(); } } }
-                HorizontalLayout { spacing: 8px; CheckBox { text: "Xray в TUN"; checked <=> root.hybrid; toggled => {root.save-tun-options();} enabled: !root.busy && !root.running && !root.tun-pending; } CheckBox { text: "Quad9 DoH"; checked <=> root.quad9; toggled => {root.save-tun-options();} enabled: !root.busy && !root.running && !root.tun-pending; } Button { text: root.admin ? "Администратор ✓" : "Повысить права"; enabled: root.ready && !root.admin && !root.busy && !root.running && !root.tun-pending; clicked => { root.elevate(); } } Button { text: "Проверить Windows"; enabled: root.ready && !root.busy && !root.running && !root.tun-pending; clicked => { root.check-windows(); } } Button { text: "Подключить TUN / DNS"; primary: true; enabled: root.ready && !root.busy && !root.tun-active && !root.tun-pending; clicked => { root.prepare-tun(); } } }
+                Rectangle { height: 76px; background: #141f2e; border-radius: 9px;
+                    VerticalLayout { padding: 8px; spacing: 6px;
+                        Text {text:root.tun-active ? "Подключено" : "Системное подключение"; color: root.tun-active ? #84e2c1 : #edf5fd; font-size: 15px; }
+                        Button { text: root.tun-active ? "Отключить TUN / DNS" : "Подключить TUN / DNS"; primary: true; enabled: root.ready && !root.busy && !root.tun-pending; clicked => {if root.tun-active {root.toggle-core();}else{root.prepare-tun();}} }
+                    }
+                }
+                HorizontalLayout {spacing:8px; Text {text:root.core-checked ? (root.mihomo-installed ? "Mihomo ✓" : "Mihomo не установлен") : "Mihomo: проверяется"; color:root.mihomo-installed ? #84e2c1 : #a4b7ca;} Text {text:root.core-checked ? (root.xray-installed ? "Xray ✓" : "Xray не установлен") : "Xray: проверяется";color:root.xray-installed ? #84e2c1 : #a4b7ca;} Button {text:"Настройки ядра";clicked=>{root.page=7;}} }
                 if root.tun-pending : HorizontalLayout { spacing: 8px; Button { text: "Принять предупреждения и включить"; primary: true; enabled: !root.busy; clicked => { root.confirm-tun(); } } Button { text: "Отмена"; enabled: !root.busy; clicked => { root.cancel-tun(); } } }
                 ScrollView { vertical-stretch: 1; Text { text: root.readiness; color: #a4b7ca; wrap: word-wrap; } }
                 Rectangle { vertical-stretch: 1; }
@@ -79,7 +89,7 @@ export component AppWindow inherits Window {
                 TextEdit { text <=> root.links; enabled: root.ready; min-height: 120px; preferred-height: 140px; }
                 Text { text: "Неподдерживаемые параметры не удаляются. Если есть отклонённые записи, импорт не сохранится."; color: #a4b7ca; wrap: word-wrap; font-size: 12px; }
                 HorizontalLayout { spacing: 8px; Button { text: "Проверить"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending && root.links != ""; clicked => { if root.remote-mode { root.fetch-subscription(root.links); } else { root.preview-import(root.links); } } } Button { text: "Сохранить"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending && root.import-ready && root.links != ""; primary: true; clicked => { root.save-import(root.subscription-name,root.links); } } }
-                ScrollView { vertical-stretch: 1; VerticalLayout { spacing: 5px; alignment: start; for s in root.subs : Rectangle { height: 48px; background: #141f2e; border-radius: 6px; HorizontalLayout { padding: 6px; spacing: 6px; Text { text: s.name; color: #edf5fd; overflow: elide; horizontal-stretch: 1; } Text { text: s.nodes + " узл."; color: #84e2c1; } Button { text: "Обновить"; enabled: s.remote && !root.busy && !root.running && !root.tun-pending; clicked => { root.refresh-subscription(s.id); } } Button { text: "Удалить"; enabled: !root.busy && !root.running && !root.tun-pending; clicked => { root.remove-subscription(s.id); } } } } } }
+                ScrollView { vertical-stretch: 1; VerticalLayout { spacing: 5px; alignment: start; for s in root.subs : Rectangle { height: 48px; background: #141f2e; border-radius: 6px; HorizontalLayout { padding: 6px; spacing: 6px; Text { text: s.name; color: #edf5fd; overflow: elide; horizontal-stretch: 1; } Text { text: s.nodes + " узл."; color: #84e2c1; } CheckBox {text:"Авто";checked:s.auto-refresh;enabled:s.remote && root.ready && !root.busy && !root.tun-pending;toggled=>{root.auto-refresh(s.id,self.checked);}} Button { text: "Обновить"; enabled: s.remote && !root.busy && !root.running && !root.tun-pending; clicked => { root.refresh-subscription(s.id); } } Button { text: "Удалить"; enabled: !root.busy && !root.running && !root.tun-pending; clicked => { root.remove-subscription(s.id); } } } } } }
             }
             if root.page == 2 : ScrollView { vertical-stretch: 1;
                 VerticalLayout { spacing: 6px; alignment: start; padding-right: 7px;
@@ -110,13 +120,13 @@ export component AppWindow inherits Window {
             if root.page == 5 : VerticalLayout { spacing: 8px;
                 HorizontalLayout { Button { text: "Обновить список"; enabled: root.ready && !root.busy; clicked => { root.scan-apps(); } } Text { text: root.apps-note; color: #a4b7ca; }}
                 if root.app-confirm : HorizontalLayout { Button {text: "Подтвердить DIRECT"; clicked => {root.confirm-app(true);} } Button {text: "Отмена"; clicked => {root.confirm-app(false);} } }
-                Text { text: "Новые приложения видны после сканирования. Изменения правил приложений сохраняются при остановленном ядре."; color: #a4b7ca; wrap: word-wrap; }
+                Text { text: "Новые приложения видны после сканирования. Правила новых приложений можно сохранить в черновике без остановки VPN; они применятся при следующем подключении."; color: #a4b7ca; wrap: word-wrap; }
                 ScrollView { vertical-stretch: 1; VerticalLayout { spacing: 6px; alignment: start;
                     for a in root.apps : Rectangle { height: 56px; background: #141f2e; border-radius: 6px;
                         HorizontalLayout { padding: 6px; spacing: 8px;
                             VerticalLayout { Text { text: a.name; color: #edf5fd; overflow: elide; } Text { text: a.state; color: #a4b7ca; font-size: 11px; } }
-                            ComboBox { width: 220px; model: a.options; current-index: a.selected-index; enabled: root.ready && a.available && !root.busy && !root.running && !root.tun-pending; selected => {root.choose-app(a.id,self.current-index);} }
-                            Button { text: "Сбросить"; enabled: root.ready && !root.running && !root.busy && !root.tun-pending; clicked => {root.choose-app(a.id,0);} }
+                            ComboBox { width: 220px; model: a.options; current-index: a.selected-index; enabled: root.ready && a.available && !root.busy && !root.tun-pending; selected => {root.choose-app(a.id,self.current-index);} }
+                            Button { text: "Сбросить"; enabled: root.ready && !root.busy && !root.tun-pending; clicked => {root.choose-app(a.id,0);} }
                         }
                     }
                 }}
@@ -130,6 +140,15 @@ export component AppWindow inherits Window {
             }
             if root.page == 7 : ScrollView { vertical-stretch: 1;
                 VerticalLayout { alignment:start; spacing: 9px;
+                    Text {text:"Ядра и системное подключение";color:#edf5fd;font-size:18px;}
+                    HorizontalLayout {spacing:8px;Button {text:root.mihomo-installed ? "Mihomo ✓" : "Установить Mihomo";enabled:root.ready && !root.mihomo-installed && !root.running && !root.busy && !root.tun-pending;clicked=>{root.install-core(false);}} Button {text:root.xray-installed ? "Xray ✓" : "Установить Xray";enabled:root.ready && !root.xray-installed && !root.running && !root.busy && !root.tun-pending;clicked=>{root.install-core(true);}} Button {text:root.running ? "Остановить ядро" : "Запустить изолированно";enabled:root.ready && !root.busy && !root.tun-pending;clicked=>{root.toggle-core();}}}
+                    HorizontalLayout {spacing:8px;CheckBox {text:"Xray в TUN";checked <=> root.hybrid;enabled:root.ready && !root.busy && !root.running && !root.tun-pending;toggled=>{root.save-tun-options();}} CheckBox {text:"Quad9 DoH";checked <=> root.quad9;enabled:root.ready && !root.busy && !root.running && !root.tun-pending;toggled=>{root.save-tun-options();}} Button {text:root.admin ? "Администратор ✓" : "Повысить права";enabled:root.ready && !root.admin && !root.busy && !root.running && !root.tun-pending;clicked=>{root.elevate();}} Button {text:"Проверить Windows";enabled:root.ready && !root.running && !root.busy && !root.tun-pending;clicked=>{root.check-windows();root.page=0;}} }
+                    Text { text: "Обновление интерфейса"; color: #edf5fd; font-size: 18px; }
+                    Text { text: "Совместимые обновления интерфейса устанавливаются отдельно от владельца сессии и сетевых ядер. Новая версия владельца или ядер требует отдельного перезапуска."; color:#a4b7ca; wrap:word-wrap; }
+                    HorizontalLayout { Button {text:"Проверить обновления";enabled:root.ready && !root.update-busy;clicked => {root.check-update();}} source-box := ComboBox {model:["GitHub (официальный)","Авто + gh-proxy","gh-proxy.com"];current-index:0;} Button {text:"Установить "+root.update-offer;enabled:root.ready && !root.busy && !root.tun-pending && !root.update-busy && root.update-offer!="";clicked=>{root.apply-update(root.update-offer,source-box.current-index);}} }
+                    Text {text:root.update-status;color:#84e2c1;wrap:word-wrap;}
+                    Text {text:root.update-notes;color:#a4b7ca;wrap:word-wrap;}
+                    CheckBox {text:"Восстанавливать TUN при безопасном сетевом сбое";checked <=> root.auto-recover;enabled:root.ready && !root.running && !root.busy && !root.tun-pending;toggled=>{root.save-tun-options();}}
                     Text { text: "Автоматические проверки"; color: #edf5fd; font-size: 18px; }
                     CheckBox { text: "Автоматически подбирать проверенный маршрут"; checked <=> root.auto-check; }
                     HorizontalLayout { Text {text:"Активный маршрут (сек.)";color:#a4b7ca;} SpinBox { value <=> root.active-secs; minimum: 15; maximum: 3600; } }

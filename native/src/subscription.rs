@@ -738,7 +738,7 @@ fn uri(line: &str) -> Result<Node> {
     let label = dec(u.fragment().unwrap_or(""), false)?;
     finish(x, &label)
 }
-#[derive(Default, Serialize, Debug, PartialEq, Eq)]
+#[derive(Default, Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
 pub struct Report {
     pub format: String,
     pub total: usize,
@@ -753,6 +753,7 @@ pub struct Report {
     pub unsupported_fields: BTreeMap<String, usize>,
     pub hidden_fields: usize,
 }
+#[derive(Serialize, serde::Deserialize)]
 pub struct Import {
     pub nodes: Vec<Node>,
     pub report: Report,
@@ -1854,6 +1855,7 @@ fn xray_document(v: &Value, remarks: &str) -> Result<Node> {
 }
 
 /// Private subscription response. The URL and body never appear in diagnostics.
+#[derive(Serialize, serde::Deserialize)]
 pub struct RemoteImport {
     pub url: String,
     pub import: Import,

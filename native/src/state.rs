@@ -150,12 +150,18 @@ pub struct Rule {
 pub struct TunPreferences {
     pub quad9: bool,
     pub hybrid: bool,
+    #[serde(default = "default_recovery")]
+    pub auto_recover: bool,
+}
+fn default_recovery() -> bool {
+    true
 }
 impl Default for TunPreferences {
     fn default() -> Self {
         Self {
             quad9: false,
             hybrid: true,
+            auto_recover: true,
         }
     }
 }

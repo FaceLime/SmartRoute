@@ -4,7 +4,7 @@ pub mod state;
 pub mod subscription;
 pub mod vault;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Error {
     Invalid,
     Unsupported,
@@ -58,3 +58,5 @@ pub mod elevation;
 pub mod history;
 
 pub mod apps;
+
+pub mod update;

@@ -16,8 +16,10 @@ use std::{
     thread,
     time::Duration,
 };
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Command {
     Install(bool),
+    CheckCores,
     FetchSubscription(String, Option<String>),
     Start(State),
     PrepareTun(State, bool, bool),
@@ -35,7 +37,17 @@ pub enum Command {
     Probe(String, String, u32),
     Shutdown,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Event {
+    StateReplaced(State, u64, String),
+    CoreAvailability(bool, bool),
+    ScanStarted,
+    UpdateOffer(String, String),
+    UpdateStatus(String),
+    Freeze(String),
+    Resume,
+    Retire,
+    OwnerGone,
     Done(String),
     Inventory(Inventory),
     History(Vec<smartroute_native::history::Entry>),
@@ -71,13 +83,19 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
         let mut batch = std::collections::VecDeque::<(String, String, u32)>::new();
 
         let mut prepared: Option<PreparedTun> = None;
+        let mut last_recovery: Option<std::time::Instant> = None;
+        let mut recovery: Option<(
+            State,
+            std::collections::BTreeMap<String, String>,
+            std::time::Instant,
+        )> = None;
         let mut measured =
             std::collections::BTreeMap::<(String, String), (Probe, std::time::Instant)>::new();
         let start_system = |plan: AuthorizedTun| -> smartroute_native::Result<CoreSession> {
             let store = CoreStore::open(&data)?;
-            let m = store.verified(CoreKind::Mihomo)?;
+            let m = ensure_core(&store, CoreKind::Mihomo)?;
             let x = if plan.requires_xray() {
-                Some(store.verified(CoreKind::Xray)?)
+                Some(ensure_core(&store, CoreKind::Xray)?)
             } else {
                 None
             };
@@ -95,18 +113,105 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                     if let Some(s) = session.as_mut() {
                         let running = s.running();
                         let system = s.system_active();
-                        if !running
-                            || system
-                                && s.system_observation() != windows_network::Observation::Ready
+                        let observation = if running && system {
+                            s.system_observation()
+                        } else {
+                            windows_network::Observation::AdapterMissing
+                        };
+                        if !running || system && observation != windows_network::Observation::Ready
                         {
+                            let expected: std::collections::BTreeMap<_, _> =
+                                s.selected_routes().into_iter().collect();
                             let restored = session.take().unwrap().stop();
-                            let msg = if restored.is_ok() {
+                            let can_recover = last_recovery
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(120))
+                                && system
+                                && restored.is_ok()
+                                && active_state
+                                    .as_ref()
+                                    .is_some_and(|s| s.native_tun.unwrap_or_default().auto_recover)
+                                && matches!(
+                                    observation,
+                                    windows_network::Observation::AdapterMissing
+                                        | windows_network::Observation::Ipv4Capture
+                                        | windows_network::Observation::Ipv6Capture
+                                        | windows_network::Observation::Dns
+                                );
+                            if can_recover {
+                                let mut state = active_state.as_ref().unwrap().clone();
+                                for (g, n) in &expected {
+                                    if let Some(group) = state.groups.get_mut(g) {
+                                        group.selected = n.clone();
+                                        if group.mode == smartroute_native::state::Mode::Fixed {
+                                            group.pin = n.clone();
+                                        }
+                                    }
+                                }
+                                recovery = Some((
+                                    state,
+                                    expected,
+                                    std::time::Instant::now() + Duration::from_secs(3),
+                                ));
+                            }
+                            let msg = if can_recover {
+                                "TUN остановлен после сбоя; исходная сеть подтверждена, выполняется одна повторная проверка"
+                            } else if restored.is_ok() {
                                 "Ядро остановлено, восстановление сети подтверждено"
                             } else {
                                 "Ядро остановлено, восстановление сети не подтверждено"
                             };
                             if event_tx.send(Event::TunStopped(msg.into())).is_err() {
                                 break;
+                            }
+                        }
+                    }
+                    if recovery
+                        .as_ref()
+                        .is_some_and(|(_, _, due)| std::time::Instant::now() >= *due)
+                    {
+                        let (state, expected, _) = recovery.take().unwrap();
+                        last_recovery = Some(std::time::Instant::now());
+                        let prefs = state.native_tun.unwrap_or_default();
+                        let result = PreparedTun::prepare(
+                            &state,
+                            if prefs.quad9 {
+                                Dns::Quad9
+                            } else {
+                                Dns::Cloudflare
+                            },
+                            prefs.hybrid,
+                            |g, n| {
+                                measured.get(&(g.to_string(), n.to_string())).is_some_and(
+                                    |(p, ts)| {
+                                        ts.elapsed() < Duration::from_secs(300)
+                                            && p.evidence().service_status
+                                                == ServiceStatus::ExpectedResponse
+                                    },
+                                )
+                            },
+                        )
+                        .and_then(|p| {
+                            // Previous consent applies only to exactly the same per-group
+                            // routes and no new OS warnings. Never silently choose DIRECT.
+                            if p.summary().warnings != 0 || p.planned_routes() != expected {
+                                return Err(Error::Conflict);
+                            }
+                            p.confirm(false, true, false)
+                        })
+                        .and_then(start_system);
+                        match result {
+                            Ok(s) => {
+                                let routes = s.selected_routes();
+                                active_state = Some(state);
+                                session = Some(s);
+                                scheduler = Scheduler::default();
+                                let _ = event_tx.send(Event::TunRunning(
+                                    "TUN автоматически восстановлен; маршруты не изменены".into(),
+                                    routes,
+                                ));
+                            }
+                            Err(_) => {
+                                let _=event_tx.send(Event::TunStopped("Автоматическое восстановление не подтверждено; проверьте сеть и подключитесь явно".into()));
                             }
                         }
                     }
@@ -146,6 +251,8 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                 Command::Stop | Command::Start(_) | Command::PrepareTun(..) | Command::Shutdown
             ) {
                 batch.clear();
+                recovery = None;
+                last_recovery = None;
             }
             let action = match &cmd {
                 Command::Install(_) => Some(Action::CoreInstall),
@@ -161,6 +268,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                 _ => None,
             };
             let event = match cmd {
+                Command::CheckCores => core_availability(&data),
                 Command::History => match history
                     .as_ref()
                     .ok_or(Error::Access)
@@ -172,7 +280,7 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                 Command::ScanApps => {
                     scan_at = std::time::Instant::now();
                     scan_async(&event_tx, &scanning);
-                    Event::Done("Сканирование приложений запущено".into())
+                    Event::ScanStarted
                 }
                 Command::ExportDiagnostics => {
                     let snapshot = if session.is_none() {
@@ -234,14 +342,17 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                         match CoreStore::open(&data).and_then(|store| {
                             store.install(if x { CoreKind::Xray } else { CoreKind::Mihomo })
                         }) {
-                            Ok(_) => Event::Done(
-                                if x {
-                                    "Xray установлен и проверен"
-                                } else {
-                                    "Mihomo установлен и проверен"
-                                }
-                                .into(),
-                            ),
+                            Ok(_) => {
+                                let _ = event_tx.send(core_availability(&data));
+                                Event::Done(
+                                    if x {
+                                        "Xray установлен и проверен"
+                                    } else {
+                                        "Mihomo установлен и проверен"
+                                    }
+                                    .into(),
+                                )
+                            }
                             Err(e) => Event::Failed(e),
                         }
                     }
@@ -252,10 +363,10 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                     } else {
                         let result = (|| {
                             let store = CoreStore::open(&data)?;
-                            let m = store.verified(CoreKind::Mihomo)?;
+                            let m = ensure_core(&store, CoreKind::Mihomo)?;
                             let x = if state.all_nodes().iter().any(|n| !n.excluded && n.is_xray())
                             {
-                                Some(store.verified(CoreKind::Xray)?)
+                                Some(ensure_core(&store, CoreKind::Xray)?)
                             } else {
                                 None
                             };
@@ -310,6 +421,13 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                                         Ok(s) => {
                                             let routes = s.selected_routes();
                                             active_state = pending_state.take();
+                                            if let Some(state) = active_state.as_mut() {
+                                                for (g, n) in &routes {
+                                                    if let Some(group) = state.groups.get_mut(g) {
+                                                        group.selected = n.clone();
+                                                    }
+                                                }
+                                            }
                                             session = Some(s);
                                             scheduler = Scheduler::default();
                                             Event::TunRunning("TUN включён, системные маршруты и DNS подтверждены".into(),routes)
@@ -334,6 +452,13 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
                     Ok(s) => {
                         let routes = s.selected_routes();
                         active_state = pending_state.take();
+                        if let Some(state) = active_state.as_mut() {
+                            for (g, n) in &routes {
+                                if let Some(group) = state.groups.get_mut(g) {
+                                    group.selected = n.clone();
+                                }
+                            }
+                        }
                         session = Some(s);
                         scheduler = Scheduler::default();
                         Event::TunRunning(
@@ -490,6 +615,26 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>, thread::JoinHa
     (cmd_tx, event_rx, handle)
 }
 
+fn ensure_core(
+    store: &CoreStore,
+    kind: CoreKind,
+) -> smartroute_native::Result<smartroute_native::runtime::VerifiedCore> {
+    match store.verified(kind) {
+        Ok(c) => Ok(c),
+        Err(Error::Missing | Error::Insecure) => store.install(kind),
+        Err(e) => Err(e),
+    }
+}
+fn core_availability(data: &std::path::Path) -> Event {
+    if let Ok(store) = CoreStore::open(data) {
+        Event::CoreAvailability(
+            store.verified(CoreKind::Mihomo).is_ok(),
+            store.verified(CoreKind::Xray).is_ok(),
+        )
+    } else {
+        Event::CoreAvailability(false, false)
+    }
+}
 fn scan_async(tx: &Sender<Event>, running: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
     use std::sync::atomic::Ordering;
     if running.swap(true, Ordering::AcqRel) {
