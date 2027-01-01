@@ -57,6 +57,7 @@ jobs:
           py -3.12 tests/get_windows_test_cores.py "$env:RUNNER_TEMP\sr-native-test"
           $env:SMARTROUTE_TEST_CORE = "$env:RUNNER_TEMP\sr-native-test\mihomo.exe"
           $env:SMARTROUTE_TEST_XRAY = "$env:RUNNER_TEMP\sr-native-test\xray.exe"
+          $env:SMARTROUTE_TEST_ARCHIVES = "$env:RUNNER_TEMP\sr-native-test"
           cargo test --locked --all-targets
           cargo run --locked -- --initial-summary
       - name: Build native desktop

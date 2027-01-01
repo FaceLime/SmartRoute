@@ -1,4 +1,5 @@
-//! Isolated core lifecycle. This module has NO TUN or DNS enable endpoint.
+//! Owned core lifecycle. System TUN is separately gated by an explicit reviewed
+//! Windows snapshot, encrypted node profile, authenticated controller and rollback marker.
 //! Process and configs are private to a newly created portable runtime folder.
 use crate::{
     config::{Compiled, Ports},
@@ -53,6 +54,9 @@ impl VerifiedCore {
             _dir: dir,
             _file: f,
         })
+    }
+    pub(crate) fn path_for_guard(&self) -> Result<String> {
+        self.path.to_str().map(str::to_owned).ok_or(Error::Invalid)
     }
     fn recheck(&self) -> Result<()> {
         Self::from_verified_digest(&self.path, &self.digest).map(|_| ())
@@ -302,6 +306,13 @@ fn socks_auth(port: u16, secret: &str) -> Result<()> {
     Ok(())
 }
 /// A session is an owned process set. No attaching to arbitrary running processes.
+struct SystemRun {
+    before: crate::windows_network::Snapshot,
+    device: String,
+    allow_new_local_dns: bool,
+    marker: PathBuf,
+    marker_data: Vec<u8>,
+}
 pub struct CoreSession {
     mihomo: OwnedChild,
     xray: Option<OwnedChild>,
@@ -309,6 +320,7 @@ pub struct CoreSession {
     compiled: Compiled,
     client: Client,
     allowed: BTreeMap<String, BTreeSet<String>>,
+    system: Option<SystemRun>,
 }
 impl CoreSession {
     pub fn start_isolated(
@@ -324,6 +336,15 @@ impl CoreSession {
             uuid::Uuid::new_v4().simple()
         );
         let compiled = crate::config::compile_isolated(state, ports, secret)?;
+        Self::start_compiled(compiled, held, root, mihomo, xray)
+    }
+    fn start_compiled(
+        compiled: Compiled,
+        held: Vec<TcpListener>,
+        root: &Path,
+        mihomo: &VerifiedCore,
+        xray: Option<&VerifiedCore>,
+    ) -> Result<Self> {
         let dir = RunDir::new(root)?;
         let mpath = dir.file("mihomo.json", &compiled.mihomo)?;
         let xpath = compiled
@@ -416,6 +437,7 @@ impl CoreSession {
             compiled,
             client,
             allowed,
+            system: None,
         };
         let start = Instant::now();
         loop {
@@ -436,10 +458,186 @@ impl CoreSession {
         }
         Ok(session)
     }
+    fn owned_pids(&self) -> Vec<u32> {
+        let mut p = vec![self.mihomo.child.id()];
+        if let Some(x) = &self.xray {
+            p.push(x.child.id());
+        }
+        p
+    }
+    /// A user-confirmed plan is an opaque capability. Re-read Windows before
+    /// and after isolated bootstrap. No TUN activation on any other platform.
+    pub fn start_tun(
+        plan: crate::tun::AuthorizedTun,
+        root: &Path,
+        mihomo: &VerifiedCore,
+        xray: Option<&VerifiedCore>,
+    ) -> Result<Self> {
+        if !cfg!(windows) {
+            return Err(Error::Platform);
+        }
+        plan.fresh(&[])?;
+        let dir = crate::safe_fs::DirectoryLock::open(root)?;
+        let marker = dir.path.join("tun-recovery.json");
+        match crate::safe_fs::plain_file(&marker) {
+            Err(Error::Missing) => (),
+            Ok(_) => return Err(Error::Recovery),
+            Err(e) => return Err(e),
+        }
+        let (ports, held) = reserve_ports(&plan.plan.state)?;
+        let secret = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let device = format!(
+            "SmartRoute-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        let compiled = crate::tun::compile(&plan, ports, secret, &device, xray)?;
+        let mut session = Self::start_compiled(compiled, held, root, mihomo, xray)?;
+        plan.fresh(&session.owned_pids())?;
+        let actual = session.api(Method::GET, "/proxies", None)?;
+        for (g, wanted) in &plan.plan.routes.selected {
+            if actual["proxies"][format!("SR-{g}")]["now"].as_str() != Some(wanted) {
+                return Err(Error::Conflict);
+            }
+        }
+        let marker_data=serde_json::to_vec(&json!({"version":1,"device":device,"session":uuid::Uuid::new_v4().simple().to_string()})).map_err(|_|Error::Invalid)?;
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&marker)
+            .map_err(|_| Error::Recovery)?;
+        file.write_all(&marker_data)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| Error::Recovery)?;
+        drop(file);
+        session.system = Some(SystemRun {
+            before: plan.plan.before,
+            device: device.clone(),
+            allow_new_local_dns: plan.allow_new_local_dns,
+            marker,
+            marker_data,
+        });
+        let mut tun = session.compiled.mihomo["tun"].clone();
+        tun["enable"] = json!(true);
+        let result = (|| {
+            session.api_with_timeout(
+                Method::PATCH,
+                "/configs",
+                Some(json!({"tun":tun})),
+                Duration::from_secs(12),
+            )?;
+            let actual = session.api(Method::GET, "/configs", None)?;
+            if actual.pointer("/tun/enable").and_then(Value::as_bool) != Some(true)
+                || actual.pointer("/tun/device").and_then(Value::as_str) != Some(device.as_str())
+            {
+                return Err(Error::Conflict);
+            }
+            let start = Instant::now();
+            loop {
+                if !session.running() {
+                    return Err(Error::Io);
+                }
+                if session.system_observation() == crate::windows_network::Observation::Ready {
+                    return Ok(());
+                }
+                if start.elapsed() > Duration::from_secs(8) {
+                    return Err(Error::Conflict);
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        })();
+        if let Err(e) = result {
+            if session.stop_system().is_err() {
+                return Err(Error::Recovery);
+            }
+            return Err(e);
+        }
+        Ok(session)
+    }
+    pub fn system_active(&self) -> bool {
+        self.system.is_some()
+    }
+    pub fn system_observation(&self) -> crate::windows_network::Observation {
+        use crate::windows_network::{self, Observation};
+        let Some(s) = &self.system else {
+            return Observation::NotRestored;
+        };
+        match windows_network::read_snapshot(&self.owned_pids()) {
+            Ok(after) => {
+                windows_network::observed_tun(&s.before, &after, &s.device, s.allow_new_local_dns)
+            }
+            Err(_) => Observation::ForeignConflict,
+        }
+    }
+    fn stop_system(&mut self) -> Result<()> {
+        use crate::windows_network::{self, Observation};
+        let Some(s) = self.system.take() else {
+            return Ok(());
+        };
+        // Request cleanup before forcibly closing only the owned processes.
+        if self.mihomo.running() {
+            let _ = self.api_with_timeout(
+                Method::PATCH,
+                "/configs",
+                Some(json!({"tun":{"enable":false}})),
+                Duration::from_secs(10),
+            );
+        }
+        let _ = self.mihomo.child.kill();
+        let _ = self.mihomo.child.wait();
+        if let Some(x) = self.xray.as_mut() {
+            let _ = x.child.kill();
+            let _ = x.child.wait();
+        }
+        let start = Instant::now();
+        loop {
+            if let Ok(after) = windows_network::read_snapshot(&[]) {
+                if windows_network::observed_restored(&s.before, &after, &s.device)
+                    == Observation::Ready
+                {
+                    let parent = s.marker.parent().ok_or(Error::Recovery)?;
+                    let _guard =
+                        crate::safe_fs::DirectoryLock::open(parent).map_err(|_| Error::Recovery)?;
+                    let mut f =
+                        crate::safe_fs::lock_file(&s.marker).map_err(|_| Error::Recovery)?;
+                    let mut data = vec![];
+                    (&mut f)
+                        .take(4097)
+                        .read_to_end(&mut data)
+                        .map_err(|_| Error::Recovery)?;
+                    if data != s.marker_data {
+                        return Err(Error::Recovery);
+                    }
+                    drop(f);
+                    fs::remove_file(&s.marker).map_err(|_| Error::Recovery)?;
+                    return Ok(());
+                }
+            }
+            if start.elapsed() > Duration::from_secs(6) {
+                return Err(Error::Recovery);
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+    pub fn stop(mut self) -> Result<()> {
+        self.stop_system()
+    }
     pub fn running(&mut self) -> bool {
         self.mihomo.running() && self.xray.as_mut().is_none_or(OwnedChild::running)
     }
     fn api(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
+        self.api_with_timeout(method, path, body, Duration::from_secs(2))
+    }
+    fn api_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value> {
         let url = format!(
             "http://127.0.0.1:{}{}",
             self.compiled.ports.controller, path
@@ -447,6 +645,7 @@ impl CoreSession {
         let mut req = self
             .client
             .request(method, &url)
+            .timeout(timeout)
             .bearer_auth(&self.compiled.secret);
         if let Some(v) = body {
             req = req.json(&v)
@@ -556,7 +755,19 @@ impl CoreSession {
         }
         row
     }
+    pub fn selected_routes(&self) -> Vec<(String, String)> {
+        crate::state::presets()
+            .iter()
+            .filter_map(|p| self.selected(&p.0).ok().map(|n| (p.0.clone(), n)))
+            .collect()
+    }
     pub fn proxy_port(&self) -> u16 {
         self.compiled.ports.mixed
+    }
+}
+
+impl Drop for CoreSession {
+    fn drop(&mut self) {
+        let _ = self.stop_system();
     }
 }

@@ -15,6 +15,7 @@ pub enum Error {
     Platform,
     Io,
     Conflict,
+    Recovery,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -28,6 +29,7 @@ impl std::fmt::Display for Error {
             Self::Platform => "platform not supported",
             Self::Io => "I/O failed",
             Self::Conflict => "conflicting state",
+            Self::Recovery => "network restoration not confirmed",
         })
     }
 }
@@ -46,3 +48,7 @@ mod safe_fs;
 pub mod probe;
 
 pub mod windows_network;
+
+pub mod hybrid;
+
+pub mod tun;

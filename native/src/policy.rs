@@ -369,10 +369,19 @@ pub fn review_tun(
     healthy: impl Fn(&str, &str) -> bool,
     allow_unverified: bool,
 ) -> RouteReview {
+    review_tun_with(state, routes, healthy, allow_unverified, encrypted_mihomo)
+}
+pub(crate) fn review_tun_with(
+    state: &State,
+    routes: &BTreeMap<String, String>,
+    healthy: impl Fn(&str, &str) -> bool,
+    allow_unverified: bool,
+    eligible: impl Fn(&Node) -> bool,
+) -> RouteReview {
     let nodes = state.all_nodes();
     let permitted: Vec<_> = nodes
         .into_iter()
-        .filter(|n| encrypted_mihomo(n) && !n.excluded)
+        .filter(|n| eligible(n) && !n.excluded)
         .collect();
     let mut result = RouteReview {
         selected: BTreeMap::new(),

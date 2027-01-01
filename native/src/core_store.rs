@@ -250,4 +250,30 @@ mod tests {
         };
         assert!(extract(&bad, a).is_err());
     }
+    #[cfg(windows)]
+    #[test]
+    fn official_cached_install_and_repair() {
+        let Some(root) = std::env::var_os("SMARTROUTE_TEST_ARCHIVES") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let data =
+            std::env::temp_dir().join(format!("sr-install-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&data).unwrap();
+        {
+            let store = CoreStore::open(&data).unwrap();
+            for kind in [CoreKind::Mihomo, CoreKind::Xray] {
+                let a = asset(kind, std::env::consts::ARCH).unwrap();
+                let dir = store.directory(kind).unwrap();
+                std::fs::copy(root.join(a.archive), dir.path.join(a.archive)).unwrap();
+                let v = store.install(kind).unwrap();
+                assert!(store.verified(kind).is_ok());
+                drop(v);
+                std::fs::write(dir.path.join(a.exe), b"broken").unwrap();
+                assert!(store.verified(kind).is_err());
+                assert!(store.install(kind).is_ok());
+            }
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
 }

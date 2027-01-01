@@ -35,7 +35,8 @@ fn error(e: smartroute_native::Error) -> SharedString {
         Access => "Не удалось безопасно прочитать или сохранить данные",
         Platform => "DPAPI доступен только на Windows",
         Io => "Ошибка записи",
-        Conflict => "Данные заняты или это папка прежней Python-версии",
+        Conflict => "Конфликт данных, маршрутов или сетевого состояния",
+        Recovery => "Восстановление сети не подтверждено; запустите диагностику",
     })
 }
 fn mode(m: Mode) -> &'static str {
@@ -262,6 +263,46 @@ fn app(
         });
         let weak = ui.as_weak();
         let t = tx.clone();
+        let r = runtime.clone();
+        ui.on_prepare_tun(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_busy(true);
+                ui.set_running(false);
+                ui.set_tun_active(false);
+                ui.set_status(txt("Проверка Windows и защищённых адресов…"));
+                if t.send(Command::PrepareTun(
+                    r.borrow().state.clone(),
+                    ui.get_quad9(),
+                    ui.get_hybrid(),
+                ))
+                .is_err()
+                {
+                    ui.set_busy(false);
+                }
+            }
+        });
+        let weak = ui.as_weak();
+        let t = tx.clone();
+        ui.on_confirm_tun(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_busy(true);
+                ui.set_tun_pending(false);
+                ui.set_status(txt("Включение TUN и проверка маршрутов…"));
+                if t.send(Command::ConfirmTun).is_err() {
+                    ui.set_busy(false);
+                }
+            }
+        });
+        let weak = ui.as_weak();
+        let t = tx.clone();
+        ui.on_cancel_tun(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_tun_pending(false);
+                let _ = t.send(Command::CancelTun);
+            }
+        });
+        let weak = ui.as_weak();
+        let t = tx.clone();
         ui.on_check_windows(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_busy(true);
@@ -349,7 +390,7 @@ fn app(
         let weak = ui.as_weak();
         let r = runtime.clone();
         let rx = std::cell::RefCell::new(rx);
-        timer.start(slint::TimerMode::Repeated,Duration::from_millis(100),move||{if let Some(ui)=weak.upgrade(){while let Ok(event)=rx.borrow_mut().try_recv(){ui.set_busy(false);match event{Event::Done(s)=>ui.set_status(txt(s)),Event::Running(running,s)=>{ui.set_running(running);ui.set_status(txt(s));},Event::Stopped=>{ui.set_running(false);ui.set_status(txt("Собственные ядра остановлены"));},Event::Readiness(s)=>{ui.set_readiness(txt(s));ui.set_status(txt("Проверка Windows выполнена"));},Event::Failed(e)=>ui.set_status(error(e)),Event::Probe(g,s)=>{let mut r=r.borrow_mut();r.results.insert(g,s);render(&ui,&r.state,&r.results)},Event::Selected(g,n)=>{let mut r=r.borrow_mut();let mut candidate=r.state.clone();if let Some(group)=candidate.groups.get_mut(&g){group.selected=n;if group.mode==Mode::Fixed{group.pin=group.selected.clone();}}let stored=r.vault.as_ref().ok_or(smartroute_native::Error::Access).and_then(|v|v.save(&candidate));r.state=candidate;r.results.remove(&g);ui.set_status(if stored.is_ok(){txt("Маршрут переключён ядром и сохранён")}else{txt("Ядро переключило маршрут, но сохранить настройки не удалось")});render(&ui,&r.state,&r.results)}}}}});
+        timer.start(slint::TimerMode::Repeated,Duration::from_millis(100),move||{if let Some(ui)=weak.upgrade(){while let Ok(event)=rx.borrow_mut().try_recv(){ui.set_busy(false);match event{Event::Done(s)=>ui.set_status(txt(s)),Event::Running(running,s)=>{ui.set_running(running);ui.set_status(txt(s));},Event::Stopped=>{ui.set_running(false);ui.set_tun_active(false);ui.set_status(txt("Собственные ядра остановлены"));},Event::TunPrepared(s)=>{ui.set_running(false);ui.set_tun_pending(true);ui.set_readiness(txt(s));ui.set_status(txt("Требуется подтверждение маршрутов"));},Event::TunCancelled=>{ui.set_tun_pending(false);ui.set_status(txt("Запуск TUN отменён"));},Event::TunRunning(s,routes)=>{ui.set_running(true);ui.set_tun_active(true);ui.set_tun_pending(false);let mut r=r.borrow_mut();for(g,n)in routes{if let Some(group)=r.state.groups.get_mut(&g){group.selected=n;}}render(&ui,&r.state,&r.results);ui.set_status(txt(s));},Event::TunStopped(s)=>{ui.set_running(false);ui.set_tun_active(false);ui.set_tun_pending(false);ui.set_status(txt(s));},Event::Readiness(s)=>{ui.set_readiness(txt(s));ui.set_status(txt("Проверка Windows выполнена"));},Event::Failed(e)=>ui.set_status(error(e)),Event::Probe(g,s)=>{let mut r=r.borrow_mut();r.results.insert(g,s);render(&ui,&r.state,&r.results)},Event::Selected(g,n)=>{let mut r=r.borrow_mut();let mut candidate=r.state.clone();if let Some(group)=candidate.groups.get_mut(&g){group.selected=n;if group.mode==Mode::Fixed{group.pin=group.selected.clone();}}let stored=r.vault.as_ref().ok_or(smartroute_native::Error::Access).and_then(|v|v.save(&candidate));r.state=candidate;r.results.remove(&g);ui.set_status(if stored.is_ok(){txt("Маршрут переключён ядром и сохранён")}else{txt("Ядро переключило маршрут, но сохранить настройки не удалось")});render(&ui,&r.state,&r.results)}}}}});
     }
     if smoke {
         slint::Timer::single_shot(Duration::from_millis(250), || {

@@ -6,6 +6,7 @@ assets=[('mihomo','https://github.com/MetaCubeX/mihomo/releases/download/v1.19.3
 for name,url,expected in assets:
     with urllib.request.urlopen(url,timeout=90) as r:raw=r.read(60_000_001)
     if len(raw)>60_000_000 or hashlib.sha256(raw).hexdigest()!=expected:raise SystemExit('Official archive verification failed')
+    (root/url.rsplit('/',1)[1]).write_bytes(raw)
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         files=[i for i in z.infolist() if i.filename.lower().endswith('.exe') and name in Path(i.filename).name.lower() and 0<i.file_size<150_000_000]
         if len(files)!=1:raise SystemExit('Unexpected official binary archive')

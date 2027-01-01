@@ -1,6 +1,7 @@
 //! Fail-closed filesystem helpers for portable artifacts. On Windows hold real
-//! directory-list/file-data handles (not metadata-only handles), sharing read
-//! only, so writes and renames of verified objects cannot race verification.
+//! directory-list/file-data handles (not metadata-only handles). Directories
+//! share read/write (child publication is permitted) but not DELETE; files
+//! share read only, blocking changes to verified bytes and renames.
 use crate::{Error, Result};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
@@ -69,7 +70,7 @@ impl DirectoryLock {
                 use std::os::windows::fs::OpenOptionsExt;
                 let handle = OpenOptions::new()
                     .access_mode(0x1 | 0x80)
-                    .share_mode(1)
+                    .share_mode(1 | 2)
                     .custom_flags(0x02000000 | 0x00200000)
                     .open(p)
                     .map_err(|_| Error::Access)?;

@@ -584,3 +584,287 @@ mod tests {
             .any(|c| c.reason == Reason::PublicRoute));
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Observation {
+    Ready,
+    AdapterMissing,
+    Identity,
+    Ipv4Capture,
+    Ipv6Capture,
+    Dns,
+    ForeignConflict,
+    NewWarning,
+    PhysicalChanged,
+    Forwarding,
+    NotRestored,
+}
+fn route_identity(s: &Snapshot, luid: u64) -> BTreeSet<(IpNet, IpAddr, u32)> {
+    s.routes
+        .iter()
+        .filter(|r| r.luid == luid)
+        .map(|r| (r.prefix, r.next_hop, r.metric))
+        .collect()
+}
+fn default_identity(s: &Snapshot) -> BTreeSet<(u64, IpNet, IpAddr, u32)> {
+    s.routes
+        .iter()
+        .filter(|r| defaults(r))
+        .map(|r| (r.luid, r.prefix, r.next_hop, r.metric))
+        .collect()
+}
+fn process_identity(s: &Snapshot) -> BTreeSet<(u32, String, Option<u64>)> {
+    s.processes
+        .iter()
+        .map(|p| (p.pid, p.name.clone(), p.started))
+        .collect()
+}
+fn warning_identity(
+    r: &Readiness,
+) -> BTreeSet<(ReasonKey, Option<u32>, Option<String>, Option<u32>)> {
+    r.warnings
+        .iter()
+        .map(|w| {
+            (
+                ReasonKey(w.reason as u8),
+                w.adapter_index,
+                w.name.clone(),
+                w.pid,
+            )
+        })
+        .collect()
+}
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ReasonKey(u8);
+fn physical_unchanged(before: &Snapshot, after: &Snapshot) -> bool {
+    let rb = assess(before);
+    let ra = assess(after);
+    let Some(b) = before
+        .adapters
+        .iter()
+        .find(|a| Some(a.index) == rb.physical_index)
+    else {
+        return false;
+    };
+    let Some(a) = after
+        .adapters
+        .iter()
+        .find(|a| Some(a.index) == ra.physical_index)
+    else {
+        return false;
+    };
+    b == a
+        && route_identity(before, b.luid) == route_identity(after, a.luid)
+        && default_identity(before) == default_identity(after)
+}
+pub fn observed_tun(
+    before: &Snapshot,
+    after: &Snapshot,
+    device: &str,
+    allow_new_local_dns: bool,
+) -> Observation {
+    let matches: Vec<_> = after
+        .adapters
+        .iter()
+        .filter(|a| a.name == device && a.up)
+        .collect();
+    if matches.len() != 1 {
+        return Observation::AdapterMissing;
+    }
+    let own = matches[0];
+    if own.hardware
+        || own.loopback
+        || !identity(after, own)
+        || before.adapters.iter().any(|a| {
+            a.name == device || a.luid == own.luid || a.guid == own.guid || a.index == own.index
+        })
+    {
+        return Observation::Identity;
+    }
+    let v4addr: IpAddr = "198.18.0.1".parse().unwrap();
+    let v6addr: IpAddr = "fdfe:dcba:9876::1".parse().unwrap();
+    if !own
+        .addresses
+        .iter()
+        .any(|a| a.ip == v4addr && a.prefix == 30)
+    {
+        return Observation::Identity;
+    }
+    let routes: BTreeSet<_> = after
+        .routes
+        .iter()
+        .filter(|r| r.luid == own.luid)
+        .map(|r| r.prefix)
+        .collect();
+    if !["0.0.0.0/1", "128.0.0.0/1"]
+        .iter()
+        .all(|n| routes.contains(&n.parse().unwrap()))
+    {
+        return Observation::Ipv4Capture;
+    }
+    let v6required = before
+        .routes
+        .iter()
+        .any(|r| r.prefix.addr().is_ipv6() && defaults(r));
+    let v6 = ["::/1", "8000::/1"]
+        .iter()
+        .all(|n| routes.contains(&n.parse().unwrap()));
+    if v6required
+        && (!v6
+            || !own
+                .addresses
+                .iter()
+                .any(|a| a.ip == v6addr && a.prefix == 126))
+    {
+        return Observation::Ipv6Capture;
+    }
+    let v4dns: IpAddr = "198.18.0.2".parse().unwrap();
+    let v6dns: IpAddr = "fdfe:dcba:9876::2".parse().unwrap();
+    if !own.dns.contains(&v4dns) || v6required && !own.dns.contains(&v6dns) {
+        return Observation::Dns;
+    }
+    if !own.families.iter().any(|f| f.version == 4 && f.connected)
+        || own.families.iter().any(|f| f.version == 6 && f.forwarding)
+        || (v6 || own.dns.contains(&v6dns))
+            && !own.families.iter().any(|f| f.version == 6 && f.connected)
+    {
+        return Observation::Forwarding;
+    }
+    let mut outside = after.clone();
+    outside.adapters.retain(|a| a.luid != own.luid);
+    outside.routes.retain(|r| r.luid != own.luid);
+    let pre = assess(before);
+    let post = assess(&outside);
+    if !post.blockers.is_empty() {
+        return Observation::ForeignConflict;
+    }
+    if !physical_unchanged(before, &outside) {
+        return Observation::PhysicalChanged;
+    }
+    if !process_identity(&outside).is_subset(&process_identity(before)) {
+        return Observation::NewWarning;
+    }
+    let old = warning_identity(&pre);
+    let new = warning_identity(&post);
+    if !new.is_subset(&old)
+        && (!allow_new_local_dns
+            || post.warnings.iter().any(|w| {
+                !old.contains(&(
+                    ReasonKey(w.reason as u8),
+                    w.adapter_index,
+                    w.name.clone(),
+                    w.pid,
+                )) && w.reason != Reason::LocalDns
+            }))
+    {
+        return Observation::NewWarning;
+    }
+    Observation::Ready
+}
+pub fn observed_restored(before: &Snapshot, after: &Snapshot, device: &str) -> Observation {
+    if after.adapters.iter().any(|a| a.name == device && a.up)
+        || after.routes.iter().any(|r| {
+            split(r)
+                || ["198.18.0.0/30", "fdfe:dcba:9876::/126"]
+                    .iter()
+                    .map(|s| s.parse::<IpNet>().unwrap())
+                    .any(|p| subnet(r.prefix, p))
+        })
+        || after.adapters.iter().any(|a| {
+            a.dns
+                .iter()
+                .any(|ip| ip.to_string() == "198.18.0.2" || ip.to_string() == "fdfe:dcba:9876::2")
+        })
+    {
+        return Observation::NotRestored;
+    }
+    let r = assess(after);
+    if !r.blockers.is_empty() || !physical_unchanged(before, after) {
+        return Observation::NotRestored;
+    }
+    Observation::Ready
+}
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    fn a(luid: u64, hardware: bool, name: &str, ip: &str, prefix: u8, dns: &[&str]) -> Adapter {
+        Adapter {
+            luid,
+            index: luid as u32,
+            guid: format!("00000000-0000-4000-8000-{luid:012}"),
+            name: name.into(),
+            description: name.into(),
+            hardware,
+            up: true,
+            loopback: false,
+            addresses: vec![Address {
+                ip: ip.parse().unwrap(),
+                prefix,
+                preferred: true,
+            }],
+            dns: dns.iter().map(|s| s.parse().unwrap()).collect(),
+            families: vec![Family {
+                version: 4,
+                connected: true,
+                forwarding: false,
+                weak_send: false,
+                weak_receive: false,
+            }],
+        }
+    }
+    fn r(luid: u64, prefix: &str, hop: &str) -> Route {
+        Route {
+            luid,
+            prefix: prefix.parse().unwrap(),
+            next_hop: hop.parse().unwrap(),
+            metric: 25,
+        }
+    }
+    #[test]
+    fn capture_requires_real_new_adapter_and_dns() {
+        let before = Snapshot {
+            admin: true,
+            proxy: false,
+            adapters: vec![a(1, true, "Ethernet", "192.168.1.10", 24, &["192.168.1.1"])],
+            routes: vec![
+                r(1, "0.0.0.0/0", "192.168.1.1"),
+                r(1, "192.168.1.0/24", "0.0.0.0"),
+            ],
+            processes: vec![],
+        };
+        let mut after = before.clone();
+        let mut own = a(
+            2,
+            false,
+            "SmartRoute-12345678",
+            "198.18.0.1",
+            30,
+            &["198.18.0.2"],
+        );
+        own.families[0].forwarding = true;
+        after.adapters.push(own);
+        after.routes.extend([
+            r(2, "0.0.0.0/1", "198.18.0.2"),
+            r(2, "128.0.0.0/1", "198.18.0.2"),
+            r(2, "198.18.0.0/30", "0.0.0.0"),
+        ]);
+        assert_eq!(
+            observed_tun(&before, &after, "SmartRoute-12345678", false),
+            Observation::Ready
+        );
+        after.adapters[1].dns.clear();
+        assert_eq!(
+            observed_tun(&before, &after, "SmartRoute-12345678", false),
+            Observation::Dns
+        );
+        assert_eq!(
+            observed_restored(&before, &after, "SmartRoute-12345678"),
+            Observation::NotRestored
+        );
+        assert_eq!(
+            observed_restored(&before, &before, "SmartRoute-12345678"),
+            Observation::Ready
+        );
+    }
+}
