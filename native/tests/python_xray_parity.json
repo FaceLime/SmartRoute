@@ -1,0 +1,629 @@
+[
+  {
+    "uri": "vless://00000000-0000-4000-8000-000000000001@example.invalid:443?security=tls&type=tcp&fm=%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22packets%22%3A%22tlshello%22%2C%22length%22%3A%2230-100%22%2C%22delay%22%3A%225-15%22%7D%7D%5D%7D",
+    "id": "N-15ec6119aafdf84227a7",
+    "outbound": {
+      "protocol": "vless",
+      "settings": {
+        "address": "example.invalid",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none",
+        "flow": ""
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.invalid",
+          "fingerprint": "chrome"
+        },
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "fragment",
+              "settings": {
+                "packets": "tlshello",
+                "length": "30-100",
+                "delay": "5-15"
+              }
+            }
+          ]
+        }
+      },
+      "tag": "N-15ec6119aafdf84227a7"
+    },
+    "backend": "xray"
+  },
+  {
+    "uri": "vless://00000000-0000-4000-8000-000000000001@example.invalid:443?security=tls&type=ws&heartbeatPeriod=30",
+    "id": "N-860ef848461a1ab5373b",
+    "outbound": {
+      "protocol": "vless",
+      "settings": {
+        "address": "example.invalid",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none",
+        "flow": ""
+      },
+      "streamSettings": {
+        "network": "ws",
+        "wsSettings": {
+          "path": "/",
+          "heartbeatPeriod": 30
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.invalid",
+          "fingerprint": "chrome"
+        }
+      },
+      "tag": "N-860ef848461a1ab5373b"
+    },
+    "backend": "xray"
+  },
+  {
+    "uri": "vless://00000000-0000-4000-8000-000000000001@example.invalid:443?security=tls&type=ws&heartbeatPeriod=30&fm=%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22packets%22%3A%22tlshello%22%2C%22length%22%3A%2230-100%22%2C%22delay%22%3A%225-15%22%7D%7D%5D%7D",
+    "id": "N-b703feeea1a1b7ebeeb1",
+    "outbound": {
+      "protocol": "vless",
+      "settings": {
+        "address": "example.invalid",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none",
+        "flow": ""
+      },
+      "streamSettings": {
+        "network": "ws",
+        "wsSettings": {
+          "path": "/",
+          "heartbeatPeriod": 30
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.invalid",
+          "fingerprint": "chrome"
+        },
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "fragment",
+              "settings": {
+                "packets": "tlshello",
+                "length": "30-100",
+                "delay": "5-15"
+              }
+            }
+          ]
+        }
+      },
+      "tag": "N-b703feeea1a1b7ebeeb1"
+    },
+    "backend": "xray"
+  },
+  {
+    "uri": "vless://00000000-0000-4000-8000-000000000001@example.invalid:443?security=tls&type=grpc&serviceName=test&fm=%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22packets%22%3A%22tlshello%22%2C%22length%22%3A%2230-100%22%2C%22delay%22%3A%225-15%22%7D%7D%5D%7D",
+    "id": "N-c72344c1d913e66ef4a6",
+    "outbound": {
+      "protocol": "vless",
+      "settings": {
+        "address": "example.invalid",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none",
+        "flow": ""
+      },
+      "streamSettings": {
+        "network": "grpc",
+        "grpcSettings": {
+          "serviceName": "test"
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.invalid",
+          "fingerprint": "chrome"
+        },
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "fragment",
+              "settings": {
+                "packets": "tlshello",
+                "length": "30-100",
+                "delay": "5-15"
+              }
+            }
+          ]
+        }
+      },
+      "tag": "N-c72344c1d913e66ef4a6"
+    },
+    "backend": "xray"
+  },
+  {
+    "uri": "vless://00000000-0000-4000-8000-000000000001@example.invalid:443?security=tls&type=httpupgrade&fm=%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22packets%22%3A%22tlshello%22%2C%22length%22%3A%2230-100%22%2C%22delay%22%3A%225-15%22%7D%7D%5D%7D",
+    "id": "N-917941edbd9165b15912",
+    "outbound": {
+      "protocol": "vless",
+      "settings": {
+        "address": "example.invalid",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none",
+        "flow": ""
+      },
+      "streamSettings": {
+        "network": "httpupgrade",
+        "httpupgradeSettings": {
+          "path": "/"
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.invalid",
+          "fingerprint": "chrome"
+        },
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "fragment",
+              "settings": {
+                "packets": "tlshello",
+                "length": "30-100",
+                "delay": "5-15"
+              }
+            }
+          ]
+        }
+      },
+      "tag": "N-917941edbd9165b15912"
+    },
+    "backend": "xray"
+  },
+  {
+    "uri": "vless://00000000-0000-4000-8000-000000000001@example.invalid:443?security=tls&type=xhttp&mode=packet-up&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%2C%22xmux%22%3A%7B%22maxConcurrency%22%3A%222-4%22%7D%7D&fm=%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22packets%22%3A%22tlshello%22%2C%22length%22%3A%2230-100%22%2C%22delay%22%3A%225-15%22%7D%7D%5D%7D",
+    "id": "N-64c2e30a2150b7202d14",
+    "outbound": {
+      "protocol": "vless",
+      "settings": {
+        "address": "example.invalid",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none",
+        "flow": ""
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "host": "",
+          "path": "/",
+          "mode": "packet-up",
+          "xPaddingBytes": "100-1000",
+          "xmux": {
+            "maxConcurrency": "2-4"
+          }
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.invalid",
+          "fingerprint": "chrome"
+        },
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "fragment",
+              "settings": {
+                "packets": "tlshello",
+                "length": "30-100",
+                "delay": "5-15"
+              }
+            }
+          ]
+        }
+      },
+      "tag": "N-64c2e30a2150b7202d14"
+    },
+    "backend": "xray"
+  },
+  {
+    "uri": "vless://00000000-0000-4000-8000-000000000001@example.invalid:443?security=tls&type=xhttp&mode=packet-up&alpn=h3&fm=%7B%22quicParams%22%3A%7B%22congestion%22%3A%22bbr%22%2C%22bbrProfile%22%3A%22standard%22%2C%22maxIdleTimeout%22%3A30%2C%22keepAlivePeriod%22%3A10%7D%7D",
+    "id": "N-5bf80f3c54e51b3d5806",
+    "outbound": {
+      "protocol": "vless",
+      "settings": {
+        "address": "example.invalid",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none",
+        "flow": ""
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "host": "",
+          "path": "/",
+          "mode": "packet-up"
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.invalid",
+          "fingerprint": "chrome",
+          "alpn": [
+            "h3"
+          ]
+        },
+        "finalmask": {
+          "quicParams": {
+            "congestion": "bbr",
+            "bbrProfile": "standard",
+            "maxIdleTimeout": 30,
+            "keepAlivePeriod": 10
+          }
+        }
+      },
+      "tag": "N-5bf80f3c54e51b3d5806"
+    },
+    "backend": "xray"
+  },
+  {
+    "uri": "hy2://synthetic-auth@example.invalid:443?sni=example.invalid&fm=%7B%22udp%22%3A%5B%7B%22type%22%3A%22salamander%22%2C%22settings%22%3A%7B%22password%22%3A%22dummy-fixture%22%7D%7D%5D%7D",
+    "id": "N-28e32692c64541d1ed90",
+    "outbound": {
+      "protocol": "hysteria",
+      "settings": {
+        "address": "example.invalid",
+        "port": 443,
+        "version": 2
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "hysteriaSettings": {
+          "version": 2,
+          "auth": "synthetic-auth"
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.invalid",
+          "fingerprint": "chrome"
+        },
+        "finalmask": {
+          "udp": [
+            {
+              "type": "salamander",
+              "settings": {
+                "password": "dummy-fixture"
+              }
+            }
+          ]
+        }
+      },
+      "tag": "N-28e32692c64541d1ed90"
+    },
+    "backend": "xray"
+  },
+  {
+    "uri": "hy2://synthetic-auth@example.invalid:443?sni=example.invalid&fm=%7B%22quicParams%22%3A%7B%22congestion%22%3A%22bbr%22%2C%22bbrProfile%22%3A%22standard%22%2C%22maxIdleTimeout%22%3A30%2C%22keepAlivePeriod%22%3A10%7D%7D",
+    "id": "N-02ea68e4344f803df864",
+    "outbound": {
+      "protocol": "hysteria",
+      "settings": {
+        "address": "example.invalid",
+        "port": 443,
+        "version": 2
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "hysteriaSettings": {
+          "version": 2,
+          "auth": "synthetic-auth"
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.invalid",
+          "fingerprint": "chrome"
+        },
+        "finalmask": {
+          "quicParams": {
+            "congestion": "bbr",
+            "bbrProfile": "standard",
+            "maxIdleTimeout": 30,
+            "keepAlivePeriod": 10
+          }
+        }
+      },
+      "tag": "N-02ea68e4344f803df864"
+    },
+    "backend": "xray"
+  },
+  {
+    "uri": "hy2://synthetic-auth@example.invalid:443?sni=example.invalid&fm=%7B%22udp%22%3A%5B%7B%22type%22%3A%22salamander%22%2C%22settings%22%3A%7B%22password%22%3A%22dummy-fixture%22%7D%7D%5D%2C%22quicParams%22%3A%7B%22congestion%22%3A%22bbr%22%2C%22bbrProfile%22%3A%22standard%22%2C%22maxIdleTimeout%22%3A30%2C%22keepAlivePeriod%22%3A10%7D%7D",
+    "id": "N-84b22f88b951803732b7",
+    "outbound": {
+      "protocol": "hysteria",
+      "settings": {
+        "address": "example.invalid",
+        "port": 443,
+        "version": 2
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "hysteriaSettings": {
+          "version": 2,
+          "auth": "synthetic-auth"
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.invalid",
+          "fingerprint": "chrome"
+        },
+        "finalmask": {
+          "udp": [
+            {
+              "type": "salamander",
+              "settings": {
+                "password": "dummy-fixture"
+              }
+            }
+          ],
+          "quicParams": {
+            "congestion": "bbr",
+            "bbrProfile": "standard",
+            "maxIdleTimeout": 30,
+            "keepAlivePeriod": 10
+          }
+        }
+      },
+      "tag": "N-84b22f88b951803732b7"
+    },
+    "backend": "xray"
+  },
+  {
+    "uri": "hy2://synthetic-auth@example.invalid:443?sni=example.invalid&obfs=salamander&obfs-password=dummy-fixture&fm=%7B%22udp%22%3A%5B%7B%22type%22%3A%22salamander%22%2C%22settings%22%3A%7B%22password%22%3A%22dummy-fixture%22%7D%7D%5D%7D",
+    "id": "N-28e32692c64541d1ed90",
+    "outbound": {
+      "protocol": "hysteria",
+      "settings": {
+        "address": "example.invalid",
+        "port": 443,
+        "version": 2
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "hysteriaSettings": {
+          "version": 2,
+          "auth": "synthetic-auth"
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.invalid",
+          "fingerprint": "chrome"
+        },
+        "finalmask": {
+          "udp": [
+            {
+              "type": "salamander",
+              "settings": {
+                "password": "dummy-fixture"
+              }
+            }
+          ]
+        }
+      },
+      "tag": "N-28e32692c64541d1ed90"
+    },
+    "backend": "xray"
+  },
+  {
+    "uri": "hy2://synthetic-auth@example.invalid:443?sni=example.invalid&fm=%7B%22udp%22%3A%5B%7B%22type%22%3A%22salamander%22%2C%22settings%22%3A%7B%22password%22%3A%22dummy-fixture%22%2C%22packetSize%22%3A%22512-1200%22%7D%7D%5D%7D",
+    "id": "N-d8573d2953a13f8f95f1",
+    "outbound": {
+      "protocol": "hysteria",
+      "settings": {
+        "address": "example.invalid",
+        "port": 443,
+        "version": 2
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "hysteriaSettings": {
+          "version": 2,
+          "auth": "synthetic-auth"
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.invalid",
+          "fingerprint": "chrome"
+        },
+        "finalmask": {
+          "udp": [
+            {
+              "type": "salamander",
+              "settings": {
+                "password": "dummy-fixture",
+                "packetSize": "512-1200"
+              }
+            }
+          ]
+        }
+      },
+      "tag": "N-d8573d2953a13f8f95f1"
+    },
+    "backend": "xray"
+  },
+  {
+    "uri": "vless://00000000-0000-4000-8000-000000000001@example.invalid:443?security=tls&type=tcp&fm=%7B%22tcp%22%3A%5B%7B%22type%22%3A%22header-custom%22%2C%22settings%22%3A%7B%22clients%22%3A%5B%5B%7B%22type%22%3A%22hex%22%2C%22packet%22%3A%22010203%22%7D%2C%7B%22rand%22%3A4%7D%5D%5D%2C%22servers%22%3A%5B%5B%7B%22type%22%3A%22array%22%2C%22packet%22%3A%5B1%2C2%2C3%5D%7D%5D%5D%7D%7D%5D%7D",
+    "id": "N-4099b10c1169c4afccd6",
+    "outbound": {
+      "protocol": "vless",
+      "settings": {
+        "address": "example.invalid",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none",
+        "flow": ""
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.invalid",
+          "fingerprint": "chrome"
+        },
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "header-custom",
+              "settings": {
+                "clients": [
+                  [
+                    {
+                      "packet": "010203",
+                      "type": "hex"
+                    },
+                    {
+                      "rand": 4
+                    }
+                  ]
+                ],
+                "servers": [
+                  [
+                    {
+                      "packet": [
+                        1,
+                        2,
+                        3
+                      ],
+                      "type": "array"
+                    }
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "tag": "N-4099b10c1169c4afccd6"
+    },
+    "backend": "xray"
+  },
+  {
+    "uri": "vless://00000000-0000-4000-8000-000000000001@example.invalid:443?security=tls&type=tcp&fm=%7B%22tcp%22%3A%5B%7B%22type%22%3A%22sudoku%22%2C%22settings%22%3A%7B%22password%22%3A%22dummy-fixture%22%2C%22ascii%22%3A%22prefer_entropy%22%2C%22paddingMin%22%3A5%2C%22paddingMax%22%3A15%2C%22customTable%22%3A%22xpxvvpvv%22%7D%7D%5D%7D",
+    "id": "N-20a8a2ba96adcf4e4e02",
+    "outbound": {
+      "protocol": "vless",
+      "settings": {
+        "address": "example.invalid",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none",
+        "flow": ""
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.invalid",
+          "fingerprint": "chrome"
+        },
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "sudoku",
+              "settings": {
+                "password": "dummy-fixture",
+                "ascii": "prefer_entropy",
+                "customTable": "xpxvvpvv",
+                "paddingMin": 5,
+                "paddingMax": 15
+              }
+            }
+          ]
+        }
+      },
+      "tag": "N-20a8a2ba96adcf4e4e02"
+    },
+    "backend": "xray"
+  },
+  {
+    "uri": "hy2://synthetic-auth@example.invalid:443?sni=example.invalid&fm=%7B%22quicParams%22%3A%7B%22congestion%22%3A%22bbr%22%2C%22debug%22%3Afalse%2C%22brutalDown%22%3A0%2C%22udpHop%22%3A%7B%22ports%22%3A%2221000-21010%22%2C%22interval%22%3A%2210-20%22%7D%7D%7D",
+    "id": "N-f9957ce8afa4bf0e4c66",
+    "outbound": {
+      "protocol": "hysteria",
+      "settings": {
+        "address": "example.invalid",
+        "port": 443,
+        "version": 2
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "hysteriaSettings": {
+          "version": 2,
+          "auth": "synthetic-auth"
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.invalid",
+          "fingerprint": "chrome"
+        },
+        "finalmask": {
+          "udp": [
+            {
+              "type": "udphop",
+              "settings": {
+                "mode": "intervallocal,intervalremote",
+                "remotePorts": "21000-21010",
+                "interval": "10-20"
+              }
+            }
+          ],
+          "quicParams": {
+            "congestion": "bbr",
+            "debug": false,
+            "brutalDown": ""
+          }
+        }
+      },
+      "tag": "N-f9957ce8afa4bf0e4c66"
+    },
+    "backend": "xray"
+  },
+  {
+    "uri": "vless://00000000-0000-4000-8000-000000000001@example.invalid:443?security=reality&type=tcp&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&fm=%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22packets%22%3A%22tlshello%22%2C%22length%22%3A%2230-100%22%2C%22delay%22%3A%225-15%22%7D%7D%5D%7D",
+    "id": "N-24bf66fc3bc41ff8b9bc",
+    "outbound": {
+      "protocol": "vless",
+      "settings": {
+        "address": "example.invalid",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none",
+        "flow": ""
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {
+          "fingerprint": "chrome",
+          "serverName": "example.invalid",
+          "password": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "shortId": "abcd"
+        },
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "fragment",
+              "settings": {
+                "packets": "tlshello",
+                "length": "30-100",
+                "delay": "5-15"
+              }
+            }
+          ]
+        }
+      },
+      "tag": "N-24bf66fc3bc41ff8b9bc"
+    },
+    "backend": "xray"
+  }
+]

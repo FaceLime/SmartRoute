@@ -16,10 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 
 type Query = BTreeMap<String, String>;
-fn clean(s: &str) -> bool {
+pub(crate) fn clean(s: &str) -> bool {
     !s.chars().any(|c| c.is_control())
 }
-fn dec(s: &str, plus: bool) -> Result<String> {
+pub(crate) fn dec(s: &str, plus: bool) -> Result<String> {
     let x = if plus {
         s.replace('+', " ")
     } else {
@@ -149,7 +149,7 @@ fn put(x: &mut Map<String, Value>, key: &str, v: String) {
     }
 }
 // Match Python json.dumps(sort_keys=True, ensure_ascii=False) separators exactly to preserve existing node IDs.
-fn canonical(v: &Value, out: &mut String) -> Result<()> {
+pub(crate) fn canonical(v: &Value, out: &mut String) -> Result<()> {
     match v {
         Value::Object(m) => {
             out.push('{');
@@ -464,7 +464,9 @@ fn uri(line: &str) -> Result<Node> {
     let mut q = query(u.query())?;
     insecure(&mut q)?;
     // Only syntactically empty mask is known to do nothing. Nonempty mask arrays and heartbeat require the native Xray converter.
-    if matches!(typ, "vless" | "hysteria2") && q.get("fm").is_some_and(|v| v.trim() == "{}") {
+    if matches!(typ, "vless" | "hysteria2")
+        && q.get("fm").is_some_and(|v| crate::xray::empty_mask(v))
+    {
         q.remove("fm");
     }
     if typ == "vless"
@@ -673,7 +675,13 @@ pub fn parse(text: &str) -> Result<Import> {
             report.unsupported += 1;
             continue;
         }
-        match uri(line) {
+        match uri(line).or_else(|e| {
+            if e == Error::Unsupported && crate::xray::has_advanced(line) {
+                crate::xray::convert_uri(line)
+            } else {
+                Err(e)
+            }
+        }) {
             Ok(n) => {
                 if seen.insert(n.id.clone()) {
                     *report.protocols.entry(n.protocol().into()).or_default() += 1;
@@ -716,7 +724,7 @@ mod tests {
         let c = A.replace("#One", "&heartbeatPeriod=9#test");
         let r = parse(&format!("{a}\n{b}\n{c}")).unwrap().report;
         assert_eq!(r.insecure, 1);
-        assert_eq!(r.unsupported, 2);
-        assert_eq!(r.accepted, 0);
+        assert_eq!(r.invalid, 1);
+        assert_eq!(r.accepted, 1);
     }
 }

@@ -7,7 +7,7 @@ This branch is work in progress, not a release or a replacement for the Python 0
 | Area | Native status | Remaining before production |
 |---|---|---|
 | Portable settings | Native typed settings and explicit DPAPI import from a copied Python vault, separate new data; unknown JSON fields preserved | Real same-user UAC transition, hardened directory and ACL handle verification, repair of official legacy update artifacts, crash recovery and migration of SQLite history |
-| Subscription import | Native bounded URI/Base64 subset; stable Python-compatible identifiers on synthetic cases, explicit rejection of unknown/insecure fields; native UI preview | Full JSON/YAML, VMess JSON, all transports and special fields, Xray FinalMask/heartbeat, subscription refresh and expiry, differential coverage |
+| Subscription import | Native bounded URI/Base64, native Xray converter for VLESS/Hysteria2 FinalMask and heartbeat; matching IDs and outbounds for 16 synthetic Python Xray fixtures; native UI preview | Full JSON/YAML, VMess JSON, all remaining Mihomo transports and special fields, complete differential coverage, subscription refresh and expiry |
 | Routing | Native preset/state validation, candidate filtering, HTTP evidence and regional-repair policy, fail-closed route review | Full config validation and compilation, verified Xray hybrid bindings, policy edits, installed-app rules, hot selector change and readback |
 | Core lifecycle | Not wired | Verified official download, isolated subprocess and authenticated controller, one owner, Windows Job Object, Xray bridge |
 | Windows TUN/DNS | Not wired | Read-only native IP Helper APIs, UAC, actual adapter/DNS verification and recovery, cold/hot route tests, rollback |
