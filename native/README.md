@@ -48,3 +48,7 @@ The portable journal preserves bounded typed error, preparation stage, capture o
 ## 0.3.3 preview: settings and import
 
 Settings separates general options from updates. Full Rust preview release availability is checked against official GitHub metadata only; manually install the full ZIP separately, because session-owner changes cannot be applied by GUI-only handoff. Subscription import uses a compact expandable multiline field with examples of supported HTTPS, URI and Base64 formats.
+
+## 0.3.4 preview: visible native action controls
+
+Service tests and application route controls use original embedded SVG icons rather than font-dependent characters. Retest, route/details and reset actions have accessible labels, hover explanations and disabled-state visuals; the legend uses the same artwork and plain text. Fixed-size hit targets preserve the compact layouts. The offline Windows UI smoke renders the narrow/wide and disabled views and validates icon pixel bounds and button borders. This is native UI only; no TUN, routing or provider settings are changed by these controls' visual redesign.

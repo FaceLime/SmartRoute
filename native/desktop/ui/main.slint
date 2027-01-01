@@ -40,12 +40,10 @@ component ServiceCard inherits Rectangle {
         padding: 10px; spacing: 5px;
         HorizontalLayout { spacing: 7px;
             Text { text: root.group.name; color: #edf5fd; font-size: 15px; font-weight: 650; wrap: word-wrap; horizontal-stretch: 1; }
-            if root.show-result : Button { text: "↻ Тест"; enabled: root.ready && root.running && !root.busy && !root.tun-pending; clicked => { root.probe(); } }
+            if root.show-result : Button { text: "Проверить"; enabled: root.ready && root.running && !root.busy && !root.tun-pending; clicked => { root.probe(); } }
         }
         if root.show-result : HorizontalLayout { spacing: 6px;
-            Rectangle { width: 23px; height: 23px; border-radius: 11px; background: root.group.result-kind == 1 ? #184b40 : root.group.result-kind == 3 ? #532c36 : root.group.result-kind == 0 ? #283b50 : #53432a;
-                Text { text: root.group.result-kind == 1 ? "✓" : root.group.result-kind == 2 ? "◎" : root.group.result-kind == 3 ? "×" : root.group.result-kind == 4 ? "!" : "○"; horizontal-alignment: center; vertical-alignment: center; font-weight: 700; color: root.group.result-kind == 1 ? #84e2c1 : root.group.result-kind == 3 ? #ff8992 : root.group.result-kind == 0 ? #a4b7ca : #f3c477; }
-            }
+            TestStatusMark { group: root.group; width: 23px; height: 23px; }
             Text { text: root.compact-view ? root.group.compact-result : root.group.result; color: root.group.result-kind == 1 ? #84e2c1 : root.group.result-kind == 3 ? #ff8992 : root.group.result-kind == 0 ? #a4b7ca : #f3c477; font-size: 12px; font-weight: 650; wrap: word-wrap; horizontal-stretch: 1; }
             if root.compact-view : Rectangle { width: 61px; height: 24px; background: #1d3043; border-width: 1px; border-color: #40556c; border-radius: 6px;
                 HorizontalLayout { padding: 4px; spacing: 4px;
@@ -85,35 +83,61 @@ component ServiceCard inherits Rectangle {
 }
 // Uniform compact cards for the service-test grid. The detailed route editor
 // is an overlay, so opening details never changes the height of a grid row.
+// Original SVG artwork. No icon fonts or Unicode glyphs: the software
+// renderer displays embedded images even when the OS lacks those characters.
+component ActionIcon inherits Image {
+    in property <int> action-kind: 0;
+    source: root.action-kind == 1 ? @image-url("action-route.svg") : root.action-kind == 2 ? @image-url("action-reset.svg") : @image-url("action-refresh.svg");
+    width: 18px; height: 18px; image-fit: contain;
+}
 component RoundAction inherits Rectangle {
-    in property <string> glyph;
+    in property <int> action-kind: 0;
     in property <string> label;
+    in property <string> disabled-hint: "Недоступно во время текущей операции";
     in property <bool> action-enabled: true;
     callback triggered();
-    width: 25px; height: 25px; border-radius: 13px;
-    background: touch.has-hover && root.action-enabled ? #28405a : #1c2b3d;
-    border-width: 1px; border-color: keys.has-focus ? #84e2c1 : root.action-enabled ? #425d78 : #303d4b;
+    width: 30px; height: 30px; border-radius: 15px;
+    background: touch.pressed && root.action-enabled ? #355373 : touch.has-hover && root.action-enabled ? #28405a : #1c2b3d;
+    border-width: 1px; border-color: keys.has-focus ? #84e2c1 : root.action-enabled ? #587695 : #303d4b;
     accessible-role: button;
     accessible-label: root.label;
+    accessible-enabled: root.action-enabled;
     accessible-action-default => { if root.action-enabled { root.triggered(); } }
-    Text { text: root.glyph; color: root.action-enabled ? #b7d9fa : #617184; font-size: 15px; font-weight: 650; horizontal-alignment: center; vertical-alignment: center; }
+    ActionIcon {
+        action-kind: root.action-kind;
+        x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+        opacity: root.action-enabled ? 1 : 0.42;
+    }
     keys := FocusScope {
         enabled: root.action-enabled;
         key-pressed(event) => {
-            if event.text == Key.Return || event.text == " " {
+            if root.action-enabled && (event.text == Key.Return || event.text == " ") {
                 root.triggered();
                 return accept;
             }
             return reject;
         }
     }
-    touch := TouchArea { enabled: root.action-enabled; clicked => { keys.focus(); root.triggered(); } }
+    // A disabled control still has a useful hover explanation. It never
+    // executes its action or accepts keyboard focus while disabled.
+    touch := TouchArea { clicked => { if root.action-enabled { keys.focus(); root.triggered(); } } }
+    Tooltip {
+        VerticalLayout { padding: 8px; spacing: 4px;
+            Text { text: root.label; color: #edf5fd; font-size: 12px; wrap: word-wrap; max-width: 260px; }
+            if !root.action-enabled : Text { text: root.disabled-hint; color: #f3c477; font-size: 11px; wrap: word-wrap; max-width: 260px; }
+        }
+    }
 }
 component TestStatusMark inherits Rectangle {
     in property <GroupRow> group;
-    width: 17px; height: 17px; border-radius: 9px;
+    width: 17px; height: 17px; border-radius: self.width/2;
     background: root.group.result-kind == 1 ? #184b40 : root.group.result-kind == 3 ? #532c36 : root.group.result-kind == 0 ? #283b50 : #53432a;
-    Text { text: root.group.result-kind == 1 ? "✓" : root.group.result-kind == 2 ? "◎" : root.group.result-kind == 3 ? "×" : root.group.result-kind == 4 ? "!" : "○"; horizontal-alignment: center; vertical-alignment: center; font-size: 11px; font-weight: 700; color: root.group.result-kind == 1 ? #84e2c1 : root.group.result-kind == 3 ? #ff8992 : root.group.result-kind == 0 ? #a4b7ca : #f3c477; }
+    Image {
+        source: root.group.result-kind == 1 ? @image-url("status-success.svg") : root.group.result-kind == 2 ? @image-url("status-region.svg") : root.group.result-kind == 3 ? @image-url("status-error.svg") : root.group.result-kind == 4 ? @image-url("status-warning.svg") : @image-url("status-unknown.svg");
+        width: Math.min(13px, parent.width - 4px); height: self.width;
+        x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+        image-fit: contain;
+    }
 }
 component TestCountryTag inherits Rectangle {
     in property <GroupRow> group;
@@ -132,13 +156,14 @@ component TestCountryTag inherits Rectangle {
 component TestTile inherits Rectangle {
     in property <GroupRow> group;
     in property <bool> test-enabled;
+    in property <string> test-disabled-hint;
     in property <int> view-mode: 0;
     callback probe();
     callback details();
     min-width: 190px;
     preferred-width: root.view-mode == 2 ? 720px : root.view-mode == 1 ? 300px : 230px;
     max-width: root.view-mode == 2 ? 1140px : root.view-mode == 1 ? 390px : 290px;
-    height: root.view-mode == 2 && self.width >= 450px ? 43px : root.view-mode == 1 ? 106px : 76px;
+    height: root.view-mode == 2 && self.width >= 450px ? 48px : root.view-mode == 1 ? 110px : 80px;
     vertical-stretch: 0;
     background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 8px;
     if root.view-mode == 2 && root.width >= 450px : HorizontalLayout { padding: 6px; spacing: 7px;
@@ -147,15 +172,15 @@ component TestTile inherits Rectangle {
         TestStatusMark { group: root.group; }
         Text { text: root.group.compact-result; color: root.group.result-kind == 1 ? #84e2c1 : root.group.result-kind == 3 ? #ff8992 : root.group.result-kind == 0 ? #a4b7ca : #f3c477; font-size: 11px; font-weight: 650; wrap: word-wrap; overflow: elide; vertical-alignment: center; width: Math.min(220px, root.width * 0.30); height: 29px; }
         TestCountryTag { group: root.group; }
-        RoundAction { glyph: "⋯"; label: "Маршрут и сведения: " + root.group.name; triggered => { root.details(); } }
-            RoundAction { glyph: "↻"; label: "Проверить: " + root.group.name; action-enabled: root.test-enabled; triggered => { root.probe(); } }
+        RoundAction { action-kind: 1; label: "Маршрут и сведения: " + root.group.name; triggered => { root.details(); } }
+            RoundAction { action-kind: 0; label: "Проверить: " + root.group.name; action-enabled: root.test-enabled; disabled-hint: root.test-disabled-hint; triggered => { root.probe(); } }
     }
     if root.view-mode != 2 || root.width < 450px : VerticalLayout {
         padding: 7px; spacing: 4px; alignment: start;
         HorizontalLayout { spacing: 4px;
             Text { text: root.group.name; color: #edf5fd; font-size: 13px; font-weight: 650; wrap: word-wrap; overflow: elide; height: 29px; vertical-alignment: center; horizontal-stretch: 1; }
-            RoundAction { glyph: "⋯"; label: "Маршрут и сведения: " + root.group.name; triggered => { root.details(); } }
-            RoundAction { glyph: "↻"; label: "Проверить: " + root.group.name; action-enabled: root.test-enabled; triggered => { root.probe(); } }
+            RoundAction { action-kind: 1; label: "Маршрут и сведения: " + root.group.name; triggered => { root.details(); } }
+            RoundAction { action-kind: 0; label: "Проверить: " + root.group.name; action-enabled: root.test-enabled; disabled-hint: root.test-disabled-hint; triggered => { root.probe(); } }
         }
         HorizontalLayout { spacing: 4px;
             TestStatusMark { group: root.group; }
@@ -182,7 +207,7 @@ component AppRouteCard inherits Rectangle {
         Text { text: root.app.name; color: #edf5fd; font-size: 13px; font-weight: 600; wrap: word-wrap; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
         Text { text: root.app.state; color: root.app.available ? #84e2c1 : #f3c477; font-size: 11px; wrap: word-wrap; width: 120px; vertical-alignment: center; }
         ComboBox { width: 205px; model: root.app.options; current-index: root.app.selected-index; enabled: root.ready && root.app.available && !root.busy && !root.tun-pending; selected => { root.choose(self.current-index); } }
-        RoundAction { glyph: "↺"; label: "Сбросить маршрут: " + root.app.name; action-enabled: root.ready && !root.busy && !root.tun-pending; triggered => { root.choose(0); } }
+        RoundAction { action-kind: 2; label: "Сбросить маршрут: " + root.app.name; action-enabled: root.ready && !root.busy && !root.tun-pending; triggered => { root.choose(0); } }
     }
     if root.view-mode != 1 && root.width >= 415px && root.width < 570px : HorizontalLayout { padding: 6px; spacing: 6px;
         VerticalLayout { spacing: 2px; horizontal-stretch: 1;
@@ -190,7 +215,7 @@ component AppRouteCard inherits Rectangle {
             Text { text: root.app.state; color: root.app.available ? #84e2c1 : #f3c477; font-size: 10px; wrap: word-wrap; }
         }
         ComboBox { width: Math.min(205px, root.width * 0.43); model: root.app.options; current-index: root.app.selected-index; enabled: root.ready && root.app.available && !root.busy && !root.tun-pending; selected => { root.choose(self.current-index); } }
-        RoundAction { glyph: "↺"; label: "Сбросить маршрут: " + root.app.name; action-enabled: root.ready && !root.busy && !root.tun-pending; triggered => { root.choose(0); } }
+        RoundAction { action-kind: 2; label: "Сбросить маршрут: " + root.app.name; action-enabled: root.ready && !root.busy && !root.tun-pending; triggered => { root.choose(0); } }
     }
     if root.view-mode != 1 && root.width < 415px : VerticalLayout { padding: 6px; spacing: 4px;
         HorizontalLayout { spacing: 6px;
@@ -199,7 +224,7 @@ component AppRouteCard inherits Rectangle {
         }
         HorizontalLayout { spacing: 6px;
             ComboBox { min-width: 120px; horizontal-stretch: 1; model: root.app.options; current-index: root.app.selected-index; enabled: root.ready && root.app.available && !root.busy && !root.tun-pending; selected => { root.choose(self.current-index); } }
-            RoundAction { glyph: "↺"; label: "Сбросить маршрут: " + root.app.name; action-enabled: root.ready && !root.busy && !root.tun-pending; triggered => { root.choose(0); } }
+            RoundAction { action-kind: 2; label: "Сбросить маршрут: " + root.app.name; action-enabled: root.ready && !root.busy && !root.tun-pending; triggered => { root.choose(0); } }
         }
     }
     if root.view-mode == 1 : VerticalLayout { padding: 8px; spacing: 4px; alignment: start;
@@ -207,7 +232,7 @@ component AppRouteCard inherits Rectangle {
         Text { text: root.app.state; color: root.app.available ? #84e2c1 : #f3c477; font-size: 11px; wrap: word-wrap; overflow: elide; height: 16px; }
         HorizontalLayout { spacing: 6px;
             ComboBox { min-width: 120px; horizontal-stretch: 1; model: root.app.options; current-index: root.app.selected-index; enabled: root.ready && root.app.available && !root.busy && !root.tun-pending; selected => { root.choose(self.current-index); } }
-            RoundAction { glyph: "↺"; label: "Сбросить маршрут: " + root.app.name; action-enabled: root.ready && !root.busy && !root.tun-pending; triggered => { root.choose(0); } }
+            RoundAction { action-kind: 2; label: "Сбросить маршрут: " + root.app.name; action-enabled: root.ready && !root.busy && !root.tun-pending; triggered => { root.choose(0); } }
         }
     }
 }
@@ -370,9 +395,16 @@ export component AppWindow inherits Window {
                         Text { text: "Вид:"; color: #a4b7ca; font-size: 12px; vertical-alignment: center; }
                         ComboBox { width: 135px; model: ["Плитки","Карточки","Список"]; current-index: root.test-view; selected => { root.test-view = self.current-index; } }
                         Rectangle { horizontal-stretch: 1; }
-                        Button { text: "↻ Все"; width: 86px; primary: true; enabled: root.ready && root.running && !root.busy && !root.tun-pending; clicked => { root.check-all(); } }
+                        Button { text: "Проверить все"; width: 118px; primary: true; enabled: root.ready && root.running && !root.busy && !root.tun-pending; clicked => { root.check-all(); } }
                     }
-                    Text { text: root.running ? "TLS — установка защищённого соединения, HTTPS — до ответа; не ICMP-пинг. Страна — IP выхода · ⋯ — маршрут и сведения." : "Для теста подключите ядро или TUN."; color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
+                    HorizontalLayout { spacing: 5px; alignment: start;
+                        ActionIcon { action-kind: 0; width: 16px; height: 16px; }
+                        Text { text: "Проверить сервис"; color: #a4b7ca; font-size: 11px; vertical-alignment: center; }
+                        Rectangle { width: 7px; }
+                        ActionIcon { action-kind: 1; width: 16px; height: 16px; }
+                        Text { text: "Маршрут и сведения"; color: #a4b7ca; font-size: 11px; vertical-alignment: center; }
+                    }
+                    Text { text: root.running ? "TLS — защищённое соединение; HTTPS — до ответа, не ICMP-пинг. Страна — IP выхода." : "Для теста подключите ядро или TUN."; color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
                 }
                 PageScroll { vertical-stretch: 1; max-width: root.page == 3 || root.test-view == 2 ? 1140px : 10000px;
                     VerticalLayout { spacing: 7px; alignment: start; padding-right: 7px;
@@ -389,6 +421,7 @@ export component AppWindow inherits Window {
                                     if row*root.test-columns+col < root.groups.length : TestTile {
                                         group: root.groups[row*root.test-columns+col]; view-mode: root.test-view;
                                         test-enabled: root.ready && root.running && !root.busy && !root.tun-pending;
+                                        test-disabled-hint: !root.ready ? "Подключение к владельцу сессии недоступно" : !root.running ? "Сначала запустите ядро или TUN" : root.tun-pending ? "Ожидается подтверждение подключения" : "Выполняется другая операция";
                                         probe => { root.probe-group(root.groups[row*root.test-columns+col].id); }
                                         details => { root.test-detail-index = row*root.test-columns+col; }
                                     }
@@ -417,7 +450,11 @@ export component AppWindow inherits Window {
                     ComboBox { width: 126px; model: ["Компактно","Плитки","Список"]; current-index: root.apps-view; selected => { root.apps-view = self.current-index; } }
                 }
                 if root.app-confirm : HorizontalLayout { Button {text: "Подтвердить DIRECT"; clicked => {root.confirm-app(true);} } Button {text: "Отмена"; clicked => {root.confirm-app(false);} } }
-                Text { text: "Новые приложения — после сканирования. Правила — при следующем подключении. ↺ — сброс."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
+                HorizontalLayout { spacing: 5px;
+                    Text { text: "Новые приложения — после сканирования. Правила — при следующем подключении."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; }
+                    ActionIcon { action-kind: 2; width: 16px; height: 16px; }
+                    Text { text: "Сброс"; color: #a4b7ca; font-size: 11px; vertical-alignment: center; }
+                }
                 PageScroll { vertical-stretch: 1; max-width: root.apps-view == 2 ? 1140px : 10000px; VerticalLayout { spacing: 5px; alignment: start; padding-right: 7px;
                     for row in Math.ceil(root.apps.length / (root.app-columns * 1.0)) : HorizontalLayout { spacing: 6px;
                         for col in root.app-columns : VerticalLayout {

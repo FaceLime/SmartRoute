@@ -2,6 +2,8 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/main.slint");
     println!("cargo:rerun-if-changed=ui/SmartRoute.ico");
     println!("cargo:rerun-if-changed=ui/SmartRoute.png");
+    // Embedded action/status SVG resources and country sprite.
+    println!("cargo:rerun-if-changed=ui");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let target = std::env::var("TARGET").unwrap();
         // MSVC resource compiler from the Windows SDK; the app has no Python

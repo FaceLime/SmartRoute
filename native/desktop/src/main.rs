@@ -893,6 +893,134 @@ fn save_app(ui: &AppWindow, r: &mut Runtime, id: &str, choice: &str, confirm: bo
     }
     render_apps(ui, r);
 }
+// Offline --ui-smoke visual regression: inspect the actual rendered RGBA
+// pixels, not just component properties.  The SVG strokes intentionally use
+// distinct colors, so a blank or clipped button is detectable without OCR.
+#[derive(Clone, Debug)]
+struct IconBounds {
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+    pixels: usize,
+}
+fn near_rgb(pixel: &[u8], rgb: [u8; 3], tolerance: u8) -> bool {
+    pixel.len() == 4 && pixel[3] >= 220
+        && (0..3).all(|ch| pixel[ch].abs_diff(rgb[ch]) <= tolerance)
+}
+fn icon_bounds(bytes: &[u8], width: usize, color: [u8; 3], scale: f32) -> Vec<IconBounds> {
+    let gap = (20.0 * scale).ceil() as usize;
+    let mut boxes: Vec<IconBounds> = Vec::new();
+    for (i,p) in bytes.chunks_exact(4).enumerate() {
+        if !near_rgb(p,color,12) {
+            continue;
+        }
+        let (x,y) = (i % width, i / width);
+        if let Some(b) = boxes.iter_mut().find(|b| {
+            x >= b.left.saturating_sub(gap) && x <= b.right.saturating_add(gap)
+                && y >= b.top.saturating_sub(gap) && y <= b.bottom.saturating_add(gap)
+        }) {
+            b.left = b.left.min(x);
+            b.right = b.right.max(x);
+            b.top = b.top.min(y);
+            b.bottom = b.bottom.max(y);
+            b.pixels += 1;
+        } else {
+            boxes.push(IconBounds { left:x, right:x, top:y, bottom:y, pixels:1 });
+        }
+    }
+    boxes.retain(|b| b.pixels >= 5);
+    boxes.sort_by_key(|b| (b.top,b.left));
+    boxes
+}
+fn has_round_border(bytes: &[u8], w: usize, h: usize, b: &IconBounds, scale: f32, top: bool) -> bool {
+    let cx = ((b.left+b.right)/2) as isize;
+    let cy = ((b.top+b.bottom)/2) as isize;
+    let half = (6.0*scale).ceil() as isize;
+    let near = (10.0*scale).floor() as isize;
+    let far = (19.0*scale).ceil() as isize;
+    let (a,z) = if top { (cy-far,cy-near) } else { (cy+near,cy+far) };
+    (a..=z).any(|y| (cx-half..=cx+half).any(|x| {
+        if x < 0 || y < 0 || x >= w as isize || y >= h as isize {
+            return false;
+        }
+        let at = (y as usize*w+x as usize)*4;
+        let p=&bytes[at..at+4];
+        // Normal enabled border, or the keyboard-focus border.
+        near_rgb(p,[0x58,0x76,0x95],42) || near_rgb(p,[0x84,0xe2,0xc1],42)
+    }))
+}
+fn record_icon_snapshot(ui: &AppWindow, label: &str, disabled: bool) {
+    let snapshot = ui.window().take_snapshot().expect("software renderer UI screenshot");
+    let (w,h) = (snapshot.width() as usize,snapshot.height() as usize);
+    let scale = ui.window().scale_factor();
+    let data = snapshot.as_bytes();
+    assert!(w>0 && h>0 && data.len()==w*h*4);
+    let refresh = icon_bounds(data,w,[0x78,0xcb,0xff],scale);
+    let route = icon_bounds(data,w,[0xdc,0xc7,0xff],scale);
+    // Diagnostic screenshot/report are produced exclusively in offline smoke
+    // mode and only when CI provides a destination. They contain demo rows.
+    if let Some(dir) = std::env::var_os("SMARTROUTE_UI_SMOKE_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("test-{label}-bounds.txt")),
+            format!("{label} {w}x{h} scale {scale} disabled={disabled}\nrefresh={refresh:?}\nroute={route:?}\n")).unwrap();
+        write_smoke_bmp(&dir.join(format!("test-{label}.bmp")),w,h,data).unwrap();
+    }
+    let assert_row = |boxes: &[IconBounds], name: &str, min_w: f32, min_h: f32| {
+        assert!(boxes.len() >= 3, "{label}: {name} legend and first row icons missing: {boxes:?}");
+        let legend = &boxes[0];
+        let first = &boxes[1];
+        // The legend precedes the grid; a missing first row leaves a gap of
+        // at least one tile height (80px). Keep that failure distinguishable.
+        let delta = first.top.saturating_sub(legend.top) as f32 / scale;
+        assert!((8.0..76.0).contains(&delta), "{label}: {name} first icon row is missing: {boxes:?}");
+        let first_row: Vec<_> = boxes[1..].iter().filter(|b| b.top.abs_diff(first.top) <= (4.0*scale).ceil() as usize).collect();
+        assert!(first_row.len() >= 2, "{label}: {name} first row incomplete: {boxes:?}");
+        for b in first_row {
+            let bw=(b.right-b.left+1) as f32/scale;
+            let bh=(b.bottom-b.top+1) as f32/scale;
+            assert!(bw>=min_w && bh>=min_h && bw<=22.0 && bh<=22.0,
+                "{label}: {name} glyph clipped ({bw}x{bh}): {b:?}");
+            assert!(has_round_border(data,w,h,b,scale,true) && has_round_border(data,w,h,b,scale,false),
+                "{label}: {name} circle clipped above or below: {b:?}");
+        }
+    };
+    assert_row(&route,"route",9.0,6.0);
+    if disabled {
+        // The legend remains saturated, but every disabled test control is
+        // dimmed; it must not look like an enabled action.
+        assert_eq!(refresh.len(),1,"{label}: disabled refresh icons look enabled: {refresh:?}");
+    } else {
+        assert_row(&refresh,"refresh",8.0,8.0);
+    }
+}
+fn write_smoke_bmp(path: &std::path::Path, width: usize, height: usize, rgba: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let stride=(width*3+3)&!3;
+    let size=stride*height;
+    let mut header=[0u8;54];
+    header[0..2].copy_from_slice(b"BM");
+    header[2..6].copy_from_slice(&((54+size) as u32).to_le_bytes());
+    header[10..14].copy_from_slice(&54u32.to_le_bytes());
+    header[14..18].copy_from_slice(&40u32.to_le_bytes());
+    header[18..22].copy_from_slice(&(width as i32).to_le_bytes());
+    header[22..26].copy_from_slice(&(-(height as i32)).to_le_bytes());
+    header[26..28].copy_from_slice(&1u16.to_le_bytes());
+    header[28..30].copy_from_slice(&24u16.to_le_bytes());
+    header[34..38].copy_from_slice(&(size as u32).to_le_bytes());
+    let mut out=std::fs::File::create(path)?;
+    out.write_all(&header)?;
+    let mut row=vec![0u8;stride];
+    for y in 0..height {
+        for x in 0..width {
+            let i=(y*width+x)*4;
+            row[x*3..x*3+3].copy_from_slice(&[rgba[i+2],rgba[i+1],rgba[i]]);
+        }
+        out.write_all(&row)?;
+    }
+    Ok(())
+}
 fn app(
     runtime: Runtime,
     initial_status: &str,
@@ -1919,7 +2047,7 @@ fn app(
                 step.set(i+1);
                 match i {
                     0..=8 => ui.set_page(i),
-                    9 => { ui.set_page(8); ui.set_test_detail_index(0); }
+                    9 => { record_icon_snapshot(&ui,"narrow",false); ui.set_page(8); ui.set_test_detail_index(0); }
                     10 => { ui.set_test_detail_index(-1); ui.set_test_view(1); }
                     11 => { ui.set_test_view(2); }
                     12 => { assert_eq!(ui.get_test_columns(), 1); ui.set_page(5); ui.set_apps_view(1); }
@@ -1928,7 +2056,7 @@ fn app(
                     15 => { ui.window().set_size(slint::LogicalSize::new(1120.0, 760.0)); }
                     16 => { ui.set_test_view(1); }
                     17 => { ui.window().set_size(slint::LogicalSize::new(2048.0, 1110.0)); ui.set_test_view(0); }
-                    18 => { ui.set_test_detail_index(0); }
+                    18 => { record_icon_snapshot(&ui,"wide",false); ui.set_test_detail_index(0); }
                     19 => { ui.set_test_detail_index(-1); ui.set_page(5); assert_eq!(ui.get_apps_view(),2); ui.set_apps_view(0); }
                     20 => { ui.set_apps_view(1); }
                     21 => { ui.set_page(6); }
@@ -1982,6 +2110,8 @@ fn app(
                         assert_eq!(ui.get_update_source(), 1);
                     }
                     29 => { ui.set_page(6); }
+                    30 => { ui.set_page(8); ui.set_test_view(0); ui.set_busy(true); }
+                    31 => { record_icon_snapshot(&ui,"disabled",true); ui.set_busy(false); }
                     _ => { let _ = slint::quit_event_loop(); }
                 }
             }

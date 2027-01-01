@@ -68,9 +68,17 @@ jobs:
           cargo test --release --locked
           cargo build --release --locked
           $exec = 'target/release/smartroute-desktop.exe'
+          $env:SMARTROUTE_UI_SMOKE_DIR = Join-Path $env:RUNNER_TEMP 'sr-native-ui-smoke'
+          New-Item -ItemType Directory -Path $env:SMARTROUTE_UI_SMOKE_DIR -Force | Out-Null
           $p = Start-Process -FilePath $exec -ArgumentList '--ui-smoke' -PassThru
-          if (!$p.WaitForExit(20000)) { $p.Kill(); throw 'Native UI did not exit' }
-          if ($p.ExitCode -ne 0) { throw 'Native UI smoke failed' }
+          if (!$p.WaitForExit(25000)) { $p.Kill(); throw 'Native UI did not exit' }
+          Get-ChildItem -LiteralPath $env:SMARTROUTE_UI_SMOKE_DIR -Filter '*-bounds.txt' | ForEach-Object { Get-Content -LiteralPath $_.FullName }
+          if ($p.ExitCode -ne 0) { throw 'Native UI smoke failed (including rendered icon bounds)' }
+          foreach ($case in @('narrow','wide','disabled')) {
+            if (!(Test-Path -LiteralPath (Join-Path $env:SMARTROUTE_UI_SMOKE_DIR "test-$case.bmp"))) { throw "Missing $case UI smoke screenshot" }
+            if (!(Test-Path -LiteralPath (Join-Path $env:SMARTROUTE_UI_SMOKE_DIR "test-$case-bounds.txt"))) { throw "Missing $case icon bounds" }
+          }
+          Write-Host "WINDOW_RENDERED_VECTOR_ICONS_AND_TOP_BOTTOM_BORDERS_CONFIRMED"
           $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exec))
           $pe = [BitConverter]::ToInt32($bytes, 0x3c)
           if ([BitConverter]::ToUInt16($bytes, $pe + 24 + 68) -ne 2) { throw 'Release executable is not GUI subsystem' }
@@ -93,6 +101,14 @@ jobs:
           Copy-Item 'LICENSES' (Join-Path $out 'LICENSES') -Recurse
           @('Development preview, not a production release.', 'Extract into a NEW separate folder; do not overwrite an existing Python installation.', 'UI and owner use local inherited pipes; normal closing stops the owner session.', 'Mihomo/Xray installed from official pinned archives by the application.') | Set-Content (Join-Path $out 'README.txt') -Encoding UTF8
           Get-FileHash (Join-Path $out 'SmartRoute.exe') -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  SmartRoute.exe" } | Set-Content (Join-Path $out 'SHA256SUMS.txt') -Encoding ASCII
+      - name: Save offline UI visual regression evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartRoute-Rust-UI-smoke
+          path: ${{ runner.temp }}/sr-native-ui-smoke
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Save Rust development package
         uses: actions/upload-artifact@v4
         with:
