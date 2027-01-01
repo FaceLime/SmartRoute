@@ -22,31 +22,37 @@ use std::{
 pub struct VerifiedCore {
     path: PathBuf,
     digest: String,
+    _dir: crate::safe_fs::DirectoryLock,
+    _file: fs::File,
 }
 impl VerifiedCore {
     /// Callers must get expected digest from an independently verified official asset;
     /// the digest is not a substitute for trusted provenance.
     pub fn from_verified_digest(path: &Path, expected: &str) -> Result<Self> {
-        let m = fs::symlink_metadata(path).map_err(|_| Error::Access)?;
-        if !m.is_file() || m.file_type().is_symlink() || m.len() > 150_000_000 {
-            return Err(Error::Insecure);
+        let parent = path.parent().ok_or(Error::Invalid)?;
+        let dir = crate::safe_fs::DirectoryLock::open(if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        })?;
+        let path = dir.path.join(path.file_name().ok_or(Error::Invalid)?);
+        let mut f = crate::safe_fs::lock_file(&path)?;
+        let m = f.metadata().map_err(|_| Error::Access)?;
+        if m.len() == 0 || m.len() > 150_000_000 {
+            return Err(Error::Limit);
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if m.file_attributes() & 0x400 != 0 {
-                return Err(Error::Insecure);
-            }
-        }
-        let mut f = fs::File::open(path).map_err(|_| Error::Access)?;
         let mut hasher = Sha256::new();
-        std::io::copy(&mut f, &mut hasher).map_err(|_| Error::Io)?;
+        std::io::copy(&mut (&mut f).take(150_000_001), &mut hasher).map_err(|_| Error::Io)?;
         let digest = format!("{:x}", hasher.finalize());
         if digest != expected.to_ascii_lowercase() {
             return Err(Error::Insecure);
         }
-        let path = path.canonicalize().map_err(|_| Error::Access)?;
-        Ok(Self { path, digest })
+        Ok(Self {
+            path,
+            digest,
+            _dir: dir,
+            _file: f,
+        })
     }
     fn recheck(&self) -> Result<()> {
         Self::from_verified_digest(&self.path, &self.digest).map(|_| ())
@@ -502,6 +508,53 @@ impl CoreSession {
             .as_str()
             .map(str::to_owned)
             .ok_or(Error::Invalid)
+    }
+    /// Check only a preset's explicitly allowed route through a dedicated
+    /// authenticated probe selector. Production selectors are never changed.
+    pub fn probe_preset(
+        &mut self,
+        group: &str,
+        node: &str,
+        timeout: Duration,
+    ) -> crate::policy::Probe {
+        use crate::probe::{https, outcome};
+        let Some(preset) = crate::state::presets().iter().find(|p| p.0 == group) else {
+            return outcome("error", "invalid_target", None, None);
+        };
+        let production = format!("SR-{group}");
+        if node == "REJECT"
+            || !self
+                .allowed
+                .get(&production)
+                .is_some_and(|s| s.contains(node))
+            || !self.running()
+        {
+            return outcome("error", "probe_selector_failed", None, None);
+        }
+        let Some(port) = self.compiled.ports.probes.first().copied() else {
+            return outcome("error", "probe_slot_unavailable", None, None);
+        };
+        let path = "/proxies/SR-probe-0";
+        let select = |s: &Self, n: &str| -> Result<()> {
+            s.api(Method::PUT, path, Some(json!({"name":n})))?;
+            if s.api(Method::GET, path, None)?["now"].as_str() != Some(n) {
+                return Err(Error::Conflict);
+            }
+            Ok(())
+        };
+        // Clear an uncertain previous probe before permitting a new request.
+        if select(self, "REJECT").is_err() {
+            return outcome("error", "probe_selector_failed", None, None);
+        }
+        if select(self, node).is_err() {
+            let _ = select(self, "REJECT");
+            return outcome("error", "probe_selector_failed", None, None);
+        }
+        let row = https(port, &self.compiled.secret, &preset.2, &preset.3, timeout);
+        if select(self, "REJECT").is_err() {
+            return outcome("error", "probe_selector_failed", None, None);
+        }
+        row
     }
     pub fn proxy_port(&self) -> u16 {
         self.compiled.ports.mixed

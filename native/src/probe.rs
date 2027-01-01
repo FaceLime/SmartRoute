@@ -1,0 +1,242 @@
+//! Bounded authenticated HTTPS probe. Never follows redirects, relaxes TLS, or
+//! sends subscription/core credentials to an origin. Only outcome categories
+//! and HTTP code/latency survive the response.
+use crate::policy::Probe;
+use reqwest::{
+    blocking::{Client, Response},
+    header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, SERVER},
+    redirect::Policy,
+};
+use std::{
+    io::Read,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+const BODY_LIMIT: usize = 16 * 1024;
+pub(crate) fn outcome(status: &str, reason: &str, delay: Option<f64>, code: Option<u16>) -> Probe {
+    Probe {
+        status: status.into(),
+        reason: Some(reason.into()),
+        http_code: code,
+        delay,
+    }
+}
+fn visible_region_marker(body: &str) -> bool {
+    use scraper::{ElementRef, Html, Selector};
+    let doc = Html::parse_document(body);
+    let ignored = |n: scraper::ElementRef<'_>| {
+        matches!(
+            n.value().name(),
+            "script" | "style" | "template" | "noscript"
+        ) || n.value().attr("hidden").is_some()
+            || n.value().attr("aria-hidden") == Some("true")
+    };
+    let selector=Selector::parse(".cf-error-code, .cf-error-details, .cf-error-type, #cf-error-code, #cf-error-details, #cf-error-type").unwrap();
+    if !doc
+        .select(&selector)
+        .any(|e| !ignored(e) && !e.ancestors().filter_map(ElementRef::wrap).any(ignored))
+    {
+        return false;
+    }
+    let mut visible = String::new();
+    for node in doc.root_element().descendants() {
+        if let Some(t) = node.value().as_text() {
+            if !node.ancestors().filter_map(ElementRef::wrap).any(ignored) {
+                visible.push_str(t);
+                visible.push(' ');
+            }
+        }
+    }
+    let norm = visible
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    static MARKER: OnceLock<regex::Regex> = OnceLock::new();
+    static DENIED: OnceLock<regex::Regex> = OnceLock::new();
+    MARKER.get_or_init(||regex::Regex::new(r"\berror\s+1009\b").unwrap()).is_match(&norm)&&DENIED.get_or_init(||regex::Regex::new(r"\baccess denied\s*[:–—-]?\s*country or region banned\b|\bhas banned the country or region your ip address is in\b.{0,220}\bfrom accessing this website\b").unwrap()).is_match(&norm)
+}
+fn region_denial(mut response: Response, timeout: Duration) -> bool {
+    let h = response.headers();
+    let header = |k| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !header(SERVER).trim().eq_ignore_ascii_case("cloudflare")
+        || !header(CONTENT_TYPE)
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("text/html")
+        || !matches!(
+            header(CONTENT_ENCODING)
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "" | "identity"
+        )
+    {
+        return false;
+    }
+    let len = match h.get(CONTENT_LENGTH) {
+        Some(v) => match v.to_str().ok().and_then(|s| s.parse::<usize>().ok()) {
+            Some(n) if n <= BODY_LIMIT => Some(n),
+            _ => return false,
+        },
+        None => None,
+    };
+    let deadline = Instant::now() + timeout.min(Duration::from_secs(2));
+    let mut body = vec![];
+    let mut chunk = [0; 4096];
+    loop {
+        if Instant::now() > deadline || body.len() > BODY_LIMIT {
+            return false;
+        }
+        let max = chunk.len().min(BODY_LIMIT + 1 - body.len());
+        let n = match response.read(&mut chunk[..max]) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    if body.len() > BODY_LIMIT || len.is_some_and(|n| n != body.len()) || Instant::now() > deadline
+    {
+        return false;
+    }
+    std::str::from_utf8(&body).is_ok_and(visible_region_marker)
+}
+fn expected(code: u16, spec: &str) -> bool {
+    spec.split('/').any(|p| {
+        let (l, h) = p.split_once('-').unwrap_or((p, p));
+        l.parse::<u16>()
+            .ok()
+            .zip(h.parse::<u16>().ok())
+            .is_some_and(|(l, h)| (l..=h).contains(&code))
+    })
+}
+fn classify(code: u16, region: bool, spec: &str, delay: Option<f64>) -> Probe {
+    let codeopt = Some(code);
+    if code == 407 {
+        return outcome("error", "local_proxy_auth", delay, codeopt);
+    }
+    if code == 451 {
+        return outcome("uncertain", "http_legal_restriction", delay, codeopt);
+    }
+    if code == 403 && region {
+        return outcome("uncertain", "http_region_denied", delay, codeopt);
+    }
+    if matches!(code, 403 | 429) {
+        return outcome("uncertain", "http_access_or_rate_limit", delay, codeopt);
+    }
+    if code < 500 && expected(code, spec) {
+        return outcome("ok", "expected_http_status", delay, codeopt);
+    }
+    if matches!(code, 401 | 405) {
+        return outcome("uncertain", "http_access_or_rate_limit", delay, codeopt);
+    }
+    outcome("fail", "unexpected_http_status", delay, codeopt)
+}
+pub(crate) fn https(port: u16, secret: &str, target: &str, spec: &str, timeout: Duration) -> Probe {
+    let target = match url::Url::parse(target) {
+        Ok(u)
+            if u.scheme() == "https"
+                && u.host_str().is_some()
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.fragment().is_none() =>
+        {
+            u
+        }
+        _ => return outcome("error", "invalid_target", None, None),
+    };
+    if !(Duration::from_secs(2)..=Duration::from_secs(20)).contains(&timeout) {
+        return outcome("error", "invalid_target", None, None);
+    }
+    // Proxy credentials are CONNECT-only. Default certificate verification stays on.
+    let proxy = match reqwest::Proxy::https(format!("http://127.0.0.1:{port}"))
+        .map(|p| p.basic_auth("smartroute", secret))
+    {
+        Ok(p) => p,
+        Err(_) => return outcome("error", "probe_internal_error", None, None),
+    };
+    let client = match Client::builder()
+        .no_proxy()
+        .proxy(proxy)
+        .redirect(Policy::none())
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .user_agent("SmartRoute-HTTPS-Probe/1")
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return outcome("error", "probe_internal_error", None, None),
+    };
+    let started = Instant::now();
+    let response = match client
+        .get(target)
+        .header("Accept-Encoding", "identity")
+        .send()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return outcome(
+                "fail",
+                if e.is_timeout() {
+                    "network_timeout"
+                } else if e.is_connect() {
+                    "proxy_connect_failed"
+                } else {
+                    "network_error"
+                },
+                None,
+                None,
+            )
+        }
+    };
+    let delay = Some(started.elapsed().as_millis().max(1) as f64);
+    let code = response.status().as_u16();
+    let region = code == 403 && region_denial(response, timeout);
+    classify(code, region, spec, delay)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{Reachability, ServiceStatus};
+    #[test]
+    fn http_codes() {
+        for code in [403, 429, 451] {
+            let p = classify(code, false, "200-499", Some(8.));
+            assert_eq!(p.evidence().reachability, Reachability::Responded);
+            assert_ne!(p.evidence().service_status, ServiceStatus::ExpectedResponse);
+        }
+        assert_eq!(
+            classify(401, false, "401", None).evidence().service_status,
+            ServiceStatus::ExpectedResponse
+        );
+        assert_eq!(
+            classify(403, true, "200-399", None)
+                .evidence()
+                .service_status,
+            ServiceStatus::RegionalRestriction
+        );
+        assert_eq!(
+            classify(407, false, "200-399", None)
+                .evidence()
+                .reachability,
+            Reachability::Unknown
+        );
+    }
+    #[test]
+    fn region_evidence_is_visible_and_specific() {
+        assert!(visible_region_marker("<html><body><div class='cf-error-details'><h1>Error 1009</h1><h2>Access Denied: Country or region banned</h2></div></body></html>"));
+        assert!(!visible_region_marker("<div class='cf-error-code'><script>Error 1009 Access Denied: Country or region banned</script></div>"));
+        assert!(!visible_region_marker("<div hidden class='cf-error-code'>Error 1009 Access Denied: Country or region banned</div>"));
+        assert!(!visible_region_marker(
+            "<h1>Error 1009 Access Denied: Country or region banned</h1>"
+        ));
+        assert!(!visible_region_marker(
+            "<div class='cf-error-code'>Error 1010 Access Denied</div>"
+        ));
+    }
+}

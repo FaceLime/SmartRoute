@@ -12,10 +12,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 slint::include_modules!();
+mod worker;
+use worker::{Command, Event};
 struct Runtime {
     state: State,
     vault: Option<Vault>,
     preview: Option<String>,
+    data: Option<std::path::PathBuf>,
+    results: std::collections::BTreeMap<String, String>,
 }
 fn txt(s: impl AsRef<str>) -> SharedString {
     s.as_ref().into()
@@ -48,7 +52,7 @@ fn mode(m: Mode) -> &'static str {
         Mode::Block => "REJECT",
     }
 }
-fn render(ui: &AppWindow, state: &State) {
+fn render(ui: &AppWindow, state: &State, results: &std::collections::BTreeMap<String, String>) {
     let s = state.summary();
     ui.set_subscriptions(s.subscriptions as i32);
     ui.set_count_nodes(s.nodes as i32);
@@ -91,10 +95,29 @@ fn render(ui: &AppWindow, state: &State) {
                         .map(|n| n.label.as_str())
                         .unwrap_or(id)
                 };
+                let opts = smartroute_native::policy::allowed(g, &nodes, &p.0);
+                let selected_index = opts.iter().position(|v| v == id).unwrap_or(0) as i32;
+                let labels = opts
+                    .iter()
+                    .map(|id| {
+                        txt(nodes
+                            .iter()
+                            .find(|n| &n.id == id)
+                            .map(|n| n.label.as_str())
+                            .unwrap_or(id))
+                    })
+                    .collect::<Vec<_>>();
                 GroupRow {
+                    id: txt(&p.0),
                     name: txt(&p.1),
                     mode: txt(mode(g.mode)),
                     route: txt(route),
+                    options: ModelRc::new(VecModel::from(labels)),
+                    selected_index,
+                    result: txt(results
+                        .get(&p.0)
+                        .map(String::as_str)
+                        .unwrap_or("Не проверен")),
                 }
             })
             .collect::<Vec<_>>(),
@@ -109,7 +132,10 @@ fn app(
     let runtime = Rc::new(RefCell::new(runtime));
     ui.set_status(txt(initial_status));
     ui.set_ready(runtime.borrow().vault.is_some());
-    render(&ui, &runtime.borrow().state);
+    {
+        let r = runtime.borrow();
+        render(&ui, &r.state, &r.results);
+    }
     let r = runtime.clone();
     let weak = ui.as_weak();
     ui.on_preview_import(move |links| {
@@ -165,7 +191,7 @@ fn app(
                     ui.set_import_ready(false);
                     ui.set_links(txt(""));
                     ui.set_status(txt("Подписка сохранена в новом хранилище"));
-                    render(&ui, &r.state)
+                    render(&ui, &r.state, &r.results)
                 }
                 Err(e) => ui.set_status(error(e)),
             }
@@ -194,18 +220,146 @@ fn app(
                     ui.set_status(txt(
                         "Копия старых подписок и правил импортирована; ядра не запускались.",
                     ));
-                    render(&ui, &r.state)
+                    render(&ui, &r.state, &r.results)
                 }
                 Err(e) => ui.set_status(error(e)),
             }
         }
     });
+    let worker = runtime.borrow().data.clone().map(worker::spawn);
+    let timer = slint::Timer::default();
+    let mut shutdown = None;
+    if let Some((tx, rx)) = worker {
+        shutdown = Some(tx.clone());
+        let weak = ui.as_weak();
+        let t = tx.clone();
+        ui.on_install_core(move |x| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_busy(true);
+                ui.set_status(txt("Загрузка официального архива…"));
+                if t.send(Command::Install(x)).is_err() {
+                    ui.set_busy(false);
+                    ui.set_status(txt("Рабочий процесс недоступен"));
+                }
+            }
+        });
+        let weak = ui.as_weak();
+        let r = runtime.clone();
+        let t = tx.clone();
+        ui.on_toggle_core(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_busy(true);
+                let cmd = if ui.get_running() {
+                    Command::Stop
+                } else {
+                    Command::Start(r.borrow().state.clone())
+                };
+                if t.send(cmd).is_err() {
+                    ui.set_busy(false);
+                    ui.set_status(txt("Рабочий процесс недоступен"));
+                }
+            }
+        });
+        let weak = ui.as_weak();
+        let t = tx.clone();
+        ui.on_check_windows(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_busy(true);
+                if t.send(Command::Readiness).is_err() {
+                    ui.set_busy(false);
+                }
+            }
+        });
+        let weak = ui.as_weak();
+        let r = runtime.clone();
+        let t = tx.clone();
+        ui.on_probe_group(move |g| {
+            if let Some(ui) = weak.upgrade() {
+                let r = r.borrow();
+                if let Some(group) = r.state.groups.get(g.as_str()) {
+                    let n = if group.pin.is_empty() {
+                        &group.selected
+                    } else {
+                        &group.pin
+                    };
+                    if n.is_empty() || n == "REJECT" {
+                        ui.set_status(txt("Сначала выберите маршрут"));
+                        return;
+                    }
+                    ui.set_busy(true);
+                    if t.send(Command::Probe(
+                        g.to_string(),
+                        n.clone(),
+                        r.state.settings.timeout,
+                    ))
+                    .is_err()
+                    {
+                        ui.set_busy(false);
+                    }
+                }
+            }
+        });
+        let weak = ui.as_weak();
+        let r = runtime.clone();
+        let t = tx.clone();
+        ui.on_choose_route(move |g, index| {
+            if let Some(ui) = weak.upgrade() {
+                let mut r = r.borrow_mut();
+                let Some(group) = r.state.groups.get(g.as_str()) else {
+                    return;
+                };
+                let opts =
+                    smartroute_native::policy::allowed(group, &r.state.all_nodes(), g.as_str());
+                let Some(n) = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| opts.get(i))
+                    .cloned()
+                else {
+                    return;
+                };
+                if ui.get_running() {
+                    ui.set_busy(true);
+                    if t.send(Command::Select(g.to_string(), n)).is_err() {
+                        ui.set_busy(false);
+                    }
+                } else {
+                    let mut s = r.state.clone();
+                    let group = s.groups.get_mut(g.as_str()).unwrap();
+                    group.selected = n;
+                    if group.mode == Mode::Fixed {
+                        group.pin = group.selected.clone();
+                    }
+                    match r
+                        .vault
+                        .as_ref()
+                        .ok_or(smartroute_native::Error::Access)
+                        .and_then(|v| v.save(&s))
+                    {
+                        Ok(()) => {
+                            r.state = s;
+                            r.results.remove(g.as_str());
+                            ui.set_status(txt("Маршрут сохранён"));
+                            render(&ui, &r.state, &r.results)
+                        }
+                        Err(e) => ui.set_status(error(e)),
+                    }
+                }
+            }
+        });
+        let weak = ui.as_weak();
+        let r = runtime.clone();
+        let rx = std::cell::RefCell::new(rx);
+        timer.start(slint::TimerMode::Repeated,Duration::from_millis(100),move||{if let Some(ui)=weak.upgrade(){while let Ok(event)=rx.borrow_mut().try_recv(){ui.set_busy(false);match event{Event::Done(s)=>ui.set_status(txt(s)),Event::Running(running,s)=>{ui.set_running(running);ui.set_status(txt(s));},Event::Stopped=>{ui.set_running(false);ui.set_status(txt("Собственные ядра остановлены"));},Event::Readiness(s)=>{ui.set_readiness(txt(s));ui.set_status(txt("Проверка Windows выполнена"));},Event::Failed(e)=>ui.set_status(error(e)),Event::Probe(g,s)=>{let mut r=r.borrow_mut();r.results.insert(g,s);render(&ui,&r.state,&r.results)},Event::Selected(g,n)=>{let mut r=r.borrow_mut();let mut candidate=r.state.clone();if let Some(group)=candidate.groups.get_mut(&g){group.selected=n;if group.mode==Mode::Fixed{group.pin=group.selected.clone();}}let stored=r.vault.as_ref().ok_or(smartroute_native::Error::Access).and_then(|v|v.save(&candidate));r.state=candidate;r.results.remove(&g);ui.set_status(if stored.is_ok(){txt("Маршрут переключён ядром и сохранён")}else{txt("Ядро переключило маршрут, но сохранить настройки не удалось")});render(&ui,&r.state,&r.results)}}}}});
+    }
     if smoke {
         slint::Timer::single_shot(Duration::from_millis(250), || {
             let _ = slint::quit_event_loop();
         });
     }
     ui.run()?;
+    if let Some(tx) = shutdown {
+        let _ = tx.send(Command::Shutdown);
+    }
     Ok(())
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -219,6 +373,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state: State::initial(),
                 vault: None,
                 preview: None,
+                data: None,
+                results: Default::default(),
             },
             "Проверка окна",
             true,
@@ -239,8 +395,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app(
         Runtime {
             state,
+            data: vault.as_ref().map(|_| data),
             vault,
             preview: None,
+            results: Default::default(),
         },
         &status,
         false,
