@@ -109,7 +109,7 @@ jobs:
           New-Item -ItemType Directory -Path $out | Out-Null
           Copy-Item $exec (Join-Path $out 'SmartRoute.exe')
           Copy-Item 'LICENSES' (Join-Path $out 'LICENSES') -Recurse
-          @('Development preview, not a production release.', 'Extract into a NEW separate folder; do not overwrite an existing Python installation.', 'UI and owner use local inherited pipes; normal closing stops the owner session.', 'Mihomo/Xray installed from official pinned archives by the application.') | Set-Content (Join-Path $out 'README.txt') -Encoding UTF8
+          @('Development preview, not a production release.', 'For a new install extract into a separate folder; do not overwrite Python SmartRoute. For a manual Rust update close TUN and the app, replace only package files and retain data/.', 'Full Rust updates from 0.3.5: Settings / Updates; stop TUN and cores, reopen without administrator privileges. The full updater preserves data/ and restarts the owner.', 'UI and owner use local inherited pipes; normal closing stops the owner session.', 'Mihomo/Xray installed from official pinned archives by the application.') | Set-Content (Join-Path $out 'README.txt') -Encoding UTF8
           Get-FileHash (Join-Path $out 'SmartRoute.exe') -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  SmartRoute.exe" } | Set-Content (Join-Path $out 'SHA256SUMS.txt') -Encoding ASCII
       - name: Save offline UI visual regression evidence
         if: always()

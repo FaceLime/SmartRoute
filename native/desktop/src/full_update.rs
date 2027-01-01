@@ -58,7 +58,7 @@ fn start_helper(root:&Path,expected:Version,sha:&str,smoke:bool)->Result<Prepare
     let helper=full::create_helper(root)?;
     let stage=helper.path().parent().ok_or(Error::Invalid)?.to_owned();
     let launched=Command::new(helper.path()).arg(if smoke{"--full-update-smoke-helper"}else{"--full-update-helper"})
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if smoke{Stdio::inherit()}else{Stdio::null()}).spawn();
     drop(helper);
     let mut child=match launched{Ok(c)=>c,Err(_)=>{full::discard_unapplied(&stage);return Err(Error::Io)}};
     let Some(input)=child.stdin.take() else{let _=child.kill();let _=child.wait();full::discard_unapplied(&stage);return Err(Error::Io)};
@@ -117,7 +117,8 @@ fn install(root:&Path,stage:&Path,package:full::PreparedPackage,expected:Version
         let _exe=tx.lock_verified_exe()?;
         health(&exe,expected)
     });
-    if applied.is_err(){
+    if let Err(e)=applied{
+        if smoke{eprintln!("FULL_UPDATE_FIXTURE_APPLY_OR_HEALTH_FAILURE {e:?}");}
         tx.rollback()?;
         drop(vault);
         restart(&exe,true,smoke)?;
@@ -289,20 +290,33 @@ pub fn smoke(exe:&Path)->Result<()>{
             std::thread::sleep(Duration::from_millis(100));
         };
         eprintln!("FULL_UPDATE_FIXTURE_RESULT rollback={rollback}: {result}");
-        if rollback{
-            if result!="Err(Invalid)"||fs::read(&target).map_err(|_|Error::Io)?!=old
-                ||fs::read(root.join("README.txt")).map_err(|_|Error::Io)?!=b"original docs"
-                ||root.join("SHA256SUMS.txt").exists()||root.join("LICENSES").exists(){return Err(Error::Recovery)}
+        let exe_expected=if rollback{&old}else{&original};
+        let exe_exact=fs::read(&target).map_err(|_|Error::Io)?.as_slice()==exe_expected.as_slice();
+        let docs_expected=if rollback{
+            fs::read(root.join("README.txt")).map_err(|_|Error::Io)?==b"original docs"
+                &&!root.join("SHA256SUMS.txt").exists()&&!root.join("LICENSES").exists()
         }else{
-            if result!="Ok(())"||fs::read(&target).map_err(|_|Error::Io)?!=original
-                ||!root.join("SHA256SUMS.txt").is_file()||!root.join("LICENSES/Slint-GPL-3.0-only.txt").is_file(){return Err(Error::Recovery)}
-            full::cleanup_completed(&root);
-        }
+            root.join("SHA256SUMS.txt").is_file()&&root.join("LICENSES/Slint-GPL-3.0-only.txt").is_file()
+        };
         let v=Vault::open(&data)?;
-        if !v.load()?.native_tun.is_some_and(|p|p.quad9 && p.auto_recover && !p.hybrid)
-            ||fs::read(data.join("native-settings.dpapi")).map_err(|_|Error::Io)?!=sealed
-            ||fs::read(data.join("cores/test-sentinel")).map_err(|_|Error::Io)?!=b"retain core"
-            ||!full::no_recovery_marker(&data)||dacl(&target)?!=exe_acl||dacl(&root.join("README.txt"))?!=readme_acl||dacl(&data.join("native-settings.dpapi"))?!=vault_acl{return Err(Error::Recovery)}
+        let state_exact=v.load()?.native_tun.is_some_and(|p|p.quad9&&p.auto_recover&&!p.hybrid);
+        let dpapi_exact=fs::read(data.join("native-settings.dpapi")).map_err(|_|Error::Io)?==sealed;
+        let core_exact=fs::read(data.join("cores/test-sentinel")).map_err(|_|Error::Io)?==b"retain core";
+        let marker_absent=full::no_recovery_marker(&data);
+        let actual_exe_acl=dacl(&target)?;
+        let actual_readme_acl=dacl(&root.join("README.txt"))?;
+        let actual_vault_acl=dacl(&data.join("native-settings.dpapi"))?;
+        let exe_acl_exact=actual_exe_acl==exe_acl;
+        let readme_acl_exact=actual_readme_acl==readme_acl;
+        let vault_acl_exact=actual_vault_acl==vault_acl;
+        eprintln!("FULL_UPDATE_RETENTION rollback={rollback} exe={exe_exact} docs={docs_expected} state={state_exact} dpapi={dpapi_exact} cores={core_exact} no_marker={marker_absent} exe_acl={exe_acl_exact} readme_acl={readme_acl_exact} vault_acl={vault_acl_exact}");
+        if !exe_acl_exact{eprintln!("FULL_UPDATE_EXE_DACL expected={exe_acl} actual={actual_exe_acl}")}
+        if !readme_acl_exact{eprintln!("FULL_UPDATE_README_DACL expected={readme_acl} actual={actual_readme_acl}")}
+        if !vault_acl_exact{eprintln!("FULL_UPDATE_VAULT_DACL expected={vault_acl} actual={actual_vault_acl}")}
+        if result!=(if rollback{"Err(Invalid)"}else{"Ok(())"})
+            ||!exe_exact||!docs_expected||!state_exact||!dpapi_exact||!core_exact||!marker_absent
+            ||!exe_acl_exact||!readme_acl_exact||!vault_acl_exact{return Err(Error::Recovery)}
+        if !rollback{full::cleanup_completed(&root);}
         drop(v);
         // Wait for detached helper image to exit before removing CI fixture.
         let start=std::time::Instant::now();

@@ -173,7 +173,81 @@ fn optional_digest(path: &Path, cap:usize)->Result<Option<String>> {
         Err(e)=>Err(e),
     }
 }
-struct Changed { dst:PathBuf, backup:PathBuf, old:Option<String>, new:String, cap:usize }
+// ReplaceFileW preserves DACLs by contract, but a private staging file
+// can have different inheritance control flags. Snapshot and check the exact
+// original DACL. Restore only that same DACL if Windows normalized it, using
+// a verified non-reparse file handle; never grant any additional permissions.
+#[cfg(windows)]
+mod acl {
+    use super::*;
+    use std::{ffi::c_void,os::windows::{fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle},ptr};
+    const DACL:u32=4;
+    const PROTECTED:u32=0x80000000;
+    const UNPROTECTED:u32=0x20000000;
+    #[link(name="advapi32")]
+    unsafe extern "system"{
+        fn GetSecurityInfo(h:*mut c_void,kind:u32,info:u32,owner:*mut *mut c_void,group:*mut *mut c_void,dacl:*mut *mut c_void,sacl:*mut *mut c_void,sd:*mut *mut c_void)->u32;
+        fn SetSecurityInfo(h:*mut c_void,kind:u32,info:u32,owner:*mut c_void,group:*mut c_void,dacl:*mut c_void,sacl:*mut c_void)->u32;
+        fn GetSecurityDescriptorControl(sd:*mut c_void,control:*mut u16,revision:*mut u32)->i32;
+        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(sd:*mut c_void,revision:u32,info:u32,out:*mut *mut u16,len:*mut u32)->i32;
+    }
+    #[link(name="kernel32")]
+    unsafe extern "system"{fn LocalFree(p:*mut c_void)->*mut c_void;}
+    fn handle(path:&Path,write:bool)->Result<File>{
+        safe_fs::plain_file(path)?;
+        let file=OpenOptions::new().access_mode(0x20000|0x80|if write{0x40000}else{0})
+            .share_mode(1).custom_flags(0x00200000).open(path).map_err(|_|Error::Access)?;
+        let m=file.metadata().map_err(|_|Error::Access)?;
+        if !m.is_file()||m.file_type().is_symlink()||m.file_attributes()&0x400!=0{return Err(Error::Insecure)}
+        Ok(file)
+    }
+    struct Mem(*mut c_void);
+    impl Drop for Mem{fn drop(&mut self){if !self.0.is_null(){unsafe{LocalFree(self.0);}}}}
+    pub(super) struct Snapshot{_descriptor:Mem,dacl:*mut c_void,protected:bool,sddl:String}
+    impl Snapshot{
+        pub(super) fn read(path:&Path)->Result<Self>{let f=handle(path,false)?;Self::from_file(&f)}
+        fn from_file(file:&File)->Result<Self>{
+            unsafe{
+                let mut sd=ptr::null_mut();let mut dacl=ptr::null_mut();
+                if GetSecurityInfo(file.as_raw_handle(),1,DACL,ptr::null_mut(),ptr::null_mut(),&mut dacl,ptr::null_mut(),&mut sd)!=0{return Err(Error::Access)}
+                let descriptor=Mem(sd);
+                if sd.is_null() || dacl.is_null(){return Err(Error::Insecure)}
+                let mut control=0;let mut rev=0;
+                if GetSecurityDescriptorControl(sd,&mut control,&mut rev)==0{return Err(Error::Access)}
+                let mut out=ptr::null_mut();let mut len=0;
+                let ok=ConvertSecurityDescriptorToStringSecurityDescriptorW(sd,1,DACL,&mut out,&mut len);
+                let _text=Mem(out.cast());
+                if ok==0 || out.is_null() || len==0 || len>65536{return Err(Error::Access)}
+                let text=String::from_utf16_lossy(std::slice::from_raw_parts(out,len as usize)).trim_end_matches('\0').to_owned();
+                Ok(Self{_descriptor:descriptor,dacl,protected:control&0x1000!=0,sddl:text})
+            }
+        }
+        pub(super) fn ensure(&self,path:&Path)->Result<()>{
+            if Self::read(path)?.sddl==self.sddl{return Ok(())}
+            let file=handle(path,true)?;
+            let info=DACL|if self.protected{PROTECTED}else{UNPROTECTED};
+            if unsafe{SetSecurityInfo(file.as_raw_handle(),1,info,ptr::null_mut(),ptr::null_mut(),self.dacl,ptr::null_mut())}!=0{return Err(Error::Access)}
+            let after=Self::from_file(&file)?;
+            if after.sddl!=self.sddl{
+                if std::env::var("GITHUB_ACTIONS").as_deref()==Ok("true"){
+                    eprintln!("FULL_UPDATE_ACL_MISMATCH expected={} actual={}",self.sddl,after.sddl);
+                }
+                return Err(Error::Recovery)
+            }
+            Ok(())
+        }
+    }
+}
+#[cfg(not(windows))]
+mod acl {
+    use super::*;
+    pub(super) struct Snapshot;
+    impl Snapshot{
+        pub(super) fn read(_: &Path)->Result<Self>{Err(Error::Platform)}
+        pub(super) fn ensure(&self,_:&Path)->Result<()>{Err(Error::Platform)}
+    }
+}
+struct Changed { dst:PathBuf, backup:PathBuf, old:Option<String>, new:String, cap:usize, acl:Option<acl::Snapshot> }
 /// Retain backup artifacts until success is verified. Individual renames are
 /// atomic on the same volume; rollback is deliberately explicit and verified.
 pub struct Transaction {
@@ -219,7 +293,8 @@ impl Transaction {
             if old.as_deref()==Some(new.as_str()){continue}
             // Include the in-flight file: ReplaceFileW can return failure
             // after moving the original to its backup name.
-            self.changes.push(Changed{dst:dst.clone(),backup:backup.clone(),old:old.clone(),new:new.clone(),cap});
+            let acl=if old.is_some(){Some(acl::Snapshot::read(&dst)?)}else{None};
+            self.changes.push(Changed{dst:dst.clone(),backup:backup.clone(),old:old.clone(),new:new.clone(),cap,acl});
             if old.is_some(){
                 let deadline=std::time::Instant::now()+Duration::from_secs(if rel==ROOT_EXE{15}else{1});
                 loop {
@@ -242,6 +317,7 @@ impl Transaction {
                 if result.is_err(){let _=fs::remove_file(&temp);return result}
             }
             if file_digest(&dst,cap)?!=new { return Err(Error::Insecure); }
+            if let Some(original)=self.changes.last().and_then(|c|c.acl.as_ref()){original.ensure(&dst)?;}
             if let Some(old)=old { if file_digest(&backup,cap)?!=old {return Err(Error::Recovery)} }
         }
         Ok(())
@@ -258,7 +334,7 @@ impl Transaction {
             let result=(|| -> Result<()> {
                 let current=optional_digest(&c.dst,c.cap)?;
                 match &c.old {
-                    Some(old) if current.as_ref()==Some(old)=>Ok(()),
+                    Some(old) if current.as_ref()==Some(old)=>c.acl.as_ref().ok_or(Error::Recovery)?.ensure(&c.dst),
                     Some(old)=>{
                         if file_digest(&c.backup,c.cap)?!=*old {return Err(Error::Recovery)}
                         if current.as_ref()==Some(&c.new){
@@ -273,7 +349,7 @@ impl Transaction {
                             }
                         }else if current.is_none(){move_new(&c.backup,&c.dst)?;}else{return Err(Error::Recovery)}
                         if file_digest(&c.dst,c.cap)?!=*old{return Err(Error::Recovery)}
-                        Ok(())
+                        c.acl.as_ref().ok_or(Error::Recovery)?.ensure(&c.dst)
                     }
                     None if current.is_none()=>Ok(()),
                     None if current.as_ref()==Some(&c.new)=>{fs::remove_file(&c.dst).map_err(|_|Error::Access)?;Ok(())}
