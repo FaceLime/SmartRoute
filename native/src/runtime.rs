@@ -529,7 +529,6 @@ impl CoreSession {
             .map_err(|e| fail(Compile, e))?;
         let mut session = Self::start_compiled(compiled, held, root, mihomo, xray)
             .map_err(|e| fail(CoreBootstrap, e))?;
-        plan.fresh(&session.owned_pids()).map_err(|e| fail(PostBootstrapPreflight, e))?;
         let actual = session.api(Method::GET, "/proxies", None)
             .map_err(|e| fail(RouteSelection, e))?;
         for (g, wanted) in &plan.plan.routes.selected {
@@ -537,6 +536,12 @@ impl CoreSession {
                 return Err(fail(RouteSelection, Error::Conflict));
             }
         }
+        // Use the last verified pre-activation topology for ownership and
+        // rollback. The original review remains authoritative via fresh().
+        // A dormant adapter may disappear during bootstrap; do not treat its
+        // old nonpersistent Windows index as a live preexisting interface.
+        let before_activation = plan.fresh(&session.owned_pids())
+            .map_err(|e| fail(PostBootstrapPreflight, e))?;
         let marker_data=serde_json::to_vec(&json!({"version":1,"device":device,"session":uuid::Uuid::new_v4().simple().to_string()}))
             .map_err(|_| fail(RecoveryMarker, Error::Invalid))?;
         let mut file = OpenOptions::new()
@@ -549,7 +554,7 @@ impl CoreSession {
             .map_err(|_| fail(RecoveryMarker, Error::Recovery))?;
         drop(file);
         session.system = Some(SystemRun {
-            before: plan.plan.before,
+            before: before_activation,
             device: device.clone(),
             allow_new_local_dns: plan.allow_new_local_dns,
             marker,

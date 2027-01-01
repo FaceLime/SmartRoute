@@ -95,7 +95,7 @@ fn disposable_windows_tun_capture_and_restore() {
     };
     let inert = launch();
     let started = Instant::now();
-    let session = CoreSession::start_tun(plan, &data, &core, None);
+    let session = CoreSession::start_tun_detailed(plan, &data, &core, None);
     match session {
         Ok(s) => {
             assert!(s.system_active());
@@ -117,7 +117,7 @@ fn disposable_windows_tun_capture_and_restore() {
             println!("DISPOSABLE_TUN_RESTORATION_CONFIRMED");
         }
         Err(e) => {
-            println!("DISPOSABLE_TUN_ACTIVATION_FAILED category={e}");
+            println!("DISPOSABLE_TUN_ACTIVATION_FAILED category={e:?}");
             assert!(
                 !data.join("tun-recovery.json").exists(),
                 "recovery marker remains"
@@ -127,7 +127,7 @@ fn disposable_windows_tun_capture_and_restore() {
     }
     assert!(!data.join("tun-recovery.json").exists());
     let again = PreparedTun::prepare(&state, Dns::Cloudflare, false, |_, _| false).unwrap().confirm(false, false, false).unwrap();
-    let second = CoreSession::start_tun(again, &data, &core, None).expect("reconnect after inert VPN process closed");
+    let second = CoreSession::start_tun_detailed(again, &data, &core, None).expect("reconnect after inert VPN process closed");
     assert_eq!(second.system_observation(), windows_network::Observation::Ready);
     second.stop().expect("second rollback verification");
     println!("DISPOSABLE_TUN_RECONNECT_CONFIRMED");

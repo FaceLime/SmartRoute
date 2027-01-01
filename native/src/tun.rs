@@ -230,17 +230,19 @@ impl AuthorizedTun {
     pub fn requires_xray(&self) -> bool {
         self.plan.resolution.count() > 0
     }
-    pub(crate) fn fresh(&self, owned: &[u32]) -> Result<()> {
-        if self.plan.created.elapsed() > Duration::from_secs(120)
-            || !windows_network::activation_current(
-                &self.plan.before,
-                &windows_network::read_snapshot(owned)?,
-                self.allow_new_local_dns,
-            )
-        {
+    pub(crate) fn fresh(&self, owned: &[u32]) -> Result<Snapshot> {
+        if self.plan.created.elapsed() > Duration::from_secs(120) {
             return Err(Error::Conflict);
         }
-        Ok(())
+        let snapshot = windows_network::read_snapshot(owned)?;
+        if !windows_network::activation_current(
+            &self.plan.before,
+            &snapshot,
+            self.allow_new_local_dns,
+        ) {
+            return Err(Error::Conflict);
+        }
+        Ok(snapshot)
     }
 }
 pub(crate) fn compile(

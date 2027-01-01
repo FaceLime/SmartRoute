@@ -591,6 +591,11 @@ pub enum Observation {
     Ready,
     AdapterMissing,
     Identity,
+    IdentityPreviousAlias,
+    IdentityPreviousLuid,
+    IdentityPreviousGuid,
+    IdentityPreviousIndex,
+    IdentityAddress,
     Ipv4Capture,
     Ipv6Capture,
     Dns,
@@ -694,6 +699,26 @@ pub(crate) fn activation_current(before: &Snapshot, after: &Snapshot, allow_new_
         && stable_nonlocal_topology(before, after)
         && !new_network_warning(&pre, &post, allow_new_local_dns)
 }
+// Microsoft documents NET_IFINDEX as nonpersistent, but NET_LUID is the
+// persistent identification for an interface:
+// https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_if_row2
+// https://learn.microsoft.com/en-us/windows-hardware/drivers/network/mapping-a-net-luid-value-to-an-interface-index
+// Reusing only an index is safe if a previous inert virtual adapter demonstrably
+// disappeared; never omit a preexisting live adapter or one with matching LUID/GUID.
+fn recycled_index_safe(before: &Snapshot, after: &Snapshot, previous: &Adapter) -> bool {
+    !previous.up
+        && !previous.hardware
+        && !previous.loopback
+        && identity(before, previous)
+        && previous.dns.is_empty()
+        && !previous.families.iter().any(|f| f.connected || f.forwarding || f.weak_send || f.weak_receive)
+        && !before.routes.iter().any(|r| r.luid == previous.luid)
+        && !after.adapters.iter().any(|a| {
+            a.luid == previous.luid
+                || a.guid.eq_ignore_ascii_case(&previous.guid)
+                || a.name.eq_ignore_ascii_case(&previous.name)
+        })
+}
 pub fn observed_tun(
     before: &Snapshot,
     after: &Snapshot,
@@ -703,20 +728,31 @@ pub fn observed_tun(
     let matches: Vec<_> = after
         .adapters
         .iter()
-        .filter(|a| a.name == device && a.up)
+        .filter(|a| a.name.eq_ignore_ascii_case(device))
         .collect();
-    if matches.len() != 1 {
+    if matches.is_empty() || matches.len() == 1 && !matches[0].up {
         return Observation::AdapterMissing;
     }
-    let own = matches[0];
-    if own.hardware
-        || own.loopback
-        || !identity(after, own)
-        || before.adapters.iter().any(|a| {
-            a.name == device || a.luid == own.luid || a.guid == own.guid || a.index == own.index
-        })
-    {
+    if matches.len() != 1 {
         return Observation::Identity;
+    }
+    let own = matches[0];
+    if own.name != device || own.hardware || own.loopback || !identity(after, own) {
+        return Observation::Identity;
+    }
+    if before.adapters.iter().any(|a| a.name.eq_ignore_ascii_case(device)) {
+        return Observation::IdentityPreviousAlias;
+    }
+    if before.adapters.iter().any(|a| a.luid == own.luid) {
+        return Observation::IdentityPreviousLuid;
+    }
+    if before.adapters.iter().any(|a| a.guid.eq_ignore_ascii_case(&own.guid)) {
+        return Observation::IdentityPreviousGuid;
+    }
+    if before.adapters.iter().any(|a| {
+        a.index == own.index && !recycled_index_safe(before, after, a)
+    }) {
+        return Observation::IdentityPreviousIndex;
     }
     let v4addr: IpAddr = "198.18.0.1".parse().unwrap();
     let v6addr: IpAddr = "fdfe:dcba:9876::1".parse().unwrap();
@@ -725,7 +761,7 @@ pub fn observed_tun(
         .iter()
         .any(|a| a.ip == v4addr && a.prefix == 30)
     {
-        return Observation::Identity;
+        return Observation::IdentityAddress;
     }
     let routes: BTreeSet<_> = after
         .routes
@@ -995,6 +1031,45 @@ mod observation_tests {
         inactive_capture.routes.push(r(3, "172.20.0.0/24", "0.0.0.0"));
         assert!(!activation_current(&before, &inactive_capture, false));
         assert!(activation_current(&before, &inactive_capture, true));
+    }
+
+    #[test]
+    fn recycled_index_requires_new_stable_ids_and_proven_inactive_disappearance() {
+        let (mut before, after, device) = fixture();
+        let mut old = a(3, false, "SmartRoute-87654321", "198.18.0.1", 30, &[]);
+        old.index = after.adapters[1].index;
+        old.up = false;
+        old.addresses.clear();
+        old.families[0].connected = false;
+        before.adapters.push(old.clone());
+        // Windows assigned the new GUID/LUID the old, nonpersistent index.
+        assert_eq!(observed_tun(&before, &after, device, false), Observation::Ready);
+        let mut old_still_present = after.clone();
+        let mut reindexed = old.clone();
+        reindexed.index = 4;
+        old_still_present.adapters.push(reindexed);
+        assert_eq!(observed_tun(&before, &old_still_present, device, false), Observation::IdentityPreviousIndex);
+        let mut old_active = before.clone();
+        old_active.adapters[1].up = true;
+        assert_eq!(observed_tun(&old_active, &after, device, false), Observation::IdentityPreviousIndex);
+        let mut old_dns = before.clone();
+        old_dns.adapters[1].dns.push("192.168.1.1".parse().unwrap());
+        assert_eq!(observed_tun(&old_dns, &after, device, false), Observation::IdentityPreviousIndex);
+        let mut old_route = before.clone();
+        old_route.routes.push(r(3, "192.168.5.0/24", "0.0.0.0"));
+        assert_eq!(observed_tun(&old_route, &after, device, false), Observation::IdentityPreviousIndex);
+        let mut old_luid = before.clone();
+        old_luid.adapters[1].luid = after.adapters[1].luid;
+        assert_eq!(observed_tun(&old_luid, &after, device, false), Observation::IdentityPreviousLuid);
+        let mut old_guid = before.clone();
+        old_guid.adapters[1].guid = after.adapters[1].guid.clone();
+        assert_eq!(observed_tun(&old_guid, &after, device, false), Observation::IdentityPreviousGuid);
+        let mut alias_duplicate = after.clone();
+        let mut duplicate = old;
+        duplicate.name = device.to_ascii_uppercase();
+        duplicate.index = 4;
+        alias_duplicate.adapters.push(duplicate);
+        assert_eq!(observed_tun(&before, &alias_duplicate, device, false), Observation::Identity);
     }
 
 }
