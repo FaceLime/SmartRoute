@@ -625,3 +625,56 @@ mod tests {
         assert!(c.xray.is_none());
     }
 }
+
+#[cfg(test)]
+mod full_uri_test {
+    use super::*;
+    #[test]
+    fn pinned_core_accepts_62_synthetic_nodes() {
+        let Some(exe) = std::env::var_os("SMARTROUTE_TEST_CORE") else {
+            return;
+        };
+        let rows: Vec<Value> =
+            serde_json::from_str(include_str!("../tests/python_mihomo_parity.json")).unwrap();
+        let text = rows
+            .iter()
+            .take(62)
+            .map(|v| v["uri"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text);
+        let parsed = crate::subscription::parse(&encoded).unwrap();
+        assert_eq!(parsed.report.accepted, 62);
+        let mut s = State::initial();
+        s.add_subscription("Synthetic", parsed, 0.).unwrap();
+        let c = compile_isolated(
+            &s,
+            Ports {
+                mixed: 19100,
+                controller: 19200,
+                probes: vec![19300],
+                bridges: BTreeMap::new(),
+            },
+            "A".repeat(32),
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("sr-62-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("cfg.json");
+        std::fs::write(&path, serde_json::to_vec(&c.mihomo).unwrap()).unwrap();
+        let result = std::process::Command::new(exe)
+            .arg("-t")
+            .arg("-d")
+            .arg(&dir)
+            .arg("-f")
+            .arg(path)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            result.status.success(),
+            "Pinned core rejected synthetic 62-node config"
+        );
+    }
+}

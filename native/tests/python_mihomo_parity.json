@@ -1,0 +1,1456 @@
+[
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000001@node0.example.invalid:443?security=tls&type=ws&path=%2Fexample&host=cdn.example.invalid#Node-0",
+    "id": "N-4dd7b1e8837384e9afd3",
+    "config": {
+      "name": "N-4dd7b1e8837384e9afd3",
+      "type": "vless",
+      "server": "node0.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000001",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/example",
+        "headers": {
+          "Host": "cdn.example.invalid"
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000002@node1.example.invalid:443?security=tls&type=ws&path=%2Fexample&host=cdn.example.invalid#Node-1",
+    "id": "N-2ea0f42a8207455ed692",
+    "config": {
+      "name": "N-2ea0f42a8207455ed692",
+      "type": "vless",
+      "server": "node1.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000002",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/example",
+        "headers": {
+          "Host": "cdn.example.invalid"
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000003@node2.example.invalid:443?security=tls&type=ws&path=%2Fexample&host=cdn.example.invalid#Node-2",
+    "id": "N-f0cb8c28846207e8d24e",
+    "config": {
+      "name": "N-f0cb8c28846207e8d24e",
+      "type": "vless",
+      "server": "node2.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000003",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/example",
+        "headers": {
+          "Host": "cdn.example.invalid"
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000004@node3.example.invalid:443?security=tls&type=ws&path=%2Fexample&host=cdn.example.invalid#Node-3",
+    "id": "N-a5f88be4a7d87a47dbc6",
+    "config": {
+      "name": "N-a5f88be4a7d87a47dbc6",
+      "type": "vless",
+      "server": "node3.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000004",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/example",
+        "headers": {
+          "Host": "cdn.example.invalid"
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000005@node4.example.invalid:443?security=tls&type=ws&path=%2Fexample&host=cdn.example.invalid#Node-4",
+    "id": "N-81eb9310e69f5e6e51ff",
+    "config": {
+      "name": "N-81eb9310e69f5e6e51ff",
+      "type": "vless",
+      "server": "node4.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000005",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/example",
+        "headers": {
+          "Host": "cdn.example.invalid"
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000006@node5.example.invalid:443?security=tls&type=ws&path=%2Fexample&host=cdn.example.invalid#Node-5",
+    "id": "N-52b5715f73a97b62ed66",
+    "config": {
+      "name": "N-52b5715f73a97b62ed66",
+      "type": "vless",
+      "server": "node5.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000006",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/example",
+        "headers": {
+          "Host": "cdn.example.invalid"
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000007@node6.example.invalid:443?security=tls&type=ws&path=%2Fexample&host=cdn.example.invalid#Node-6",
+    "id": "N-db4487826876276f9849",
+    "config": {
+      "name": "N-db4487826876276f9849",
+      "type": "vless",
+      "server": "node6.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000007",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/example",
+        "headers": {
+          "Host": "cdn.example.invalid"
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000008@node7.example.invalid:443?security=tls&type=ws&path=%2Fexample&host=cdn.example.invalid#Node-7",
+    "id": "N-6f2605966a1405212f8e",
+    "config": {
+      "name": "N-6f2605966a1405212f8e",
+      "type": "vless",
+      "server": "node7.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000008",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/example",
+        "headers": {
+          "Host": "cdn.example.invalid"
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000009@node8.example.invalid:443?security=tls&type=ws&path=%2Fexample&host=cdn.example.invalid#Node-8",
+    "id": "N-bfb1bee6378f08084c24",
+    "config": {
+      "name": "N-bfb1bee6378f08084c24",
+      "type": "vless",
+      "server": "node8.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000009",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/example",
+        "headers": {
+          "Host": "cdn.example.invalid"
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-00000000000a@node9.example.invalid:443?security=tls&type=ws&path=%2Fexample&host=cdn.example.invalid#Node-9",
+    "id": "N-f0efb73ab5bfd42662c2",
+    "config": {
+      "name": "N-f0efb73ab5bfd42662c2",
+      "type": "vless",
+      "server": "node9.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-00000000000a",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/example",
+        "headers": {
+          "Host": "cdn.example.invalid"
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-00000000000b@node10.example.invalid:443?security=tls&type=ws&path=%2Fexample&host=cdn.example.invalid#Node-10",
+    "id": "N-a6fe3c53a78bc2f071c1",
+    "config": {
+      "name": "N-a6fe3c53a78bc2f071c1",
+      "type": "vless",
+      "server": "node10.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-00000000000b",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/example",
+        "headers": {
+          "Host": "cdn.example.invalid"
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-00000000000c@node11.example.invalid:443?security=tls&type=ws&path=%2Fexample&host=cdn.example.invalid#Node-11",
+    "id": "N-96fc205b503e1195807e",
+    "config": {
+      "name": "N-96fc205b503e1195807e",
+      "type": "vless",
+      "server": "node11.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-00000000000c",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/example",
+        "headers": {
+          "Host": "cdn.example.invalid"
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-00000000000d@node12.example.invalid:443?security=reality&type=raw&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&flow=xtls-rprx-vision#Node-12",
+    "id": "N-daeb853e12abf375da2e",
+    "config": {
+      "name": "N-daeb853e12abf375da2e",
+      "type": "vless",
+      "server": "node12.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-00000000000d",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "flow": "xtls-rprx-vision",
+      "network": "tcp"
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-00000000000e@node13.example.invalid:443?security=reality&type=raw&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&flow=xtls-rprx-vision#Node-13",
+    "id": "N-6dd2bcaa43c7469bf67e",
+    "config": {
+      "name": "N-6dd2bcaa43c7469bf67e",
+      "type": "vless",
+      "server": "node13.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-00000000000e",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "flow": "xtls-rprx-vision",
+      "network": "tcp"
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-00000000000f@node14.example.invalid:443?security=reality&type=raw&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&flow=xtls-rprx-vision#Node-14",
+    "id": "N-35a8c1b131e31f1551a5",
+    "config": {
+      "name": "N-35a8c1b131e31f1551a5",
+      "type": "vless",
+      "server": "node14.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-00000000000f",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "flow": "xtls-rprx-vision",
+      "network": "tcp"
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000010@node15.example.invalid:443?security=reality&type=raw&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&flow=xtls-rprx-vision#Node-15",
+    "id": "N-10cb1d97bc94365edc4b",
+    "config": {
+      "name": "N-10cb1d97bc94365edc4b",
+      "type": "vless",
+      "server": "node15.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000010",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "flow": "xtls-rprx-vision",
+      "network": "tcp"
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000011@node16.example.invalid:443?security=reality&type=raw&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&flow=xtls-rprx-vision#Node-16",
+    "id": "N-f7eea6c9fb9d0b123889",
+    "config": {
+      "name": "N-f7eea6c9fb9d0b123889",
+      "type": "vless",
+      "server": "node16.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000011",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "flow": "xtls-rprx-vision",
+      "network": "tcp"
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000012@node17.example.invalid:443?security=reality&type=raw&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&flow=xtls-rprx-vision#Node-17",
+    "id": "N-e22d7c9ef241f7494a80",
+    "config": {
+      "name": "N-e22d7c9ef241f7494a80",
+      "type": "vless",
+      "server": "node17.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000012",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "flow": "xtls-rprx-vision",
+      "network": "tcp"
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000013@node18.example.invalid:443?security=reality&type=raw&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&flow=xtls-rprx-vision#Node-18",
+    "id": "N-f2f156f301da07515d5d",
+    "config": {
+      "name": "N-f2f156f301da07515d5d",
+      "type": "vless",
+      "server": "node18.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000013",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "flow": "xtls-rprx-vision",
+      "network": "tcp"
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000014@node19.example.invalid:443?security=reality&type=raw&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&flow=xtls-rprx-vision#Node-19",
+    "id": "N-42039080b7ecb54d7ea7",
+    "config": {
+      "name": "N-42039080b7ecb54d7ea7",
+      "type": "vless",
+      "server": "node19.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000014",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "flow": "xtls-rprx-vision",
+      "network": "tcp"
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000015@node20.example.invalid:443?security=reality&type=raw&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&flow=xtls-rprx-vision#Node-20",
+    "id": "N-aef03935b5b74051c5b7",
+    "config": {
+      "name": "N-aef03935b5b74051c5b7",
+      "type": "vless",
+      "server": "node20.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000015",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "flow": "xtls-rprx-vision",
+      "network": "tcp"
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000016@node21.example.invalid:443?security=reality&type=raw&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&flow=xtls-rprx-vision#Node-21",
+    "id": "N-0596d32629ac8c3d6fd7",
+    "config": {
+      "name": "N-0596d32629ac8c3d6fd7",
+      "type": "vless",
+      "server": "node21.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000016",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "flow": "xtls-rprx-vision",
+      "network": "tcp"
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000017@node22.example.invalid:443?security=tls&type=xhttp&mode=packet-up&sni=cdn.example.invalid&host=cdn.example.invalid&path=%2Fupload&extra=%7B%22xmux%22%3A+%7B%22maxConcurrency%22%3A+%224-8%22%2C+%22hKeepAlivePeriod%22%3A+10%7D%2C+%22xPaddingBytes%22%3A+%22100-1000%22%2C+%22scMaxEachPostBytes%22%3A+1000000%2C+%22noGRPCHeader%22%3A+true%7D#Node-22",
+    "id": "N-adcb5410ce6e61d62cdf",
+    "config": {
+      "name": "N-adcb5410ce6e61d62cdf",
+      "type": "vless",
+      "server": "node22.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000017",
+      "tls": true,
+      "servername": "cdn.example.invalid",
+      "network": "xhttp",
+      "xhttp-opts": {
+        "host": "cdn.example.invalid",
+        "path": "/upload",
+        "mode": "packet-up",
+        "x-padding-bytes": "100-1000",
+        "sc-max-each-post-bytes": "1000000",
+        "no-grpc-header": true,
+        "reuse-settings": {
+          "max-concurrency": "4-8",
+          "h-keep-alive-period": 10
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000018@node23.example.invalid:443?security=reality&type=xhttp&mode=packet-up&sni=cdn.example.invalid&host=cdn.example.invalid&path=%2Fupload&extra=%7B%22xmux%22%3A+%7B%22maxConcurrency%22%3A+%224-8%22%2C+%22hKeepAlivePeriod%22%3A+10%7D%2C+%22xPaddingBytes%22%3A+%22100-1000%22%2C+%22scMaxEachPostBytes%22%3A+1000000%2C+%22noGRPCHeader%22%3A+true%7D&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2Fexample#Node-23",
+    "id": "N-45b061ddf6378317b8f5",
+    "config": {
+      "name": "N-45b061ddf6378317b8f5",
+      "type": "vless",
+      "server": "node23.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000018",
+      "tls": true,
+      "servername": "cdn.example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "network": "xhttp",
+      "xhttp-opts": {
+        "host": "cdn.example.invalid",
+        "path": "/upload",
+        "mode": "packet-up",
+        "x-padding-bytes": "100-1000",
+        "sc-max-each-post-bytes": "1000000",
+        "no-grpc-header": true,
+        "reuse-settings": {
+          "max-concurrency": "4-8",
+          "h-keep-alive-period": 10
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000019@node24.example.invalid:443?security=tls&type=xhttp&mode=packet-up&sni=cdn.example.invalid&host=cdn.example.invalid&path=%2Fupload&extra=%7B%22xmux%22%3A+%7B%22maxConcurrency%22%3A+%224-8%22%2C+%22hKeepAlivePeriod%22%3A+10%7D%2C+%22xPaddingBytes%22%3A+%22100-1000%22%2C+%22scMaxEachPostBytes%22%3A+1000000%2C+%22noGRPCHeader%22%3A+true%7D#Node-24",
+    "id": "N-6725b0fb9a8431a403b1",
+    "config": {
+      "name": "N-6725b0fb9a8431a403b1",
+      "type": "vless",
+      "server": "node24.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000019",
+      "tls": true,
+      "servername": "cdn.example.invalid",
+      "network": "xhttp",
+      "xhttp-opts": {
+        "host": "cdn.example.invalid",
+        "path": "/upload",
+        "mode": "packet-up",
+        "x-padding-bytes": "100-1000",
+        "sc-max-each-post-bytes": "1000000",
+        "no-grpc-header": true,
+        "reuse-settings": {
+          "max-concurrency": "4-8",
+          "h-keep-alive-period": 10
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-00000000001a@node25.example.invalid:443?security=reality&type=xhttp&mode=packet-up&sni=cdn.example.invalid&host=cdn.example.invalid&path=%2Fupload&extra=%7B%22xmux%22%3A+%7B%22maxConcurrency%22%3A+%224-8%22%2C+%22hKeepAlivePeriod%22%3A+10%7D%2C+%22xPaddingBytes%22%3A+%22100-1000%22%2C+%22scMaxEachPostBytes%22%3A+1000000%2C+%22noGRPCHeader%22%3A+true%7D&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2Fexample#Node-25",
+    "id": "N-c6b7de899faf91221942",
+    "config": {
+      "name": "N-c6b7de899faf91221942",
+      "type": "vless",
+      "server": "node25.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-00000000001a",
+      "tls": true,
+      "servername": "cdn.example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "network": "xhttp",
+      "xhttp-opts": {
+        "host": "cdn.example.invalid",
+        "path": "/upload",
+        "mode": "packet-up",
+        "x-padding-bytes": "100-1000",
+        "sc-max-each-post-bytes": "1000000",
+        "no-grpc-header": true,
+        "reuse-settings": {
+          "max-concurrency": "4-8",
+          "h-keep-alive-period": 10
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-00000000001b@node26.example.invalid:443?security=tls&type=xhttp&mode=packet-up&sni=cdn.example.invalid&host=cdn.example.invalid&path=%2Fupload&extra=%7B%22xmux%22%3A+%7B%22maxConcurrency%22%3A+%224-8%22%2C+%22hKeepAlivePeriod%22%3A+10%7D%2C+%22xPaddingBytes%22%3A+%22100-1000%22%2C+%22scMaxEachPostBytes%22%3A+1000000%2C+%22noGRPCHeader%22%3A+true%7D#Node-26",
+    "id": "N-b1fc9232bc293a32ff9f",
+    "config": {
+      "name": "N-b1fc9232bc293a32ff9f",
+      "type": "vless",
+      "server": "node26.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-00000000001b",
+      "tls": true,
+      "servername": "cdn.example.invalid",
+      "network": "xhttp",
+      "xhttp-opts": {
+        "host": "cdn.example.invalid",
+        "path": "/upload",
+        "mode": "packet-up",
+        "x-padding-bytes": "100-1000",
+        "sc-max-each-post-bytes": "1000000",
+        "no-grpc-header": true,
+        "reuse-settings": {
+          "max-concurrency": "4-8",
+          "h-keep-alive-period": 10
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-00000000001c@node27.example.invalid:443?security=reality&type=xhttp&mode=packet-up&sni=cdn.example.invalid&host=cdn.example.invalid&path=%2Fupload&extra=%7B%22xmux%22%3A+%7B%22maxConcurrency%22%3A+%224-8%22%2C+%22hKeepAlivePeriod%22%3A+10%7D%2C+%22xPaddingBytes%22%3A+%22100-1000%22%2C+%22scMaxEachPostBytes%22%3A+1000000%2C+%22noGRPCHeader%22%3A+true%7D&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2Fexample#Node-27",
+    "id": "N-04cf84af689102425ca8",
+    "config": {
+      "name": "N-04cf84af689102425ca8",
+      "type": "vless",
+      "server": "node27.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-00000000001c",
+      "tls": true,
+      "servername": "cdn.example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "network": "xhttp",
+      "xhttp-opts": {
+        "host": "cdn.example.invalid",
+        "path": "/upload",
+        "mode": "packet-up",
+        "x-padding-bytes": "100-1000",
+        "sc-max-each-post-bytes": "1000000",
+        "no-grpc-header": true,
+        "reuse-settings": {
+          "max-concurrency": "4-8",
+          "h-keep-alive-period": 10
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-00000000001d@node28.example.invalid:443?security=tls&type=xhttp&mode=packet-up&sni=cdn.example.invalid&host=cdn.example.invalid&path=%2Fupload&extra=%7B%22xmux%22%3A+%7B%22maxConcurrency%22%3A+%224-8%22%2C+%22hKeepAlivePeriod%22%3A+10%7D%2C+%22xPaddingBytes%22%3A+%22100-1000%22%2C+%22scMaxEachPostBytes%22%3A+1000000%2C+%22noGRPCHeader%22%3A+true%7D#Node-28",
+    "id": "N-357b2e4057fbcc3cc7aa",
+    "config": {
+      "name": "N-357b2e4057fbcc3cc7aa",
+      "type": "vless",
+      "server": "node28.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-00000000001d",
+      "tls": true,
+      "servername": "cdn.example.invalid",
+      "network": "xhttp",
+      "xhttp-opts": {
+        "host": "cdn.example.invalid",
+        "path": "/upload",
+        "mode": "packet-up",
+        "x-padding-bytes": "100-1000",
+        "sc-max-each-post-bytes": "1000000",
+        "no-grpc-header": true,
+        "reuse-settings": {
+          "max-concurrency": "4-8",
+          "h-keep-alive-period": 10
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-00000000001e@node29.example.invalid:443?security=reality&type=xhttp&mode=packet-up&sni=cdn.example.invalid&host=cdn.example.invalid&path=%2Fupload&extra=%7B%22xmux%22%3A+%7B%22maxConcurrency%22%3A+%224-8%22%2C+%22hKeepAlivePeriod%22%3A+10%7D%2C+%22xPaddingBytes%22%3A+%22100-1000%22%2C+%22scMaxEachPostBytes%22%3A+1000000%2C+%22noGRPCHeader%22%3A+true%7D&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2Fexample#Node-29",
+    "id": "N-073a0d933e7998aad62a",
+    "config": {
+      "name": "N-073a0d933e7998aad62a",
+      "type": "vless",
+      "server": "node29.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-00000000001e",
+      "tls": true,
+      "servername": "cdn.example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "network": "xhttp",
+      "xhttp-opts": {
+        "host": "cdn.example.invalid",
+        "path": "/upload",
+        "mode": "packet-up",
+        "x-padding-bytes": "100-1000",
+        "sc-max-each-post-bytes": "1000000",
+        "no-grpc-header": true,
+        "reuse-settings": {
+          "max-concurrency": "4-8",
+          "h-keep-alive-period": 10
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-00000000001f@node30.example.invalid:443?security=tls&type=xhttp&mode=packet-up&sni=cdn.example.invalid&host=cdn.example.invalid&path=%2Fupload&extra=%7B%22xmux%22%3A+%7B%22maxConcurrency%22%3A+%224-8%22%2C+%22hKeepAlivePeriod%22%3A+10%7D%2C+%22xPaddingBytes%22%3A+%22100-1000%22%2C+%22scMaxEachPostBytes%22%3A+1000000%2C+%22noGRPCHeader%22%3A+true%7D#Node-30",
+    "id": "N-d682a8bb5a4319c0469a",
+    "config": {
+      "name": "N-d682a8bb5a4319c0469a",
+      "type": "vless",
+      "server": "node30.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-00000000001f",
+      "tls": true,
+      "servername": "cdn.example.invalid",
+      "network": "xhttp",
+      "xhttp-opts": {
+        "host": "cdn.example.invalid",
+        "path": "/upload",
+        "mode": "packet-up",
+        "x-padding-bytes": "100-1000",
+        "sc-max-each-post-bytes": "1000000",
+        "no-grpc-header": true,
+        "reuse-settings": {
+          "max-concurrency": "4-8",
+          "h-keep-alive-period": 10
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000020@node31.example.invalid:443?security=reality&type=xhttp&mode=packet-up&sni=cdn.example.invalid&host=cdn.example.invalid&path=%2Fupload&extra=%7B%22xmux%22%3A+%7B%22maxConcurrency%22%3A+%224-8%22%2C+%22hKeepAlivePeriod%22%3A+10%7D%2C+%22xPaddingBytes%22%3A+%22100-1000%22%2C+%22scMaxEachPostBytes%22%3A+1000000%2C+%22noGRPCHeader%22%3A+true%7D&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2Fexample#Node-31",
+    "id": "N-2b68d7f9d37fa40180a3",
+    "config": {
+      "name": "N-2b68d7f9d37fa40180a3",
+      "type": "vless",
+      "server": "node31.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000020",
+      "tls": true,
+      "servername": "cdn.example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "network": "xhttp",
+      "xhttp-opts": {
+        "host": "cdn.example.invalid",
+        "path": "/upload",
+        "mode": "packet-up",
+        "x-padding-bytes": "100-1000",
+        "sc-max-each-post-bytes": "1000000",
+        "no-grpc-header": true,
+        "reuse-settings": {
+          "max-concurrency": "4-8",
+          "h-keep-alive-period": 10
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000021@node32.example.invalid:443?security=tls&type=xhttp&mode=packet-up&sni=cdn.example.invalid&host=cdn.example.invalid&path=%2Fupload&extra=%7B%22xmux%22%3A+%7B%22maxConcurrency%22%3A+%224-8%22%2C+%22hKeepAlivePeriod%22%3A+10%7D%2C+%22xPaddingBytes%22%3A+%22100-1000%22%2C+%22scMaxEachPostBytes%22%3A+1000000%2C+%22noGRPCHeader%22%3A+true%7D#Node-32",
+    "id": "N-c6ced63ebfcdb01872fd",
+    "config": {
+      "name": "N-c6ced63ebfcdb01872fd",
+      "type": "vless",
+      "server": "node32.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000021",
+      "tls": true,
+      "servername": "cdn.example.invalid",
+      "network": "xhttp",
+      "xhttp-opts": {
+        "host": "cdn.example.invalid",
+        "path": "/upload",
+        "mode": "packet-up",
+        "x-padding-bytes": "100-1000",
+        "sc-max-each-post-bytes": "1000000",
+        "no-grpc-header": true,
+        "reuse-settings": {
+          "max-concurrency": "4-8",
+          "h-keep-alive-period": 10
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000022@node33.example.invalid:443?security=reality&type=xhttp&mode=packet-up&sni=cdn.example.invalid&host=cdn.example.invalid&path=%2Fupload&extra=%7B%22xmux%22%3A+%7B%22maxConcurrency%22%3A+%224-8%22%2C+%22hKeepAlivePeriod%22%3A+10%7D%2C+%22xPaddingBytes%22%3A+%22100-1000%22%2C+%22scMaxEachPostBytes%22%3A+1000000%2C+%22noGRPCHeader%22%3A+true%7D&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2Fexample#Node-33",
+    "id": "N-ede8c3c26841aa0ac09d",
+    "config": {
+      "name": "N-ede8c3c26841aa0ac09d",
+      "type": "vless",
+      "server": "node33.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000022",
+      "tls": true,
+      "servername": "cdn.example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "network": "xhttp",
+      "xhttp-opts": {
+        "host": "cdn.example.invalid",
+        "path": "/upload",
+        "mode": "packet-up",
+        "x-padding-bytes": "100-1000",
+        "sc-max-each-post-bytes": "1000000",
+        "no-grpc-header": true,
+        "reuse-settings": {
+          "max-concurrency": "4-8",
+          "h-keep-alive-period": 10
+        }
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000023@node34.example.invalid:443?security=reality&type=grpc&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&serviceName=test-service&mode=gun#Node-34",
+    "id": "N-5e397fe0fb25d6f24cdd",
+    "config": {
+      "name": "N-5e397fe0fb25d6f24cdd",
+      "type": "vless",
+      "server": "node34.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000023",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "network": "grpc",
+      "grpc-opts": {
+        "grpc-service-name": "test-service"
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000024@node35.example.invalid:443?security=reality&type=grpc&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&serviceName=test-service&mode=gun#Node-35",
+    "id": "N-dacc3ff6a6f9b480fa33",
+    "config": {
+      "name": "N-dacc3ff6a6f9b480fa33",
+      "type": "vless",
+      "server": "node35.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000024",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "network": "grpc",
+      "grpc-opts": {
+        "grpc-service-name": "test-service"
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000025@node36.example.invalid:443?security=reality&type=grpc&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&serviceName=test-service&mode=gun#Node-36",
+    "id": "N-a1cbc839fa7d8550019b",
+    "config": {
+      "name": "N-a1cbc839fa7d8550019b",
+      "type": "vless",
+      "server": "node36.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000025",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "network": "grpc",
+      "grpc-opts": {
+        "grpc-service-name": "test-service"
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000026@node37.example.invalid:443?security=reality&type=grpc&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&serviceName=test-service&mode=gun#Node-37",
+    "id": "N-8579faa89f8248d7367c",
+    "config": {
+      "name": "N-8579faa89f8248d7367c",
+      "type": "vless",
+      "server": "node37.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000026",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "network": "grpc",
+      "grpc-opts": {
+        "grpc-service-name": "test-service"
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000027@node38.example.invalid:443?security=reality&type=grpc&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&serviceName=test-service&mode=gun#Node-38",
+    "id": "N-c3a9134ad02c2887fed1",
+    "config": {
+      "name": "N-c3a9134ad02c2887fed1",
+      "type": "vless",
+      "server": "node38.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000027",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "network": "grpc",
+      "grpc-opts": {
+        "grpc-service-name": "test-service"
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000028@node39.example.invalid:443?security=reality&type=grpc&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&serviceName=test-service&mode=gun#Node-39",
+    "id": "N-b5b5b7b804db351d3ded",
+    "config": {
+      "name": "N-b5b5b7b804db351d3ded",
+      "type": "vless",
+      "server": "node39.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000028",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "network": "grpc",
+      "grpc-opts": {
+        "grpc-service-name": "test-service"
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000029@node40.example.invalid:443?security=reality&type=grpc&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&serviceName=test-service&mode=gun#Node-40",
+    "id": "N-6912943d508d01d6c2ef",
+    "config": {
+      "name": "N-6912943d508d01d6c2ef",
+      "type": "vless",
+      "server": "node40.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000029",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "network": "grpc",
+      "grpc-opts": {
+        "grpc-service-name": "test-service"
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-00000000002a@node41.example.invalid:443?security=reality&type=grpc&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&serviceName=test-service&mode=gun#Node-41",
+    "id": "N-8ee88a30f96cfb771b45",
+    "config": {
+      "name": "N-8ee88a30f96cfb771b45",
+      "type": "vless",
+      "server": "node41.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-00000000002a",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "network": "grpc",
+      "grpc-opts": {
+        "grpc-service-name": "test-service"
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-00000000002b@node42.example.invalid:443?security=reality&type=grpc&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&serviceName=test-service&mode=gun#Node-42",
+    "id": "N-9fbbedbaa4f2f5fdeff9",
+    "config": {
+      "name": "N-9fbbedbaa4f2f5fdeff9",
+      "type": "vless",
+      "server": "node42.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-00000000002b",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "network": "grpc",
+      "grpc-opts": {
+        "grpc-service-name": "test-service"
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-00000000002c@node43.example.invalid:443?security=reality&type=grpc&sni=example.invalid&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=aabb&fp=chrome&spx=%2F&serviceName=test-service&mode=gun#Node-43",
+    "id": "N-51cfbf1c7199c272a8d6",
+    "config": {
+      "name": "N-51cfbf1c7199c272a8d6",
+      "type": "vless",
+      "server": "node43.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-00000000002c",
+      "tls": true,
+      "servername": "example.invalid",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+        "short-id": "aabb"
+      },
+      "network": "grpc",
+      "grpc-opts": {
+        "grpc-service-name": "test-service"
+      }
+    }
+  },
+  {
+    "uri": "hy2://user%3Apass@node44.example.invalid:443,8443-8445?sni=example.invalid&obfs=salamander&obfs-password=synthetic&insecure=0#Node-44",
+    "id": "N-5bd3dbd81af1a5571414",
+    "config": {
+      "name": "N-5bd3dbd81af1a5571414",
+      "type": "hysteria2",
+      "server": "node44.example.invalid",
+      "port": 443,
+      "udp": true,
+      "password": "user:pass",
+      "tls": true,
+      "sni": "example.invalid",
+      "ports": "443,8443-8445",
+      "obfs": "salamander",
+      "obfs-password": "synthetic"
+    }
+  },
+  {
+    "uri": "hy2://user%3Apass@node45.example.invalid:443,8443-8445?sni=example.invalid&obfs=salamander&obfs-password=synthetic&insecure=0#Node-45",
+    "id": "N-ad87d51ba14a562e6653",
+    "config": {
+      "name": "N-ad87d51ba14a562e6653",
+      "type": "hysteria2",
+      "server": "node45.example.invalid",
+      "port": 443,
+      "udp": true,
+      "password": "user:pass",
+      "tls": true,
+      "sni": "example.invalid",
+      "ports": "443,8443-8445",
+      "obfs": "salamander",
+      "obfs-password": "synthetic"
+    }
+  },
+  {
+    "uri": "hy2://user%3Apass@node46.example.invalid:443,8443-8445?sni=example.invalid&obfs=salamander&obfs-password=synthetic&insecure=0#Node-46",
+    "id": "N-d60fb209abcfc8bde841",
+    "config": {
+      "name": "N-d60fb209abcfc8bde841",
+      "type": "hysteria2",
+      "server": "node46.example.invalid",
+      "port": 443,
+      "udp": true,
+      "password": "user:pass",
+      "tls": true,
+      "sni": "example.invalid",
+      "ports": "443,8443-8445",
+      "obfs": "salamander",
+      "obfs-password": "synthetic"
+    }
+  },
+  {
+    "uri": "hy2://user%3Apass@node47.example.invalid:443,8443-8445?sni=example.invalid&obfs=salamander&obfs-password=synthetic&insecure=0#Node-47",
+    "id": "N-9d2f361d9dee1d6d32f0",
+    "config": {
+      "name": "N-9d2f361d9dee1d6d32f0",
+      "type": "hysteria2",
+      "server": "node47.example.invalid",
+      "port": 443,
+      "udp": true,
+      "password": "user:pass",
+      "tls": true,
+      "sni": "example.invalid",
+      "ports": "443,8443-8445",
+      "obfs": "salamander",
+      "obfs-password": "synthetic"
+    }
+  },
+  {
+    "uri": "hy2://user%3Apass@node48.example.invalid:443,8443-8445?sni=example.invalid&obfs=salamander&obfs-password=synthetic&insecure=0#Node-48",
+    "id": "N-7ab0bd326f1e2fd4486b",
+    "config": {
+      "name": "N-7ab0bd326f1e2fd4486b",
+      "type": "hysteria2",
+      "server": "node48.example.invalid",
+      "port": 443,
+      "udp": true,
+      "password": "user:pass",
+      "tls": true,
+      "sni": "example.invalid",
+      "ports": "443,8443-8445",
+      "obfs": "salamander",
+      "obfs-password": "synthetic"
+    }
+  },
+  {
+    "uri": "hy2://user%3Apass@node49.example.invalid:443,8443-8445?sni=example.invalid&obfs=salamander&obfs-password=synthetic&insecure=0#Node-49",
+    "id": "N-2dd416abf766272ab042",
+    "config": {
+      "name": "N-2dd416abf766272ab042",
+      "type": "hysteria2",
+      "server": "node49.example.invalid",
+      "port": 443,
+      "udp": true,
+      "password": "user:pass",
+      "tls": true,
+      "sni": "example.invalid",
+      "ports": "443,8443-8445",
+      "obfs": "salamander",
+      "obfs-password": "synthetic"
+    }
+  },
+  {
+    "uri": "hy2://user%3Apass@node50.example.invalid:443,8443-8445?sni=example.invalid&obfs=salamander&obfs-password=synthetic&insecure=0#Node-50",
+    "id": "N-fe778ef96914d44a0ed3",
+    "config": {
+      "name": "N-fe778ef96914d44a0ed3",
+      "type": "hysteria2",
+      "server": "node50.example.invalid",
+      "port": 443,
+      "udp": true,
+      "password": "user:pass",
+      "tls": true,
+      "sni": "example.invalid",
+      "ports": "443,8443-8445",
+      "obfs": "salamander",
+      "obfs-password": "synthetic"
+    }
+  },
+  {
+    "uri": "hy2://user%3Apass@node51.example.invalid:443,8443-8445?sni=example.invalid&obfs=salamander&obfs-password=synthetic&insecure=0#Node-51",
+    "id": "N-a44d423915c4e0698209",
+    "config": {
+      "name": "N-a44d423915c4e0698209",
+      "type": "hysteria2",
+      "server": "node51.example.invalid",
+      "port": 443,
+      "udp": true,
+      "password": "user:pass",
+      "tls": true,
+      "sni": "example.invalid",
+      "ports": "443,8443-8445",
+      "obfs": "salamander",
+      "obfs-password": "synthetic"
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000035@node52.example.invalid:443?security=tls&type=httpupgrade&host=example.invalid&path=%2Fsocket&ed=2048#Node-52",
+    "id": "N-2520e83c5ef02d0e2d21",
+    "config": {
+      "name": "N-2520e83c5ef02d0e2d21",
+      "type": "vless",
+      "server": "node52.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000035",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/socket",
+        "headers": {
+          "Host": "example.invalid"
+        },
+        "v2ray-http-upgrade": true,
+        "v2ray-http-upgrade-fast-open": true
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000036@node53.example.invalid:443?security=tls&type=httpupgrade&host=example.invalid&path=%2Fsocket&ed=2048#Node-53",
+    "id": "N-8c3f8d2b7a908df862e4",
+    "config": {
+      "name": "N-8c3f8d2b7a908df862e4",
+      "type": "vless",
+      "server": "node53.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000036",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/socket",
+        "headers": {
+          "Host": "example.invalid"
+        },
+        "v2ray-http-upgrade": true,
+        "v2ray-http-upgrade-fast-open": true
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000037@node54.example.invalid:443?security=tls&type=httpupgrade&host=example.invalid&path=%2Fsocket&ed=2048#Node-54",
+    "id": "N-fdcd94fdcf97474b712c",
+    "config": {
+      "name": "N-fdcd94fdcf97474b712c",
+      "type": "vless",
+      "server": "node54.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000037",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/socket",
+        "headers": {
+          "Host": "example.invalid"
+        },
+        "v2ray-http-upgrade": true,
+        "v2ray-http-upgrade-fast-open": true
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000038@node55.example.invalid:443?security=tls&type=httpupgrade&host=example.invalid&path=%2Fsocket&ed=2048#Node-55",
+    "id": "N-ea7e733a22035f2894b8",
+    "config": {
+      "name": "N-ea7e733a22035f2894b8",
+      "type": "vless",
+      "server": "node55.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000038",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/socket",
+        "headers": {
+          "Host": "example.invalid"
+        },
+        "v2ray-http-upgrade": true,
+        "v2ray-http-upgrade-fast-open": true
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-000000000039@node56.example.invalid:443?security=tls&type=httpupgrade&host=example.invalid&path=%2Fsocket&ed=2048#Node-56",
+    "id": "N-bd048007d3d38e751724",
+    "config": {
+      "name": "N-bd048007d3d38e751724",
+      "type": "vless",
+      "server": "node56.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-000000000039",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/socket",
+        "headers": {
+          "Host": "example.invalid"
+        },
+        "v2ray-http-upgrade": true,
+        "v2ray-http-upgrade-fast-open": true
+      }
+    }
+  },
+  {
+    "uri": "ss://YWVzLTEyOC1nY206c3ludGhldGlj@node57.example.invalid:8388#Node-57",
+    "id": "N-e1c11a981534deaa062d",
+    "config": {
+      "name": "N-e1c11a981534deaa062d",
+      "type": "ss",
+      "server": "node57.example.invalid",
+      "port": 8388,
+      "udp": true,
+      "cipher": "aes-128-gcm",
+      "password": "synthetic"
+    }
+  },
+  {
+    "uri": "ss://YWVzLTEyOC1nY206c3ludGhldGljQG5vZGU1OC5leGFtcGxlLmludmFsaWQ6ODM4OA#Node-58",
+    "id": "N-98df2cf6c01b0e68d571",
+    "config": {
+      "name": "N-98df2cf6c01b0e68d571",
+      "type": "ss",
+      "server": "node58.example.invalid",
+      "port": 8388,
+      "udp": true,
+      "cipher": "aes-128-gcm",
+      "password": "synthetic"
+    }
+  },
+  {
+    "uri": "ss://YWVzLTEyOC1nY206c3ludGhldGlj@node59.example.invalid:8388#Node-59",
+    "id": "N-e8dd1d447598d034701c",
+    "config": {
+      "name": "N-e8dd1d447598d034701c",
+      "type": "ss",
+      "server": "node59.example.invalid",
+      "port": 8388,
+      "udp": true,
+      "cipher": "aes-128-gcm",
+      "password": "synthetic"
+    }
+  },
+  {
+    "uri": "ss://YWVzLTEyOC1nY206c3ludGhldGljQG5vZGU2MC5leGFtcGxlLmludmFsaWQ6ODM4OA#Node-60",
+    "id": "N-e8785c71ddb42ff31f24",
+    "config": {
+      "name": "N-e8785c71ddb42ff31f24",
+      "type": "ss",
+      "server": "node60.example.invalid",
+      "port": 8388,
+      "udp": true,
+      "cipher": "aes-128-gcm",
+      "password": "synthetic"
+    }
+  },
+  {
+    "uri": "ss://YWVzLTEyOC1nY206c3ludGhldGlj@node61.example.invalid:8388#Node-61",
+    "id": "N-0b27d1e2a5f9eae8c1cb",
+    "config": {
+      "name": "N-0b27d1e2a5f9eae8c1cb",
+      "type": "ss",
+      "server": "node61.example.invalid",
+      "port": 8388,
+      "udp": true,
+      "cipher": "aes-128-gcm",
+      "password": "synthetic"
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-0000000000c9@node200.example.invalid:443?security=tls&type=ws&path=%2Ftest%3Fa%3D%252F%26ed%3D2048%26b%3D3%26eh%3DSec-WebSocket-Protocol#Node-200",
+    "id": "N-0b7bec68ec7015d2a958",
+    "config": {
+      "name": "N-0b7bec68ec7015d2a958",
+      "type": "vless",
+      "server": "node200.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-0000000000c9",
+      "tls": true,
+      "network": "ws",
+      "ws-opts": {
+        "path": "/test?a=%2F&b=3",
+        "max-early-data": 2048,
+        "early-data-header-name": "Sec-WebSocket-Protocol"
+      }
+    }
+  },
+  {
+    "uri": "vmess://eyJ2IjogIjIiLCAicHMiOiAiZml4dHVyZSIsICJhZGQiOiAiZXhhbXBsZS5pbnZhbGlkIiwgInBvcnQiOiAiNDQzIiwgImlkIjogIjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAyYSIsICJhaWQiOiAwLCAibmV0IjogIndzIiwgInR5cGUiOiAibm9uZSIsICJob3N0IjogImV4YW1wbGUuaW52YWxpZCIsICJwYXRoIjogIi9zb2NrZXQiLCAidGxzIjogInRscyIsICJzbmkiOiAiZXhhbXBsZS5pbnZhbGlkIn0",
+    "id": "N-b37699de6e1fffe8c467",
+    "config": {
+      "name": "N-b37699de6e1fffe8c467",
+      "type": "vmess",
+      "server": "example.invalid",
+      "port": 443,
+      "uuid": "00000000-0000-0000-0000-00000000002a",
+      "alterId": 0,
+      "cipher": "auto",
+      "udp": true,
+      "tls": true,
+      "servername": "example.invalid",
+      "network": "ws",
+      "ws-opts": {
+        "path": "/socket",
+        "headers": {
+          "Host": "example.invalid"
+        }
+      }
+    }
+  },
+  {
+    "uri": "tuic://synthetic-token@example.invalid:443?disable_sni=1&congestion_control=bbr",
+    "id": "N-8843ab2fa5f8af4941f1",
+    "config": {
+      "name": "N-8843ab2fa5f8af4941f1",
+      "type": "tuic",
+      "server": "example.invalid",
+      "port": 443,
+      "udp": true,
+      "token": "synthetic-token",
+      "tls": true,
+      "congestion-controller": "bbr",
+      "disable-sni": true
+    }
+  },
+  {
+    "uri": "ss://YWVzLTEyOC1nY206c2VjcmV0@example.invalid:8388/?plugin=v2ray-plugin%3Btls%3Bhost%3Dexample.invalid%3Bpath%3D/ws",
+    "id": "N-1700cf236da722a48bf9",
+    "config": {
+      "name": "N-1700cf236da722a48bf9",
+      "type": "ss",
+      "server": "example.invalid",
+      "port": 8388,
+      "udp": true,
+      "cipher": "aes-128-gcm",
+      "password": "secret",
+      "plugin": "v2ray-plugin",
+      "plugin-opts": {
+        "mode": "websocket",
+        "tls": true,
+        "host": "example.invalid",
+        "path": "/ws"
+      }
+    }
+  },
+  {
+    "uri": "vless://00000000-0000-0000-0000-0000000000ca@node201.example.invalid:443?security=tls&type=xhttp&mode=stream-up&path=%2Ful&host=example.invalid&extra=%7B%22xmux%22%3A+%7B%22maxConcurrency%22%3A+%224-8%22%7D%2C+%22downloadSettings%22%3A+%7B%22address%22%3A+%22other.example.invalid%22%2C+%22port%22%3A+443%2C+%22network%22%3A+%22xhttp%22%2C+%22security%22%3A+%22tls%22%2C+%22tlsSettings%22%3A+%7B%22serverName%22%3A+%22other.example.invalid%22%2C+%22allowInsecure%22%3A+false%7D%2C+%22xhttpSettings%22%3A+%7B%22path%22%3A+%22%2Fdl%22%2C+%22extra%22%3A+%7B%22xmux%22%3A+%7B%22maxConnections%22%3A+2%7D%7D%7D%7D%7D#Node-201",
+    "id": "N-ebc084bb2b8a8845e9be",
+    "config": {
+      "name": "N-ebc084bb2b8a8845e9be",
+      "type": "vless",
+      "server": "node201.example.invalid",
+      "port": 443,
+      "udp": true,
+      "uuid": "00000000-0000-0000-0000-0000000000ca",
+      "tls": true,
+      "network": "xhttp",
+      "xhttp-opts": {
+        "host": "example.invalid",
+        "path": "/ul",
+        "mode": "stream-up",
+        "reuse-settings": {
+          "max-concurrency": "4-8"
+        },
+        "download-settings": {
+          "server": "other.example.invalid",
+          "port": 443,
+          "tls": true,
+          "servername": "other.example.invalid",
+          "path": "/dl",
+          "reuse-settings": {
+            "max-connections": "2"
+          }
+        }
+      }
+    }
+  }
+]

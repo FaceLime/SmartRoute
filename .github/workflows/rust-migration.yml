@@ -75,3 +75,28 @@ jobs:
           $pe = [BitConverter]::ToInt32($bytes, 0x3c)
           if ([BitConverter]::ToUInt16($bytes, $pe + 24 + 68) -ne 2) { throw 'Release executable is not GUI subsystem' }
           # Migration is a development branch. No release or installer is published yet.
+  windows-tun-smoke:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Fetch exact revision
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git init .
+          git remote add origin "https://github.com/${env:GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${env:GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Unexpected revision' }
+      - name: Disposable VM preflight and short DIRECT-only capture test
+        working-directory: native
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          py -3.12 tests/get_windows_test_cores.py "$env:RUNNER_TEMP\sr-native-test"
+          $env:SMARTROUTE_TEST_CORE = "$env:RUNNER_TEMP\sr-native-test\mihomo.exe"
+          $env:SMARTROUTE_DISPOSABLE_TUN_TEST = '1'
+          cargo test --locked --test windows_tun_smoke -- --nocapture

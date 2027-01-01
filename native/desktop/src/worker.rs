@@ -16,6 +16,7 @@ use std::{
 };
 pub enum Command {
     Install(bool),
+    FetchSubscription(String, Option<String>),
     Start(State),
     PrepareTun(State, bool, bool),
     ConfirmTun,
@@ -28,6 +29,10 @@ pub enum Command {
 }
 pub enum Event {
     Done(String),
+    Fetched(
+        smartroute_native::subscription::RemoteImport,
+        Option<String>,
+    ),
     Running(bool, String),
     TunRunning(String, Vec<(String, String)>),
     TunPrepared(String),
@@ -84,6 +89,12 @@ pub fn spawn(data: PathBuf) -> (Sender<Command>, Receiver<Event>) {
                 }
             };
             let event = match cmd {
+                Command::FetchSubscription(url, id) => {
+                    match smartroute_native::subscription::fetch(&url) {
+                        Ok(remote) => Event::Fetched(remote, id),
+                        Err(e) => Event::Failed(e),
+                    }
+                }
                 Command::Install(x) => {
                     if session.is_some() {
                         Event::Failed(Error::Conflict)

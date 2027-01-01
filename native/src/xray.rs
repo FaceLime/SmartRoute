@@ -58,7 +58,7 @@ impl<'de> Deserialize<'de> for Unique {
             ) -> std::result::Result<Unique, M::Error> {
                 let mut o = Map::new();
                 while let Some((k, Unique(v))) = m.next_entry::<String, Unique>()? {
-                    if o.len() >= 32 || o.insert(k, v).is_some() {
+                    if o.len() >= 128 || o.insert(k, v).is_some() {
                         return Err(de::Error::custom("duplicate/oversize object"));
                     }
                 }
@@ -81,7 +81,7 @@ impl<'de> Deserialize<'de> for Unique {
         d.deserialize_any(V)
     }
 }
-fn bounded_json(s: &str) -> Result<Value> {
+pub(crate) fn bounded_json(s: &str) -> Result<Value> {
     if s.len() > 16384 {
         return Err(Error::Limit);
     }
@@ -92,6 +92,9 @@ fn bounded_json(s: &str) -> Result<Value> {
         }
         match v {
             Value::Object(o) => {
+                if o.len() > 32 {
+                    return Err(Error::Limit);
+                }
                 for v in o.values() {
                     walk(v, d + 1)?;
                 }
@@ -1273,4 +1276,72 @@ fn xhttp_extra(v: &Value) -> Result<Map<String, Value>> {
         out.insert(k.clone(), val);
     }
     Ok(out)
+}
+
+/// Strict duplicate-key rejection and bounded YAML without aliases/tags.
+pub(crate) fn strict_document(s: &str, yaml: bool) -> Result<Value> {
+    if s.len() > crate::state::INPUT_LIMIT {
+        return Err(Error::Limit);
+    }
+    if yaml {
+        use yaml_rust2::scanner::{Scanner, TokenType};
+        let mut scanner = Scanner::new(s.chars());
+        let mut depth = 0u32;
+        let mut count = 0usize;
+        for token in scanner.by_ref() {
+            count += 1;
+            if count > 250_000 {
+                return Err(Error::Limit);
+            }
+            match token.1 {
+                TokenType::Alias(_)
+                | TokenType::Anchor(_)
+                | TokenType::Tag(..)
+                | TokenType::TagDirective(..) => return Err(Error::Unsupported),
+                TokenType::BlockMappingStart
+                | TokenType::BlockSequenceStart
+                | TokenType::FlowMappingStart
+                | TokenType::FlowSequenceStart => {
+                    depth += 1;
+                    if depth > 32 {
+                        return Err(Error::Limit);
+                    }
+                }
+                TokenType::BlockEnd | TokenType::FlowMappingEnd | TokenType::FlowSequenceEnd => {
+                    depth = depth.saturating_sub(1)
+                }
+                _ => (),
+            }
+        }
+        if scanner.get_error().is_some() {
+            return Err(Error::Invalid);
+        }
+    }
+    let Unique(v) = if yaml {
+        serde_yaml::from_str::<Unique>(s).map_err(|_| Error::Invalid)?
+    } else {
+        serde_json::from_str::<Unique>(s).map_err(|_| Error::Invalid)?
+    };
+    fn walk(v: &Value, d: u32) -> Result<()> {
+        if d > 32 {
+            return Err(Error::Limit);
+        }
+        match v {
+            Value::Object(o) => {
+                for v in o.values() {
+                    walk(v, d + 1)?;
+                }
+            }
+            Value::Array(a) => {
+                for v in a {
+                    walk(v, d + 1)?;
+                }
+            }
+            Value::String(s) if s.len() > 65536 => return Err(Error::Limit),
+            _ => (),
+        }
+        Ok(())
+    }
+    walk(&v, 0)?;
+    Ok(v)
 }

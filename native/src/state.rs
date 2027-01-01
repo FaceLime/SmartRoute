@@ -367,3 +367,79 @@ impl State {
         Ok(())
     }
 }
+
+impl State {
+    /// A preview has to be explicitly accepted before adding an HTTPS source.
+    /// No source is retained outside encrypted DPAPI state.
+    pub fn add_remote(
+        &mut self,
+        label: &str,
+        remote: crate::subscription::RemoteImport,
+        now: f64,
+    ) -> Result<()> {
+        let mut next = self.clone();
+        let url = remote.url;
+        let expiry = remote.expiry;
+        next.add_subscription(label, remote.import, now)?;
+        let last = next.subs.last_mut().ok_or(Error::Invalid)?;
+        last.url = url;
+        last.expiry = expiry;
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+    /// Preserve old data on failed/partially unsupported refresh, and carry
+    /// exclusions forward by stable ID. A removed provider node is not silently
+    /// replaced by an unrelated node in an existing route group.
+    pub fn refresh_remote(
+        &mut self,
+        id: &str,
+        remote: crate::subscription::RemoteImport,
+        now: f64,
+    ) -> Result<()> {
+        if !now.is_finite() || remote.import.report.rejected > 0 || remote.import.nodes.is_empty() {
+            return Err(Error::Unsupported);
+        }
+        let mut next = self.clone();
+        let sub = next
+            .subs
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or(Error::Missing)?;
+        if sub.url != remote.url {
+            return Err(Error::Conflict);
+        }
+        let excluded: BTreeSet<_> = sub
+            .nodes
+            .iter()
+            .filter(|n| n.excluded)
+            .map(|n| n.id.clone())
+            .collect();
+        sub.nodes = remote
+            .import
+            .nodes
+            .into_iter()
+            .map(|mut n| {
+                n.excluded = excluded.contains(&n.id);
+                n
+            })
+            .collect();
+        sub.report = serde_json::to_value(remote.import.report).map_err(|_| Error::Invalid)?;
+        sub.expiry = remote.expiry;
+        sub.updated = now;
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+    pub fn remove_subscription(&mut self, id: &str) -> Result<()> {
+        let mut next = self.clone();
+        let count = next.subs.len();
+        next.subs.retain(|s| s.id != id);
+        if next.subs.len() == count {
+            return Err(Error::Missing);
+        }
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+}
