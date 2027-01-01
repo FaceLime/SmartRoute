@@ -19,7 +19,7 @@ component Metric inherits Rectangle {
 // unbounded preferred width of long server names or Windows diagnostics.
 component PageScroll inherits ScrollView {
     horizontal-scrollbar-policy: always-off;
-    viewport-width: self.visible-width;
+    content-width: self.visible-width;
 }
 component ServiceCard inherits Rectangle {
     in property <GroupRow> group;
@@ -223,25 +223,18 @@ component EventStatus inherits Rectangle {
 }
 component JournalRow inherits Rectangle {
     in property <EventRow> entry;
-    in property <bool> single-row: self.width >= 650px && root.entry.action.character-count <= 150;
     min-width: 260px; preferred-width: 750px; max-width: 1140px;
-    min-height: root.single-row ? 37px : 52px;
+    min-height: 52px;
     vertical-stretch: 0;
     background: #141f2e; border-width: 1px; border-color: #293d51; border-radius: 6px;
-    // Unconditional layout is important for the older Slint layout edition:
-    // a Rectangle ignores standalone conditional children when deriving its
-    // preferred size. Let the text/layout grow, never set a fixed row height.
+    // One stable, content-sized layout. Never derive layout structure from
+    // the row width; the scroll view sizes rows from their layout constraints.
     VerticalLayout { padding: 6px; spacing: 3px; alignment: start;
-        if root.single-row : HorizontalLayout { spacing: 9px;
-            Text { text: root.entry.timestamp; color: #a4b7ca; font-size: 11px; width: 175px; wrap: word-wrap; vertical-alignment: center; }
-            Text { text: root.entry.action; color: #edf5fd; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-            EventStatus { outcome: root.entry.outcome; }
-        }
-        if !root.single-row : HorizontalLayout { spacing: 6px;
+        HorizontalLayout { spacing: 6px;
             Text { text: root.entry.timestamp; color: #a4b7ca; font-size: 11px; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
             EventStatus { outcome: root.entry.outcome; }
         }
-        if !root.single-row : Text { text: root.entry.action; color: #edf5fd; font-size: 12px; wrap: word-wrap; vertical-alignment: top; }
+        Text { text: root.entry.action; color: #edf5fd; font-size: 12px; wrap: word-wrap; vertical-alignment: top; }
     }
 }
 export component AppWindow inherits Window {
@@ -265,7 +258,7 @@ export component AppWindow inherits Window {
     // 694px window -> two columns; 2048px screen -> seven compact columns.
     in-out property <int> test-view: 0;
     in-out property <int> apps-view: 0;
-    in property <length> grid-width: root.width - (root.width < 900px ? 164px : 184px) - 48px;
+    in property <length> grid-width: root.width - 164px - 48px;
     in property <int> test-columns: root.test-view == 2 ? 1 : Math.max(1, Math.min(8, Math.floor(root.grid-width / (root.test-view == 1 ? 300px : 230px))));
     in-out property <int> test-detail-index: -1;
     in property <int> app-columns: root.apps-view == 2 ? 1 : root.apps-view == 1 ? Math.max(1, Math.min(7, Math.floor(root.grid-width / 230px))) : root.width >= 1450px ? 2 : 1;
@@ -294,7 +287,7 @@ export component AppWindow inherits Window {
     callback probe-node(string); callback preview-import(string); callback save-import(string,string); callback migrate(string);
     HorizontalLayout {
         spacing: 0px;
-        Rectangle { width: root.width < 900px ? 164px : 184px; background: #111a26; border-width: 1px; border-color: #25364a;
+        Rectangle { width: 164px; background: #111a26; border-width: 1px; border-color: #25364a;
             VerticalLayout { padding: 10px; spacing: 6px;
                 Text { text: "SmartRoute"; color: #eaf1fa; font-size: 20px; font-weight: 750; }
                 Text { text: "RUST · SLINT"; color: #9bb0c6; font-size: 10px; }
@@ -381,7 +374,7 @@ export component AppWindow inherits Window {
                     }
                     Text { text: root.running ? "TLS — установка защищённого соединения, HTTPS — до ответа; не ICMP-пинг. Страна — IP выхода · ⋯ — маршрут и сведения." : "Для теста подключите ядро или TUN."; color: #a4b7ca; font-size: 11px; wrap: word-wrap; }
                 }
-                PageScroll { vertical-stretch: 1; max-width: root.page == 3 || root.test-view == 2 ? 1140px : root.width;
+                PageScroll { vertical-stretch: 1; max-width: root.page == 3 || root.test-view == 2 ? 1140px : 10000px;
                     VerticalLayout { spacing: 7px; alignment: start; padding-right: 7px;
                         if root.page == 3 : VerticalLayout { spacing: 7px;
                             for g in root.groups : ServiceCard { group: g; ready: root.ready; running: root.running; busy: root.busy; tun-pending: root.tun-pending;
@@ -425,7 +418,7 @@ export component AppWindow inherits Window {
                 }
                 if root.app-confirm : HorizontalLayout { Button {text: "Подтвердить DIRECT"; clicked => {root.confirm-app(true);} } Button {text: "Отмена"; clicked => {root.confirm-app(false);} } }
                 Text { text: "Новые приложения — после сканирования. Правила — при следующем подключении. ↺ — сброс."; color: #a4b7ca; font-size: 12px; wrap: word-wrap; }
-                PageScroll { vertical-stretch: 1; max-width: root.apps-view == 2 ? 1140px : root.width; VerticalLayout { spacing: 5px; alignment: start; padding-right: 7px;
+                PageScroll { vertical-stretch: 1; max-width: root.apps-view == 2 ? 1140px : 10000px; VerticalLayout { spacing: 5px; alignment: start; padding-right: 7px;
                     for row in Math.ceil(root.apps.length / (root.app-columns * 1.0)) : HorizontalLayout { spacing: 6px;
                         for col in root.app-columns : VerticalLayout {
                             horizontal-stretch: 1; preferred-width: root.apps-view == 1 ? 230px : 620px; max-width: root.apps-view == 1 ? 360px : root.apps-view == 2 ? 1140px : 880px; alignment: start;
@@ -447,11 +440,6 @@ export component AppWindow inherits Window {
                 if root.report-path != "" : Text { text: root.report-path; color: #84e2c1; wrap: word-wrap; font-size: 12px; max-width: 1140px; }
                 PageScroll { vertical-stretch: 1; max-width: 1140px;
                     VerticalLayout { spacing: 4px; alignment: start; padding-right: 7px;
-                        if root.width >= 900px : HorizontalLayout { padding: 6px; spacing: 9px;
-                            Text { text: "Время"; color: #a4b7ca; font-size: 11px; font-weight: 650; width: 175px; }
-                            Text { text: "Событие"; color: #a4b7ca; font-size: 11px; font-weight: 650; horizontal-stretch: 1; }
-                            Text { text: "Результат"; color: #a4b7ca; font-size: 11px; font-weight: 650; horizontal-alignment: center; width: 96px; }
-                        }
                         for e in root.entries : JournalRow { entry: e; }
                     }
                 }
